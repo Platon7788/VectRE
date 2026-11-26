@@ -163,11 +163,17 @@ fn a_hypothesis_lacking_only_a_reader_keeps_its_sure_width() {
     // `g`'s own `Int:ptr` nobody reads (a local signature, the callee of a
     // forwarder whose readers it does not see): no guessed width, so a
     // forwarding `h` with a reader confirms the register — as `g`'s own
-    // first reader would. A pending member outside its component (the
-    // bottom handed on) is a guess.
+    // first reader would (x64: one reading all of `rax`; the low dword
+    // alone confirms no eight bytes). A pending member outside its
+    // component (the bottom handed on) is a guess.
     for bits in [64, 32] {
         let ptr = Abi::for_bits(bits).ptr;
         let cmp = [site(&reader(bits, |a| a.cmp(eax, 1000)), bits)];
+        let whole = if bits == 64 {
+            [site(&reader(bits, |a| a.cmp(rax, 1000)), bits)]
+        } else {
+            cmp.clone()
+        };
         let mut g = Signature::bottom(&Abi::for_bits(bits));
         g.confidence = Confidence::Hypothesis;
         g.ret =
@@ -175,7 +181,7 @@ fn a_hypothesis_lacking_only_a_reader_keeps_its_sure_width() {
         for tail in [false, true] {
             let tag = format!("{bits} tail {tail}");
             let (h, at) = forwarder(bits, tail);
-            let sure = sig_with(bits, &h, &[(at, &g)], &cmp, &complete());
+            let sure = sig_with(bits, &h, &[(at, &g)], &whole, &complete());
             assert_eq!(
                 shape(sure.ret),
                 Some((ValueKind::Int, ptr, Confidence::Confirmed)),
@@ -218,10 +224,16 @@ fn a_declared_import_result_is_a_known_callee() {
     // CRT's inline wrapper: `_gmtime64` is declared to return a pointer, so
     // the register's width is no guess — `Int:ptr Confirmed` by a reader, as
     // a found callee's confirmed return (was a `Hypothesis`, as a call
-    // nobody knows). Undeclared, it stays one.
+    // nobody knows) — x64 by a reader of all of `rax`, a pointer's reader.
+    // Undeclared, it stays one.
     for bits in [64, 32] {
         let ptr = Abi::for_bits(bits).ptr;
         let cmp = [site(&reader(bits, |a| a.cmp(eax, 1000)), bits)];
+        let whole = if bits == 64 {
+            [site(&reader(bits, |a| a.cmp(rax, 1000)), bits)]
+        } else {
+            cmp.clone()
+        };
         let f = import_wrapper(bits);
         let at = calls(&f)[0];
         let declared = |size: u16| ReturnHints {
@@ -231,7 +243,7 @@ fn a_declared_import_result_is_a_known_callee() {
             )],
             ..complete()
         };
-        let s = sig_with(bits, &f, &[], &cmp, &declared(ptr));
+        let s = sig_with(bits, &f, &[], &whole, &declared(ptr));
         assert_eq!(shape(s.ret), Some((ValueKind::Int, ptr, Confidence::Confirmed)), "{bits}");
         assert!(!s.ret_width_guessed, "{bits}: {s:?}");
         let s = sig_with(bits, &f, &[], &cmp, &complete());

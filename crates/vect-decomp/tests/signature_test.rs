@@ -253,11 +253,32 @@ fn a_caller_site_reports_what_it_places_and_what_it_reads() {
     assert!(caller_site(&ssa, &fr, &abi, at + 1).is_none(), "по адресу без вызова — None");
     // Функция, видимая целиком и не читающая ничего, параметров не имеет,
     // что бы ни клал вызывающий (`signature_callers_test`); возврат — по
-    // чтению вызывающего.
+    // чтению вызывающего: `add eax, 1` reads the low dword, which confirms
+    // no eight bytes (a `Hypothesis` register); `mov [rbx], rax` all of
+    // `rax`.
+    assert!(!site.ret_full);
     let empty = build(64, |a| a.ret());
     let efr = analyze_frame(&empty, &abi, budget()).value;
     let s = infer_signature(&empty, &efr, &abi, &[], &[site], budget()).value;
     assert_eq!(s.count(), 0);
+    assert_eq!(
+        s.ret,
+        Some(Return { kind: ValueKind::Int, size: 8, confidence: Confidence::Hypothesis })
+    );
+    let whole = build(64, |a| {
+        let mut g = a.create_label();
+        a.sub(rsp, 40)?;
+        a.call(g)?;
+        a.mov(qword_ptr(rbx), rax)?;
+        a.add(rsp, 40)?;
+        a.ret()?;
+        a.set_label(&mut g)?;
+        a.ret()
+    });
+    let wfr = analyze_frame(&whole, &abi, budget()).value;
+    let wsite = caller_site(&whole, &wfr, &abi, call_addr(&whole)).unwrap();
+    assert!(wsite.ret_full);
+    let s = infer_signature(&empty, &efr, &abi, &[], &[wsite], budget()).value;
     assert_eq!(
         s.ret,
         Some(Return { kind: ValueKind::Int, size: 8, confidence: Confidence::Confirmed })

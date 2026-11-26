@@ -139,8 +139,11 @@ fn an_edx_the_function_consumes_is_not_the_high_half() {
     let ret = infer_signature(&callee, &frame, &abi, &[], &[], budget()).value.ret.unwrap();
     assert_eq!(ret.size, 4, "EDX was an address, consumed by the load");
     // Own evidence counts only in the shape of a high half: the upper word of
-    // a wider value (`mul`) or a constant. A loaded EDX without a caller that
-    // reads it is no evidence (a switch index or an address looks the same).
+    // a wider value (`mul`), a constant, or the high half of a double-word
+    // operation beside its low half (`word_pair`). A loaded EDX without a
+    // caller that reads it is no evidence (a switch index or an address
+    // looks the same) — unless it is the word above `eax`'s (`return x;` of
+    // an `__int64 x`).
     let wide = build(32, |a| {
         a.mov(eax, dword_ptr(esp + 4))?;
         a.mul(dword_ptr(esp + 8))?;
@@ -149,14 +152,24 @@ fn an_edx_the_function_consumes_is_not_the_high_half() {
     let frame = analyze_frame(&wide, &abi, budget()).value;
     let ret = infer_signature(&wide, &frame, &abi, &[], &[], budget()).value.ret.unwrap();
     assert_eq!(ret.size, 8, "the high word of a product stays the high half");
-    let loaded = build(32, |a| {
+    for (lo, hi) in [(8, 4), (4, 0x0C), (4, 4)] {
+        let loaded = build(32, |a| {
+            a.mov(eax, dword_ptr(esp + lo))?;
+            a.mov(edx, dword_ptr(esp + hi))?;
+            a.ret()
+        });
+        let frame = analyze_frame(&loaded, &abi, budget()).value;
+        let ret = infer_signature(&loaded, &frame, &abi, &[], &[], budget()).value.ret.unwrap();
+        assert_eq!(ret.size, 4, "{lo} {hi}: a loaded EDX without a reading caller is a leftover");
+    }
+    let pair = build(32, |a| {
         a.mov(eax, dword_ptr(esp + 4))?;
         a.mov(edx, dword_ptr(esp + 8))?;
         a.ret()
     });
-    let frame = analyze_frame(&loaded, &abi, budget()).value;
-    let ret = infer_signature(&loaded, &frame, &abi, &[], &[], budget()).value.ret.unwrap();
-    assert_eq!(ret.size, 4, "a loaded EDX without a reading caller is a leftover");
+    let frame = analyze_frame(&pair, &abi, budget()).value;
+    let ret = infer_signature(&pair, &frame, &abi, &[], &[], budget()).value.ret.unwrap();
+    assert_eq!(ret.size, 8, "the word above eax's: the high half of an __int64");
     // A high half on one exit only: the other exit leaves the entry EDX, so
     // compiled code never meant EDX:EAX (a pointer function with one
     // product path).

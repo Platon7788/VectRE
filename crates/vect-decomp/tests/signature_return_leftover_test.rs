@@ -321,7 +321,13 @@ fn the_declared_leaves_are_asked_at_xmm0_and_at_the_tails_of_a_function_without_
             )],
             ..complete()
         };
-        let cmp = [site(&reader(bits, |a| a.cmp(eax, 1000)), bits)];
+        // x64: confirmed by a reader of all of `rax` (the low dword alone
+        // confirms no eight bytes).
+        let cmp = if bits == 64 {
+            [site(&reader(bits, |a| a.cmp(rax, 1000)), bits)]
+        } else {
+            [site(&reader(bits, |a| a.cmp(eax, 1000)), bits)]
+        };
         let s = sig_with(bits, &f, &[], &cmp, &hints);
         assert_eq!(
             shape(s.ret),

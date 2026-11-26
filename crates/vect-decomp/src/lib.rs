@@ -64,9 +64,9 @@ pub use high_simplify::{simplify, simplify_wrong_add0_to_zero};
 pub use infer::infer;
 pub use names::{DataNames, DataSym, NameLookup};
 pub use signature::{
-    CallerSite, Confidence, Demand, HighHalf, OutParam, Param, ParamLoc, Return, ReturnHints,
-    Signature, SiteHints, ValueKind, caller_site, caller_sites, caller_sites_kept, in_fixpoint,
-    infer_signature, infer_signature_with, tail_targets,
+    CallerSite, Confidence, Demand, HighHalf, OutParam, Param, ParamLoc, ReadWidth, Return,
+    ReturnHints, Signature, SiteHints, ValueKind, caller_site, caller_sites, caller_sites_kept,
+    in_fixpoint, infer_signature, infer_signature_with, tail_targets,
 };
 pub use structure::{CopyStats, Label, Region, RegionId, Structured, SwitchArm, copy_stats};
 pub use structure_build::{

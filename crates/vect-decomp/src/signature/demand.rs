@@ -29,6 +29,23 @@ pub enum Demand {
     Read,
 }
 
+/// x64: what the callers reading a return take of `rax` — those reading the
+/// call's `rax` themselves and those behind callers handing it on (`return
+/// f(x)`, a tail onto the entry: the value reaching them is the callee's,
+/// as wide). Found by the base over the callers' graph (`vect-db`,
+/// `read_width`), as [`Demand`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReadWidth {
+    /// No reader seen.
+    #[default]
+    None,
+    /// Every reader seen takes the low dword alone
+    /// ([`CallerSite::ret_dword`]).
+    Dword,
+    /// Some reader takes all of `rax` ([`CallerSite::ret_full`]).
+    Full,
+}
+
 /// Что база знает о возврате функции сверх её SSA и точек вызова —
 /// [`infer_signature_with`](super::infer_signature_with).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -40,6 +57,9 @@ pub struct ReturnHints {
     /// says nothing of `xmm0`: only this one being `Unused` lets an own
     /// `xmm0` value at the exits be scratch.
     pub float_demand: Demand,
+    /// x64: what the readers behind the callers take of `rax`
+    /// ([`ReadWidth`]), beside the call sites given.
+    pub read_width: ReadWidth,
     /// Адреса вызовов этой функции, чей вызываемый доказанно сохраняет
     /// `eax` (сводка, CS-3: `__security_check_cookie` эпилога /GS). SSA
     /// сигнатуры портит вызов по ABI; у выхода за таким вызовом `eax` —

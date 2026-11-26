@@ -201,10 +201,11 @@ mod sites;
 mod summary;
 mod summary_passes;
 mod varargs;
+mod word_pair;
 mod x87;
 
 pub use compose::{Callee, Summary, compose};
-pub use demand::{Demand, ReturnHints, in_fixpoint};
+pub use demand::{Demand, ReadWidth, ReturnHints, in_fixpoint};
 use entry_uses::{entry_slots, entry_uses, reads_above_the_register, slot_at, slot_of};
 use exit_paths::infer_return;
 use exit_points::{exits, noreturn, preserved};
@@ -427,6 +428,22 @@ pub struct CallerSite {
     /// only where [`ret_lo`](Self::ret_lo) is [`HighHalf::Read`]; a read
     /// through a φ counts as wide.
     pub ret_byte: bool,
+    /// x64: some operation reading the call's `rax` takes more than its low
+    /// dword (`add rsi, rax`, `test rax, rax`, `mov r8, rax`, an address;
+    /// not `lea ecx, [rax+1]`), directly or
+    /// through a φ read so — the caller's compiler knew the callee writes all
+    /// of `rax`: an `int` result's upper half is undefined, and a 32-bit
+    /// write is a zero-extended 8-byte one (`lu_mem traversetable(..)`
+    /// returning `lea eax, ..`). Meaningful only where
+    /// [`ret_lo`](Self::ret_lo) is [`HighHalf::Read`]; x86 — always `false`.
+    pub ret_full: bool,
+    /// x64: every operation reading the call's `rax` takes its low dword
+    /// alone (`test eax, eax`, `mov ecx, eax`, `lea ecx, [rax+1]`; none is
+    /// [`ret_full`](Self::ret_full)): a reader of a 32-bit result — no
+    /// evidence of eight bytes, even where the caller also hands `rax` on to
+    /// its own exit (it only keeps a width from being confirmed). Meaningful only where [`ret_lo`](Self::ret_lo) is
+    /// [`HighHalf::Read`]; x86 — always `false`.
+    pub ret_dword: bool,
 }
 
 /// Старшая половина возврата (`edx` на x86) у вызывающего после вызова —

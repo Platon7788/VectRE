@@ -6,6 +6,7 @@ use super::exit_values::{
     FloatLeaf, IntLeaves, block_value, hi_feeds, high_half_value, loaded, payload_unshared,
     stored_only, use_counts, widen, width_of, zero_written,
 };
+use super::word_pair::pair_high;
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -75,7 +76,12 @@ pub(super) fn infer_return(
     // [`IntLeaves::calls`]): beside an own low word (`if (t < 0) return 0;`
     // after `_time64`: `xor eax, eax; ret`, the call's `edx` left) it is a
     // leftover — a 64-bit `return 0` writes `edx` itself (`xor edx, edx`).
-    let wrote_hi = |h: ValueId, hi: Varnode, own_calls: &[u64]| {
+    // An own write is the high half where it is a product's upper word or a
+    // constant ([`high_half_value`]), or the high half of a double-word
+    // operation whose low half is the `eax` at the exit, `lo` ([`pair_high`]:
+    // `sbb edx, ebx`, `shr edx, cl` beside `shrd eax, edx, cl`, `mov edx,
+    // [ebp-4]` beside `mov eax, [ebp-8]`).
+    let wrote_hi = |h: ValueId, hi: Varnode, own_calls: &[u64], lo: ValueId| {
         let mut stack = vec![h];
         let mut seen = ImageHashSet::default();
         while let Some(v) = stack.pop() {
@@ -95,7 +101,8 @@ pub(super) fn infer_return(
                 Origin::Op => {
                     def.location == Location::Slot(hi)
                         && !is_read(v)
-                        && high_half_value(ssa, defs, v, abi.ptr)
+                        && (high_half_value(ssa, defs, v, abi.ptr)
+                            || pair_high(ssa, defs, &phi_args, v, lo, abi.ptr))
                 }
             };
             if !for_exit && !matches!(def.origin, Origin::Phi) {
@@ -435,9 +442,18 @@ pub(super) fn infer_return(
         // no evidence, and a reading caller confirmed a full register.
         let indirect = op.code == OpCode::BranchInd;
         let tail_bottom = tail && bottom(op.addr);
-        // The bottom proves no high half either: `wide_everywhere` is own
-        // evidence of one at every exit, and this exit has none.
-        if tail_bottom {
+        // A tail beside `Return`s ([`Exits::side`]) is no evidence against
+        // an own high half (`wide_everywhere` above): the compiler tail-jumps
+        // only into a result of the same type, so a target not known, at the
+        // fixpoint's bottom or only inferred `void` returns `edx:eax` too
+        // where an own exit computes `edx`. Cleared there, `__int64 f(o, x) {
+        // if (o->vt) return o->vt->wide(o); return (__int64)x * 1000; }` (`jmp
+        // [eax+8]` beside `imul ecx; ret`) came out `Int:4 Confirmed` by a
+        // reader of `eax`. Without a `Return` the tails are the only
+        // evidence, and one with none proves no high half; an import
+        // declared `void` (grounded) clears it either way.
+        let side_tail = tail && !exits.assumed;
+        if tail_bottom && !side_tail {
             wide_everywhere = false;
         }
         let mirrored = if indirect {
@@ -490,7 +506,11 @@ pub(super) fn infer_return(
                         // An import declared `void` is a grounded one, as at
                         // a call leaf.
                         void_tail |= indirect;
-                        wide_everywhere = false;
+                        // An inferred `void` beside an own high half is no
+                        // evidence against it (`side_tail` above).
+                        if indirect || !side_tail {
+                            wide_everywhere = false;
+                        }
                         int_everywhere = false;
                         int_skipped = true;
                         int_fits = false;
@@ -529,7 +549,11 @@ pub(super) fn infer_return(
             widen(&mut int_guess, abi.ptr);
             int_fits = false;
             int_everywhere = false;
-            wide_everywhere = false;
+            // No high half either, as at a call leaf of such a callee — but
+            // beside `Return`s no evidence against an own one (`side_tail`).
+            if !side_tail {
+                wide_everywhere = false;
+            }
         }
         // Целое: версия `rax`/`eax`, доходящая до выхода.
         for v in reaching(ssa, calls, entries, block, index, abi.ret_int) {
@@ -557,7 +581,8 @@ pub(super) fn infer_return(
             strong_somewhere |= leaves.strong;
             if let Some(hi) = abi.ret_hi {
                 let his = reaching(ssa, calls, entries, block, index, hi);
-                let wrote = !his.is_empty() && his.iter().all(|&h| wrote_hi(h, hi, &leaves.calls));
+                let wrote =
+                    !his.is_empty() && his.iter().all(|&h| wrote_hi(h, hi, &leaves.calls, v));
                 wide_everywhere &= wrote;
                 wide_seen |= wrote;
             }
@@ -675,6 +700,19 @@ pub(super) fn infer_return(
     // (`test al, 4`) or storing its low byte (`mov [m], al`) reads a byte
     // of a value nobody knows (an indirect call's, a guess) as well.
     let byte_fit = int_fits && int_fit_seen && !int_unfit;
+    // x86: `edx` at every `Return` is the entry value — the function keeps
+    // it, so a caller reading `edx` after the call reads its own value
+    // (`/LTCG`: `push edx; call getgclist; mov esi, eax; ..; mov al,
+    // [edx+5]`), no high half.
+    let hi_kept = abi.ret_hi.is_some_and(|hi| {
+        !exits.points.is_empty()
+            && exits.side.is_empty()
+            && !exits.assumed
+            && exits.points.iter().all(|&(b, i)| {
+                let at = reaching(ssa, calls, entries, b, i, hi);
+                !at.is_empty() && at.iter().all(|&v| is_entry_of(ssa, v, hi))
+            })
+    });
     let ret = super::caller_return::decide(
         abi,
         callers,
@@ -688,6 +726,7 @@ pub(super) fn infer_return(
             int_everywhere,
             void_leaf: void_leaf || void_tail,
             byte_fit,
+            hi_kept,
         },
     );
     // Whether the own evidence fits a byte, whatever the callers decided

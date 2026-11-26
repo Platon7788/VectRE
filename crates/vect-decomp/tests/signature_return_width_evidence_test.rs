@@ -397,6 +397,19 @@ fn a_read_through_a_phi_or_of_edx_is_no_byte_read() {
     });
     let s = site(&hi, 32);
     assert_eq!((s.ret_lo, s.ret_byte, s.ret_hi), (HighHalf::Read, true, HighHalf::Read));
-    let r = ret_with(32, &not_equal(32), &[], std::slice::from_ref(&s), &complete());
+    // The callee writes `edx` (here a value it compares, no high half of
+    // its own): the reader's `edx` is the high half.
+    let writes = build(32, |a| {
+        a.xor(eax, eax)?;
+        a.mov(edx, dword_ptr(ecx + 8))?;
+        a.cmp(ecx, edx)?;
+        a.setne(al)?;
+        a.ret()
+    });
+    let r = ret_with(32, &writes, &[], std::slice::from_ref(&s), &complete());
     assert_eq!(shape(r), Some((ValueKind::Int, 8, Confidence::Confirmed)));
+    // A callee keeping `edx` returns none: the reader reads its own `edx`,
+    // kept across the call, and its byte read decides.
+    let r = ret_with(32, &not_equal(32), &[], std::slice::from_ref(&s), &complete());
+    assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Confirmed)));
 }

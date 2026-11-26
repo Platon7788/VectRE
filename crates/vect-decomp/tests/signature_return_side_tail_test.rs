@@ -213,6 +213,13 @@ fn an_import_tail_returns_the_declared_result() {
     for bits in [64, 32] {
         let ptr = Abi::for_bits(bits).ptr;
         let reads = [site(&reader(bits, |a| a.cmp(eax, 1000)), bits)];
+        // x64: eight bytes a reader of all of `rax` confirms, not one of
+        // its low dword (`return (int)strlen(s);` reads `eax` too).
+        let whole = if bits == 64 {
+            [site(&reader(bits, |a| a.cmp(rax, 1000)), bits)]
+        } else {
+            reads.clone()
+        };
         for beside in [false, true] {
             let tag = format!("{bits} beside {beside}");
             let (f, at) = import_tail(bits, beside);
@@ -223,7 +230,7 @@ fn an_import_tail_returns_the_declared_result() {
                 "{tag}: {s:?}"
             );
             // Declared a pointer (`strchr`) or `size_t` (`strlen`).
-            let s = sig_with(bits, &f, &[], &reads, &declared(at, int(ptr, Confidence::Confirmed)));
+            let s = sig_with(bits, &f, &[], &whole, &declared(at, int(ptr, Confidence::Confirmed)));
             assert_eq!(
                 shape(s.ret),
                 Some((ValueKind::Int, ptr, Confidence::Confirmed)),
@@ -331,4 +338,105 @@ fn x86_a_tail_into_an_inferred_word_beside_an_own_high_half_keeps_it() {
     let at = tails(&f, 32)[0];
     let s = sig_with(32, &f, &[(at, &g)], &reads, &some_callers);
     assert_eq!(s.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Int, 4)), "tail alone: {s:?}");
+}
+
+/// The target of a side tail beside an own wide `Return` ([`wide_or_tail`]).
+#[derive(Clone, Copy, Debug)]
+enum Tail {
+    /// `jmp [eax+8]` / `jmp [rax+10h]`: a vtable slot, no declaration.
+    Indirect,
+    /// `jmp G`: a found target nothing is known of.
+    Direct,
+}
+
+/// `__int64 f(Obj *o, int x) { if (o->vt) return o->vt->wide(o); return
+/// (__int64)x * 1000; }`: x86 `mov eax, [ecx]; test eax, eax; je z; <tail>;
+/// z: mov eax, [esp+8]; mov ecx, 1000; imul ecx; ret` — `edx` the product's
+/// high word. x64 the same shape with a word product (`imul eax, edx, 1000`).
+/// The tail's address with it.
+fn wide_or_tail(bits: u32, tail: Tail) -> (SsaFunc, u64) {
+    let ssa = build(bits, |a| {
+        let mut z = a.create_label();
+        if bits == 64 {
+            a.mov(rax, qword_ptr(rcx))?;
+            a.test(rax, rax)?;
+            a.je(z)?;
+            match tail {
+                Tail::Indirect => a.jmp(qword_ptr(rax + 0x10))?,
+                Tail::Direct => a.jmp(G)?,
+            }
+            a.set_label(&mut z)?;
+            a.imul_3(eax, edx, 1000)?;
+        } else {
+            a.mov(ecx, dword_ptr(esp + 4))?;
+            a.mov(eax, dword_ptr(ecx))?;
+            a.test(eax, eax)?;
+            a.je(z)?;
+            match tail {
+                Tail::Indirect => a.jmp(dword_ptr(eax + 8))?,
+                Tail::Direct => a.jmp(G32)?,
+            }
+            a.set_label(&mut z)?;
+            a.mov(eax, dword_ptr(esp + 8))?;
+            a.mov(ecx, 1000)?;
+            a.imul(ecx)?;
+        }
+        a.ret()
+    });
+    let at = tails(&ssa, bits);
+    assert_eq!(at.len(), 1, "{bits} {tail:?}: {at:?}");
+    (ssa, at[0])
+}
+
+#[test]
+fn x86_a_side_tail_into_a_target_not_known_keeps_an_own_high_half() {
+    // review 9e336178 #1: beside `imul ecx; ret` (`edx:eax` computed for the
+    // exit), a tail into a vtable slot, a found target not known (an
+    // excluded region, a refused frame: `Signature::bottom`), the own
+    // component at the fixpoint's bottom, or a target only inferred `void`
+    // cleared the own high half: `Int:4 Confirmed` by a visible reader of
+    // `eax`, where only a reader of `edx` may decide the width. The tail is
+    // no evidence against it: `Int:8`, a guess.
+    let reads = [site(&reader(32, |a| a.cmp(eax, 1000)), 32)];
+    let some_callers = ReturnHints { demand: Demand::Read, ..Default::default() };
+    let wide_guess = Some((ValueKind::Int, 8, Confidence::Hypothesis));
+    let abi = Abi::for_bits(32);
+    let unknown = Signature::bottom(&abi);
+    let mut inferred_void = Signature::bottom(&abi);
+    inferred_void.confidence = Confidence::Hypothesis;
+    inferred_void.ret = None;
+
+    let (f, _) = wide_or_tail(32, Tail::Indirect);
+    let s = sig_with(32, &f, &[], &reads, &some_callers);
+    assert_eq!(shape(s.ret), wide_guess, "indirect: {s:?}");
+    // Every caller known, none reading `edx`: the word.
+    let s = sig_with(32, &f, &[], &reads, &complete());
+    assert_eq!(s.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Int, 4)), "indirect: {s:?}");
+
+    let (f, at) = wide_or_tail(32, Tail::Direct);
+    let s = sig_with(32, &f, &[(at, &unknown)], &reads, &some_callers);
+    assert_eq!(shape(s.ret), wide_guess, "not known: {s:?}");
+    let pending = ReturnHints { recursive: vec![at], ..some_callers.clone() };
+    let s = sig_with(32, &f, &[(at, &unknown)], &reads, &pending);
+    assert_eq!(shape(s.ret), wide_guess, "bottom: {s:?}");
+    let s = sig_with(32, &f, &[(at, &inferred_void)], &reads, &some_callers);
+    assert_eq!(shape(s.ret), wide_guess, "inferred void: {s:?}");
+}
+
+#[test]
+fn x64_a_side_tail_into_a_target_not_known_is_a_guess_beside_an_own_word() {
+    // The x64 counterpart: beside an own word (`imul eax, edx, 1000; ret`),
+    // a tail into a vtable slot or a found target not known is a full
+    // register of a width nobody knows — a guess, never the word confirmed
+    // by a reader of `eax`.
+    let reads = [site(&reader(64, |a| a.cmp(eax, 1000)), 64)];
+    let some_callers = ReturnHints { demand: Demand::Read, ..Default::default() };
+    let guess = Some((ValueKind::Int, 8, Confidence::Hypothesis));
+    let unknown = Signature::bottom(&Abi::for_bits(64));
+    let (f, _) = wide_or_tail(64, Tail::Indirect);
+    let s = sig_with(64, &f, &[], &reads, &some_callers);
+    assert_eq!(shape(s.ret), guess, "indirect: {s:?}");
+    let (f, at) = wide_or_tail(64, Tail::Direct);
+    let s = sig_with(64, &f, &[(at, &unknown)], &reads, &some_callers);
+    assert_eq!(shape(s.ret), guess, "not known: {s:?}");
 }

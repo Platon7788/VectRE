@@ -237,3 +237,35 @@ fn a_dropped_signed_division_by_minus_one_is_evaluated_again() {
         assert_eq!(repairs(&s), usize::from(trap), "divisor {divisor:#x}");
     }
 }
+
+#[test]
+fn all_ones_or_and_zero_and_read_no_variable() {
+    // `or eax, -1` (MSVC's short `mov eax, -1`) and `and eax, 0`: the
+    // constant, the register not read — after a `void` call it was a read
+    // of the callee's clobber (`call lua_xmove; or eax, -1`). Over a load
+    // they keep it; `or eax, 1` reads the register.
+    for code in [OpCode::IntOr, OpCode::IntAnd] {
+        let c = if code == OpCode::IntOr { 0xFFFF_FFFF } else { 0 };
+        for flip in [false, true] {
+            let var = simplified(|h, t0, _, _| {
+                let k = konst(h, c, 4);
+                let args = if flip { [k, t0] } else { [t0, k] };
+                op(h, code, &args, 4)
+            });
+            assert!(
+                matches!(var.high.expr(var.root), ExprKind::Const { value, .. } if *value == c),
+                "{code:?} {flip}"
+            );
+        }
+        let read = simplified(|h, _, _, load| {
+            let k = konst(h, c, 4);
+            op(h, code, &[load, k], 4)
+        });
+        assert!(loads(&read), "{code:?}: the load is gone");
+    }
+    let one = simplified(|h, t0, _, _| {
+        let k = konst(h, 1, 4);
+        op(h, OpCode::IntOr, &[t0, k], 4)
+    });
+    assert!(!matches!(one.high.expr(one.root), ExprKind::Const { .. }));
+}

@@ -229,6 +229,17 @@ pub(crate) fn caller_site_in(
                 || (!low.wide[v.index()] && !reaches_exit(ctx, ssa, abi.ret_int, v))
         })
     };
+    // x64: read beyond the low dword ([`CallerSite::ret_full`]).
+    let ret_full = int_used && abi.bits == 64 && {
+        let low = ctx.hi_read.get_or_init(|| low_reads(ssa, abi.ptr));
+        calls.get(&at).into_iter().flatten().any(|&v| {
+            ssa.values[v.index()].location == Location::Slot(abi.ret_int) && low.full[v.index()]
+        })
+    };
+    // x64: read by the low dword alone ([`CallerSite::ret_dword`]). Also
+    // handed to the caller's exit, it is still no evidence of eight bytes:
+    // the rule only keeps a width from being confirmed.
+    let ret_dword = int_used && !ret_full && abi.bits == 64;
     let xmm_read = abi.bits == 64 && used(abi.ret_float);
     let ret_used = if x87_double {
         Some(ValueKind::Float)
@@ -254,6 +265,8 @@ pub(crate) fn caller_site_in(
         ret_lo,
         ret_xmm,
         ret_byte,
+        ret_full,
+        ret_dword,
     })
 }
 
@@ -610,7 +623,11 @@ pub(super) fn call_ops(ssa: &SsaFunc) -> ImageHashMap<u64, (usize, usize)> {
 
 /// Что вызывающий делает с `edx` вызова `at` ([`HighHalf`]): читает
 /// операцией (сама или через φ, который читают), или отдаёт как есть в
-/// свой `Return`, или ни то ни другое.
+/// свой `Return` — directly or behind φs, as `eax` ([`exit_lo`]: `-Od`
+/// `return hash_search(t, j);` reaches the shared epilogue through the φ
+/// beside `xor edx, edx` of the other `return`s; read as no exit, every
+/// caller "ignored" `edx` and narrowed a `lua_Unsigned` to `Int:4
+/// Confirmed`), — или ни то ни другое.
 fn high_half(ctx: &SiteCtx, ssa: &SsaFunc, abi: &Abi, at: u64, hi: Varnode) -> HighHalf {
     let results: Vec<ValueId> = ctx
         .calls
@@ -624,17 +641,9 @@ fn high_half(ctx: &SiteCtx, ssa: &SsaFunc, abi: &Abi, at: u64, hi: Varnode) -> H
     if results.iter().any(|&v| read.get(v.index()).copied().unwrap_or(false)) {
         return HighHalf::Read;
     }
-    let exits = ctx.exit_hi.get_or_init(|| {
-        let mut out = ImageHashSet::default();
-        for (bi, b) in ssa.blocks.iter().enumerate() {
-            for (oi, op) in b.ops.iter().enumerate() {
-                if op.code == OpCode::Return {
-                    out.extend(reaching(ssa, &ctx.calls, &ctx.entries, bi, oi, hi));
-                }
-            }
-        }
-        out
-    });
+    let exits = ctx
+        .exit_hi
+        .get_or_init(|| exit_versions(ctx, ssa, hi, |op| op.code == OpCode::Return, false));
     if results.iter().any(|v| exits.contains(v)) {
         return HighHalf::Forwarded;
     }

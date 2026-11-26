@@ -269,9 +269,17 @@ pub(crate) fn signature_compute<'db>(
         Default::default()
     };
     let (void_grounded, declared) = declared_leaves(db, img, ssa, &fr.value, &abi, &keeps);
+    // x64: what the readers, behind the callers handing the result on too,
+    // take of `rax` (`read_width`: no signature read either).
+    let read_width = if abi.bits == 64 {
+        *super::demand_query::read_width(db, img, f)
+    } else {
+        Default::default()
+    };
     let hints = ReturnHints {
         demand: *super::demand_query::ret_demand(db, img, f),
         float_demand,
+        read_width,
         kept: keeps.kept,
         unproven: keeps.unproven,
         void_grounded,

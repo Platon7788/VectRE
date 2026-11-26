@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use vect_decomp::signature::{CallerSite, Demand, HighHalf};
+use vect_decomp::signature::{CallerSite, Demand, HighHalf, ReadWidth};
 use vect_ir::ImageHashSet;
 
 use super::signature_query::{call_facts, sites_for};
@@ -85,6 +85,56 @@ pub(crate) fn float_demand<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'d
         |site| site.ret_xmm,
         |db, img, entry| *ret_demand(db, img, Function::new(db, entry)) == Demand::Read,
     )
+}
+
+/// x64: what the readers of `f`'s integer return take of `rax`
+/// ([`ReadWidth`]): the walk of [`ret_demand`] up through the callers
+/// handing the result on (`return f(x)`, a tail onto the entry), by every
+/// reading site's width — one taking all of `rax`
+/// ([`CallerSite::ret_full`]) decides `Full`, any other reader seen makes
+/// `Dword`. What the walk does not see (a caller past [`CALLERS_MAX`] or in
+/// an excluded region, the visits past [`DEMAND_VISITS_MAX`]) adds
+/// nothing: `Dword` only keeps eight bytes from being confirmed, and `None`
+/// any width. No signature is read, as for the demand.
+#[salsa::tracked]
+pub(crate) fn read_width<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> ReadWidth {
+    let graph = call_graph(db, img);
+    let jumps = jump_callers(db, img);
+    let mut width = ReadWidth::None;
+    let mut seen: ImageHashSet<u64> = ImageHashSet::default();
+    let mut work: VecDeque<u64> = VecDeque::from([f.entry(db)]);
+    while let Some(entry) = work.pop_front() {
+        if !seen.insert(entry) {
+            continue;
+        }
+        if seen.len() > DEMAND_VISITS_MAX {
+            break;
+        }
+        let callers = graph.callers.get(&entry).map_or(&[][..], Vec::as_slice);
+        if callers.len() > CALLERS_MAX {
+            continue;
+        }
+        for &caller in callers {
+            if excluded_region(db, img, caller).is_some() {
+                continue;
+            }
+            let facts = call_facts(db, img, Function::new(db, caller));
+            for site in sites_for(&facts.sites, entry) {
+                match site.ret_lo {
+                    HighHalf::Read if site.ret_full => return ReadWidth::Full,
+                    HighHalf::Read => width = ReadWidth::Dword,
+                    HighHalf::Forwarded => work.push_back(caller),
+                    HighHalf::Unused => {}
+                }
+            }
+        }
+        for &from in jumps.get(&entry).map_or(&[][..], Vec::as_slice) {
+            if excluded_region(db, img, from).is_none() {
+                work.push_back(from);
+            }
+        }
+    }
+    width
 }
 
 /// Обход [`ret_demand`] по слоту, который `pick` берёт у точки вызова;

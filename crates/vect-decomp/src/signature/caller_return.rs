@@ -28,6 +28,9 @@ pub(super) struct OwnReturn {
     /// ([`super::exit_values::IntLeaves::unfit`]): the own evidence is a
     /// byte return, which the callers reading only the low byte confirm.
     pub(super) byte_fit: bool,
+    /// x86: `edx` at every `Return` is the entry value: a caller reading it
+    /// after the call reads its own value, kept across the call.
+    pub(super) hi_kept: bool,
 }
 
 /// The return the callers and the own evidence (`own`) decide together.
@@ -46,6 +49,7 @@ pub(super) fn decide(
         int_everywhere,
         void_leaf,
         byte_fit,
+        hi_kept,
     } = own;
     let demand = hints.demand;
     // x86 `edx:eax`: вызывающие сильнее своих признаков и тут. Компилятор
@@ -55,8 +59,10 @@ pub(super) fn decide(
     // остаток вычисления (`mov edx, [ecx+8]` по дороге). "Ни один" needs
     // every call known ([`ReturnHints::callers_complete`]), as the byte rule
     // below: the visible callers of a vtable slot or a callback ignoring
-    // `edx` say nothing of the unseen ones that may read it.
-    let hi_read = callers.iter().any(|c| c.ret_hi == HighHalf::Read);
+    // `edx` say nothing of the unseen ones that may read it. A function
+    // keeping `edx` (`hi_kept`) returns no high half, whatever its callers
+    // read of their own `edx`.
+    let hi_read = !hi_kept && callers.iter().any(|c| c.ret_hi == HighHalf::Read);
     if abi.ret_hi.is_some() {
         if hi_read {
             int = Some(int.map_or(8, |w| w.max(8)));
@@ -67,6 +73,31 @@ pub(super) fn decide(
             int = int.map(|w| w.min(abi.ptr));
         }
     }
+
+    // x64: the width the reading callers take of `rax`. One reading beyond
+    // the low dword ([`CallerSite::ret_full`]) saw all of `rax` written:
+    // eight bytes, whatever the own evidence — a 32-bit write zero-extends
+    // (`lu_mem traversetable(..)` ends in `lea eax, ..`; its caller does
+    // `add rsi, rax`). Reading callers that all take the low dword alone
+    // ([`CallerSite::ret_dword`]) confirm no eight bytes: an `int` computed
+    // in 64-bit registers is left whole in `rax` (`lua_gettop`: `sub rax,
+    // [rdx]; sar rax, 4; ret`), and `return cast_int(loadUnsigned(S))` hands
+    // on a `size_t`'s `rax` — the own width alone decides, a guess
+    // (`dword_only` below). A reader handing `rax` on whole (`mov r8, rax`
+    // for a call) says nothing either way.
+    // The readers behind callers handing the result on count as well
+    // ([`ReturnHints::read_width`]).
+    let lo_readers = || callers.iter().filter(|c| c.ret_lo == HighHalf::Read);
+    let full_read =
+        abi.bits == 64 && (lo_readers().any(|c| c.ret_full) || hints.read_width == ReadWidth::Full);
+    if full_read {
+        int = Some(int.map_or(8, |w| w.max(8)));
+    }
+    // Behind a forwarder too: `-Od` `propagatemark`'s `return
+    // traversetable(g, h);` of an `lu_mem` computed by `mov eax, ..` — its
+    // readers add all of `rax` (was `Int:4 Confirmed`).
+    let some_reader = lo_readers().next().is_some() || hints.read_width != ReadWidth::None;
+    let dword_only = abi.bits == 64 && !full_read && some_reader;
 
     // Вызывающий, который читает результат, сильнее собственных признаков:
     // он видел, что значение кому-то нужно.
@@ -157,9 +188,11 @@ pub(super) fn decide(
     // The width rests on a guess ([`IntLeaves::guess`]) where the widest
     // guessed width is the width and exceeds every leaf known for sure: a
     // guessed callee leaf beside an own leaf of the same width decides
-    // nothing. A width the byte-reading callers decided rests on them.
-    let width_guessed =
-        !narrowed && int_guess.is_some_and(|g| int == Some(g) && sure.is_none_or(|s| g > s));
+    // nothing. A width the byte-reading callers decided rests on them, and
+    // so does one a caller reading all of `rax` decided (`full_read`).
+    let width_guessed = !narrowed
+        && !full_read
+        && int_guess.is_some_and(|g| int == Some(g) && sure.is_none_or(|s| g > s));
     let width = |kind: ValueKind| match kind {
         ValueKind::Int => int.unwrap_or(abi.ptr),
         ValueKind::Float => float.unwrap_or(8),
@@ -173,11 +206,14 @@ pub(super) fn decide(
             // that rests on a guess ([`IntLeaves::guess`]: `return g(..)` of
             // a `Hypothesis` `Int:4`, a call not proven to keep `eax`).
             let wide_guess = abi.bits == 32 && size > abi.ptr && !hi_read;
-            let confidence = if kind == ValueKind::Int && (wide_guess || width_guessed) {
-                Confidence::Hypothesis
-            } else {
-                Confidence::Confirmed
-            };
+            // x64: eight bytes only the callers reading the low dword met.
+            let dword_guess = dword_only && size > 4;
+            let confidence =
+                if kind == ValueKind::Int && (wide_guess || width_guessed || dword_guess) {
+                    Confidence::Hypothesis
+                } else {
+                    Confidence::Confirmed
+                };
             Some(Return { kind, size, confidence })
         }
         (None, Some(size), _) => {

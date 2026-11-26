@@ -208,6 +208,14 @@ fn rules() -> Vec<Rewrite<HighLang, ()>> {
         // исход. Выброшенное деление вычисляется заново ([`traps`]).
         rewrite!("mul-0"; "(* ?w ?x ?c)" => "?c" if is_zero("?c") if effects::pure("?x")),
         rewrite!("mul-0-comm"; "(* ?w ?c ?x)" => "?c" if is_zero("?c") if effects::pure("?x")),
+        // `or r, -1` (MSVC's short `mov r, -1`) and `and r, 0` write the
+        // constant and read nothing: kept, the C read the register — a
+        // callee's clobber after a `void` call (`call lua_xmove; or eax,
+        // -1`) printed as a read of an undefined value.
+        rewrite!("and-0"; "(& ?w ?x ?c)" => "?c" if is_zero("?c") if effects::pure("?x")),
+        rewrite!("and-0-comm"; "(& ?w ?c ?x)" => "?c" if is_zero("?c") if effects::pure("?x")),
+        rewrite!("or-ones"; "(IntOr ?w ?x ?c)" => "?c" if is_ones("?c") if effects::pure("?x")),
+        rewrite!("or-ones-comm"; "(IntOr ?w ?c ?x)" => "?c" if is_ones("?c") if effects::pure("?x")),
         rewrite!("add-sub"; "(- ?w (+ ?wa ?x ?y) ?y)" => "?x" if effects::pure("?y")),
         rewrite!("add-sub-comm"; "(- ?w (+ ?wa ?y ?x) ?y)" => "?x" if effects::pure("?y")),
         rewrite!("subpiece-zext"; "(subpiece ?w (zext ?wz ?x) ?off)" => "?x"
@@ -298,6 +306,21 @@ fn is_zero(var: &'static str) -> impl Fn(&mut EGraph<HighLang, ()>, Id, &Subst) 
 
 fn is_one(var: &'static str) -> impl Fn(&mut EGraph<HighLang, ()>, Id, &Subst) -> bool {
     class_const(var, |c| c == 1)
+}
+
+/// Every bit of the constant's width set (`-1` of its size).
+fn is_ones(var: &'static str) -> impl Fn(&mut EGraph<HighLang, ()>, Id, &Subst) -> bool {
+    let var = v(var);
+    move |egraph, _, subst| {
+        egraph[subst[var]].iter().any(|n| match n {
+            HighLang::Const(c) => {
+                let mask =
+                    if c.size >= 8 { u64::MAX } else { (1u64 << (u32::from(c.size) * 8)) - 1 };
+                c.size > 0 && c.value & mask == mask
+            }
+            _ => false,
+        })
+    }
 }
 
 fn is_pow2(var: &'static str) -> impl Fn(&mut EGraph<HighLang, ()>, Id, &Subst) -> bool {

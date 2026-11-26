@@ -557,11 +557,17 @@ fn a_width_a_member_did_not_confirm_stays_a_guess_in_the_component() {
     // `g: return f(s);` by a call or a tail alone, a caller comparing `eax`;
     // `f`'s `Int:ptr` is a `Hypothesis` that only lacks a reader of its own
     // (no guessed width). Outside the component the full register is as sure
-    // as `f`'s first reader would make it; into the own component it stays
-    // a guess — the component's width is the one the fixpoint computes.
+    // as `f`'s first reader would make it (x64: one reading all of `rax`);
+    // into the own component it stays a guess — the component's width is
+    // the one the fixpoint computes.
     for bits in [64, 32] {
         let ptr = Abi::for_bits(bits).ptr;
         let cmp = [site(&reader(bits, |a| a.cmp(eax, 1000)), bits)];
+        let whole = if bits == 64 {
+            [site(&reader(bits, |a| a.cmp(rax, 1000)), bits)]
+        } else {
+            cmp.clone()
+        };
         let f_sig = int_callee(bits, ptr, Confidence::Hypothesis);
         let by_call = forwarder(bits);
         let by_tail = tail_forwarder(bits);
@@ -570,14 +576,14 @@ fn a_width_a_member_did_not_confirm_stays_a_guess_in_the_component() {
             ("tail", &by_tail, tail_at(bits, &by_tail, if bits == 64 { F } else { F32 })),
         ];
         for (tag, g, at) in forms {
-            let run = |recursive: Vec<u64>| {
+            let run = |recursive: Vec<u64>, readers: &[CallerSite]| {
                 let hints = ReturnHints { recursive, ..complete() };
-                shape(sig_with(bits, g, &[(at, &f_sig)], &cmp, &hints).ret)
+                shape(sig_with(bits, g, &[(at, &f_sig)], readers, &hints).ret)
             };
             let sure = Some((ValueKind::Int, ptr, Confidence::Confirmed));
-            assert_eq!(run(Vec::new()), sure, "{bits} {tag}: outside");
+            assert_eq!(run(Vec::new(), &whole), sure, "{bits} {tag}: outside");
             let guess = Some((ValueKind::Int, ptr, Confidence::Hypothesis));
-            assert_eq!(run(vec![at]), guess, "{bits} {tag}: in the component");
+            assert_eq!(run(vec![at], &cmp), guess, "{bits} {tag}: in the component");
         }
     }
 }
