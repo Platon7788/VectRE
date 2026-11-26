@@ -16,7 +16,7 @@
 //! Здесь — то, что остаётся за VectRE: какие байты снимка видит анализ
 //! (набор происхождений [`ANALYSED`]), секции образа, политика `RGN0038`
 //! (исполняемая отображённая секция файла — не код по умолчанию) и ключ
-//! образа ([`snapshot_keys`]).
+//! образа ([`snapshot_identity`]).
 
 use std::path::{Path, PathBuf};
 
@@ -40,7 +40,7 @@ mod sections;
 mod tests;
 
 pub use info::{SkippedModule, SnapshotInfo, SnapshotModule, SnapshotRegion};
-pub use keys::{SnapshotKeys, snapshot_identity, snapshot_keys};
+pub use keys::snapshot_identity;
 
 /// Имя главного манифеста папки.
 pub const MANIFEST_NAME: &str = "dump_manifest.json";

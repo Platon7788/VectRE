@@ -33,98 +33,18 @@ pub fn store_path(samples_dir: &Path, sha256: &[u8; 32]) -> PathBuf {
     samples_dir.join(&h[..2]).join(format!("{h}.vectre"))
 }
 
-/// Где хранилище образца ([`resolve`]) и что с ним сделано.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Resolved {
-    /// Путь хранилища под ключом образа ([`store_path`]).
-    pub path: PathBuf,
-    /// F24: строка о хранилище под ключом до F24 — перенесено, оставлено
-    /// рядом (есть оба) или не перенесено (почему); `None` — его нет.
-    pub note: Option<String>,
-}
-
-/// Путь хранилища образца `image` под `samples_dir` ([`store_path`]), с
-/// переносом хранилища папки дампа, записанного под её ключом до F24
-/// (`PreparedImage::legacy_sha256`).
-///
-/// **Безопасно при сбое.** Старый файл копируется во временный рядом с
-/// новым путём, в копии запись образа и штамп индекса функций переносятся
-/// на новый ключ, копия появляется под новым именем жёсткой ссылкой (как
-/// создание: атомарно, существующий файл не заменяется), и только после
-/// этого старый файл удаляется. Сбой на любом шаге оставляет старый файл
-/// целым; сбой после ссылки — оба файла, и тогда берётся новый, а старый
-/// остаётся со строкой в `note` (его не затирают и не сливают).
-///
-/// # Errors
-/// Только ввод-вывод самого каталога; сбой переноса — строка в `note`, путь —
-/// новый (знания старого файла в этот раз не видны, файл цел).
-pub fn resolve(samples_dir: &Path, image: &PreparedImage) -> Result<Resolved, Error> {
-    let path = store_path(samples_dir, &image.sha256());
-    let Some(old) = image.legacy_sha256().filter(|old| *old != image.sha256()) else {
-        return Ok(Resolved { path, note: None });
-    };
-    let legacy = store_path(samples_dir, &old);
-    if !legacy.is_file() {
-        return Ok(Resolved { path, note: None });
-    }
-    if path.is_file() {
-        let note = format!(
-            "two sample stores for this dump folder: {} (its key) is used, {} (its pre-F24 key) \
-             is left as it is",
-            path.display(),
-            legacy.display()
-        );
-        return Ok(Resolved { path, note: Some(note) });
-    }
-    let note = match move_store(&legacy, &path, &old, &image.sha256()) {
-        Ok(()) => format!(
-            "sample store moved from the dump folder's pre-F24 key: {} → {}",
-            legacy.display(),
-            path.display()
-        ),
-        Err(e) => format!(
-            "the sample store under the dump folder's pre-F24 key ({}) was not moved: {e}; it is \
-             left as it is",
-            legacy.display()
-        ),
-    };
-    Ok(Resolved { path, note: Some(note) })
-}
-
-/// Перенос хранилища `from` (ключ `old`) в `to` (ключ `new`) — см. [`resolve`].
-fn move_store(from: &Path, to: &Path, old: &[u8; 32], new: &[u8; 32]) -> Result<(), Error> {
-    if let Some(dir) = to.parent() {
-        std::fs::create_dir_all(dir).map_err(Error::Io)?;
-    }
-    let mut name = to.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
-    name.push(format!(".{}-migrate.tmp", std::process::id()));
-    let tmp = to.with_file_name(name);
-    let _ = std::fs::remove_file(&tmp);
-    let built = (|| {
-        std::fs::copy(from, &tmp).map_err(Error::Io)?;
-        let project = Project::open(&tmp)?;
-        let id = project.sample_image_id()?;
-        if !project.rekey_image(id, old, new)? {
-            return Err(Error::NotAVectre(format!(
-                "{} holds another sample, not {}",
-                from.display(),
-                hex(old)
-            )));
-        }
-        drop(project);
-        match std::fs::hard_link(&tmp, to) {
-            Ok(()) => Ok(()),
-            // Другой хост перенёс его раньше — берём его.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(e) => Err(Error::Io(e)),
-        }
-    })();
-    let _ = remove(&tmp);
-    built?;
-    // Новый файл на месте — старый можно убрать (не вышло — останутся оба,
-    // и следующий вызов возьмёт новый).
-    let _ = std::fs::remove_file(from);
-    Ok(())
+/// Путь `path` — путь хранилища образца по [`store_path`]:
+/// `<…>/<hh>/<sha256>.vectre`, где `hh` — первые два знака sha256 (так
+/// отказ файла другого формата говорит о хранилище, а не о проекте, и когда
+/// его `meta` не прочитать).
+#[must_use]
+pub(crate) fn is_store_path(path: &Path) -> bool {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let parent = path.parent().and_then(Path::file_name).map(|s| s.to_string_lossy().into_owned());
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("vectre"))
+        && stem.len() == 64
+        && stem.bytes().all(|b| b.is_ascii_hexdigit())
+        && parent.is_some_and(|p| stem.get(..2).is_some_and(|h| h.eq_ignore_ascii_case(&p)))
 }
 
 /// Знания пользователя об образе ([`Project::sample_knowledge`],

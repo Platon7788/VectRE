@@ -1,5 +1,5 @@
 //! APPDIR: где лежат файлы — раздел «Где лежат файлы» в Настройки → Проекты,
-//! тосты переезда каталога приложения и первого хранилища образца; DUP-1 —
+//! тост первого хранилища образца; DUP-1 —
 //! где образец уже открыт (одна вкладка на образец) и выбор «без проекта →
 //! в проект».
 //! Продолжение таблицы `keys.rs` через `edit_keys!`: тот же формат
@@ -37,19 +37,6 @@ macro_rules! place_keys {
         "Правки образца «{name}» без проекта сохраняются в {path} (файл создан этой правкой; папка — Настройки → Проекты)",
         "Edits of «{name}» without a project are kept in {path} (the file was made by this edit; the folder — Settings → Projects)",
     ),
-    AppDirMoved => (
-        "Файлы VectRE перенесены ({n}) из {from} в {to}: каталог приложения теперь рядом с программой",
-        "VectRE files moved ({n}) from {from} to {to}: the app directory is now next to the program",
-    ),
-    AppDirMoveKept => (
-        "Обе копии сохранены: новее — {kept}, другая — {bak}",
-        "Both copies kept: the newer at {kept}, the other at {bak}",
-    ),
-    AppDirMoveRebased => (
-        "Каталог артефактов переехал вместе с ним: {from} → {to}",
-        "The artifacts directory moved along: {from} → {to}",
-    ),
-    AppDirMoveFailed => ("Не перенесено, осталось на месте: {err}", "Not moved, left in place: {err}"),
     SampleOpenInProject => (
         "«{name}» уже открыт в проекте {project} — выбрана его вкладка",
         "«{name}» is already open in project {project} — its tab is selected",

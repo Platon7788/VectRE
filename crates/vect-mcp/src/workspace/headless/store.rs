@@ -26,6 +26,9 @@ pub(super) struct Stores {
     prepared: Mutex<HashMap<PathBuf, (FileMeta, PreparedImage)>>,
     /// Путь хранилища → (штамп файла, прочитанное).
     read: Mutex<HashMap<PathBuf, (FileMeta, Arc<StoreCache>)>>,
+    /// Хранилище другого формата → штамп файла, о котором уже сказано в
+    /// журнале (раз на файл и штамп, не на каждый вызов).
+    refused: Mutex<HashMap<PathBuf, FileMeta>>,
 }
 
 /// Прочитанное из хранилища образца.
@@ -119,17 +122,17 @@ impl Headless {
     ) -> Result<Option<(PathBuf, PreparedImage)>, ProjectFailure> {
         let Some(dir) = self.samples_dir() else { return Ok(None) };
         let image = self.prepared(slot)?;
-        // F24: хранилище папки дампа под ключом до F24 — под новый ключ.
-        let resolved = samples::resolve(&dir, &image)?;
-        if let Some(note) = &resolved.note {
-            tracing::info!(target: "vect_project", path = %slot.key.display(), "{note}");
-        }
-        Ok(Some((resolved.path, image)))
+        Ok(Some((samples::store_path(&dir, &image.sha256()), image)))
     }
 
     /// Прочитанное из хранилища слота: нет каталога или файла — `None`
     /// (как без проекта: имён нет, вывод тот же, что у `vectre` без
     /// проекта). Сверяется по штампу файла хранилища.
+    ///
+    /// Хранилище другого формата (`format_note`) — тоже `None`: оно лишь
+    /// добавка к анализу, и чтение образа без него идёт как без хранилища;
+    /// файл не меняется, предупреждение — раз на файл и штамп. Запись в него
+    /// ([`Self::write_store`], [`Self::undo_store`]) по-прежнему отказ.
     fn store_cache(&self, slot: &ImageSlot) -> Result<Option<Arc<StoreCache>>, ProjectFailure> {
         let Some((path, prepared)) = self.store_of(slot)? else { return Ok(None) };
         let Ok(stamp) = FileMeta::of(&path) else { return Ok(None) };
@@ -138,7 +141,17 @@ impl Headless {
         {
             return Ok(Some(Arc::clone(cache)));
         }
-        let held = open_patiently(&path, true, PEER_WAIT)?;
+        let held = match open_patiently(&path, true, PEER_WAIT) {
+            Ok(held) => held,
+            Err(e) if e.format_note().is_some() => {
+                if lock(&self.stores.refused).insert(path.clone(), stamp) != Some(stamp) {
+                    tracing::warn!(store = %path.display(), %e,
+                        "sample store not read: another format — analysed without it");
+                }
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
         held.check_sample(&prepared.sha256())?;
         let id = held.sample_image_id()?;
         let image = slot.image();

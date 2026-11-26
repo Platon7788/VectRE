@@ -32,7 +32,9 @@ enum MenuCmd {
         image_id: u64,
         sha: [u8; 32],
     },
-    /// SCR-2: «Очистить сохранённый анализ…» свободного образца.
+    /// SCR-2: «Очистить сохранённый анализ…» образца — свободного или
+    /// образца проекта (его хранилище другого формата иначе не убрать: знания
+    /// проекта при удалении проекта в него не лягут).
     ClearStored {
         path: PathBuf,
         sha: [u8; 32],
@@ -170,6 +172,16 @@ pub(super) fn context_menu(
                             image_id: *id,
                             sha,
                         });
+                    }
+                    if *stored
+                        && let Some(sha) = meta.sha256
+                        && ui
+                            .add(egui::Button::new(
+                                RichText::new(t(Key::HubClearStored)).color(danger),
+                            ))
+                            .clicked()
+                    {
+                        cmd = Some(MenuCmd::ClearStored { path: meta.path.clone(), sha });
                     }
                     if let Some(c) = move_menu(ui, t(Key::HubMoveTo), Some(project)) {
                         cmd = Some(c);

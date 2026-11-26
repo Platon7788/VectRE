@@ -129,33 +129,39 @@ async fn without_a_project_agent_edits_go_to_the_sample_store_and_come_back() {
     assert!(e.to_string().contains("no project open"), "{e}");
 }
 
+/// Хранилище образца `image` в `samples_dir` в схеме `schema` (файл другой
+/// сборки).
+fn store_with_schema(
+    samples_dir: &Path,
+    image: &vect_project::PreparedImage,
+    schema: u64,
+) -> PathBuf {
+    let store = samples::store_path(samples_dir, &image.sha256());
+    drop(samples::ensure(&store, image).unwrap());
+    vect_project::set_schema_for_tests(&store, schema, false).unwrap();
+    store
+}
+
 /// Хранилище образца старого формата: `samples_recent` показывает его
-/// строкой «old format — recreate», а не молчит и не падает; файл не
+/// строкой «old format — clear the saved analysis», а не молчит и не
+/// падает; путь хранилища — в `store`, не в `path` образца; файл не
 /// меняется.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_old_sample_store_is_listed_as_old_format() {
-    use redb::{Database, TableDefinition};
-    const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
     let dir = temp_dir("old-store");
     let _g = Guard(dir.clone());
     let img = dir.join("s.dmp");
     std::fs::write(&img, b"MDMP\x07\x07").unwrap();
     let image = vect_project::prepare_image(&img, None).unwrap();
     let samples_dir = dir.join("samples");
-    let store = samples::store_path(&samples_dir, &image.sha256());
-    drop(samples::ensure(&store, &image).unwrap());
-    {
-        let db = Database::open(&store).unwrap();
-        let txn = db.begin_write().unwrap();
-        txn.open_table(META).unwrap().insert("schema_version", 6u64).unwrap();
-        txn.commit().unwrap();
-    }
+    let store = store_with_schema(&samples_dir, &image, 6);
     let bytes = std::fs::read(&store).unwrap();
     let live = server(Some(samples_dir)).await;
     let recent = call(&live, "samples_recent", serde_json::json!({ "scope": "projectless" })).await;
     let shown = text(&recent);
     assert_ne!(recent.is_error, Some(true), "{shown}");
-    assert!(shown.contains("saved analysis: old format — recreate"), "{shown}");
+    assert!(shown.contains("saved analysis: old format — clear the saved analysis"), "{shown}");
+    assert!(shown.contains(&format!("store {}", store.display())), "{shown}");
     let out = recent.structured_content.expect("a structure");
     let hex = store.file_stem().unwrap().to_string_lossy().into_owned();
     let row = out["samples"]
@@ -164,7 +170,55 @@ async fn an_old_sample_store_is_listed_as_old_format() {
         .iter()
         .find(|s| s["sha256"].as_str() == Some(hex.as_str()))
         .unwrap_or_else(|| panic!("the old store is listed: {out}"));
-    assert_eq!(row["note"], "old format — recreate", "{row}");
+    assert_eq!(row["note"], "old format — clear the saved analysis", "{row}");
     assert!(row["stored"].is_null(), "{row}");
+    assert_eq!(row["store"], store.display().to_string(), "{row}");
+    assert_eq!(row["path"], "", "no sample path — the store is not a sample: {row}");
+    assert_eq!(row["present"], false, "{row}");
+    assert_eq!(std::fs::read(&store).unwrap(), bytes, "the store is byte-identical");
+}
+
+/// Хранилище образца старого формата не останавливает чтение: `functions`
+/// и `decompile` идут без него, как без хранилища; запись в него — отказ
+/// `invalid_params` словами хранилища (не `internal_error` об «открытом
+/// проекте»); файл байт в байт тот же.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_sample_store_does_not_stop_reading_and_refuses_writes_in_store_terms() {
+    let exe = corpus("cond-x64-Od.exe");
+    if !exe.is_file() {
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
+        return;
+    }
+    let dir = temp_dir("old-store-read");
+    let _g = Guard(dir.clone());
+    let samples_dir = dir.join("samples");
+    let image = vect_project::prepare_image(&exe, None).unwrap();
+    let store = store_with_schema(&samples_dir, &image, 6);
+    let bytes = std::fs::read(&store).unwrap();
+    let sign = addr_of(&exe, "sign");
+
+    let live = server(Some(samples_dir)).await;
+    let id = open(&live, &exe.display().to_string()).await;
+    let listed =
+        call(&live, "functions", serde_json::json!({ "image": id, "limit": 10_000 })).await;
+    assert_ne!(listed.is_error, Some(true), "{}", text(&listed));
+    let decompiled =
+        call(&live, "decompile", serde_json::json!({ "image": id, "addr": sign })).await;
+    assert_ne!(decompiled.is_error, Some(true), "{}", text(&decompiled));
+    let names = call(&live, "names", serde_json::json!({ "image": id })).await;
+    assert_ne!(names.is_error, Some(true), "{}", text(&names));
+
+    for (tool, args) in [
+        ("rename", serde_json::json!({ "image": id, "addr": sign, "name": "x" })),
+        ("undo_origin", serde_json::json!({ "image": id })),
+    ] {
+        let e = try_call(&live, tool, args).await.expect_err(tool);
+        let rmcp::ServiceError::McpError(e) = e else { panic!("{tool}: {e:?}") };
+        assert_eq!(e.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{tool}: {e:?}");
+        assert!(e.message.contains("saved analysis uses an older format"), "{tool}: {}", e.message);
+        assert!(e.message.contains("clear the saved analysis"), "{tool}: {}", e.message);
+        assert!(!e.message.contains("recreate the project"), "{tool}: {}", e.message);
+        assert!(!e.message.contains("reading the open project"), "{tool}: {}", e.message);
+    }
     assert_eq!(std::fs::read(&store).unwrap(), bytes, "the store is byte-identical");
 }

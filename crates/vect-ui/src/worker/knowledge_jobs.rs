@@ -90,6 +90,15 @@ fn export(
         return Ok(ImportReport::default());
     }
     let store = samples::store_path(samples_dir, &rec.sha256);
+    // Хранилище другого формата знаний не примет и не меняется: отказ словами
+    // хранилища (его очищают), с именем образца — не «пересоздайте проект».
+    if let Err(e) = vect_project::check_format(&store)
+        && e.format_note().is_some()
+    {
+        let name =
+            rec.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        return Err(format!("the saved analysis of «{name}» is not usable: {e}"));
+    }
     let prepared =
         PreparedImage::known(&rec.path, rec.kind, rec.sha256).map_err(|e| e.to_string())?;
     samples::create(&store, &prepared).map_err(|e| e.to_string())?;

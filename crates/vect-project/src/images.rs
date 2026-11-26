@@ -159,11 +159,6 @@ pub struct PreparedImage {
     kind: ImageKind,
     pdb: Option<String>,
     sha256: [u8; 32],
-    /// F24: ключ папки дампа до F24 (`vect_image::SnapshotKeys::legacy`) —
-    /// по нему находятся хранилище образца и запись проекта, записанные
-    /// раньше, и переносятся под `sha256` ([`crate::samples::resolve`],
-    /// [`Project::adopt_legacy_key`]). У прочих образов `None`.
-    legacy_sha256: Option<[u8; 32]>,
     /// RGN-3: ответ сырого региона (в запись вместе с видом).
     region: Option<vect_image::RegionParams>,
 }
@@ -182,32 +177,7 @@ impl PreparedImage {
             (ImageKind::Region, vect_image::RawRegion::Region(spec)) => Some(spec.params),
             _ => None,
         };
-        Ok(Self {
-            path: path_utf8(path)?.to_owned(),
-            kind,
-            pdb: None,
-            sha256,
-            legacy_sha256: None,
-            region,
-        })
-    }
-
-    /// Папка дампа с ключом `sha256` и ключом до F24 `legacy` — для тестов
-    /// переноса ключа (файл не читается).
-    #[cfg(test)]
-    pub(crate) fn snapshot_for_test(
-        path: &str,
-        sha256: [u8; 32],
-        legacy: Option<[u8; 32]>,
-    ) -> Self {
-        Self {
-            path: path.to_owned(),
-            kind: ImageKind::Snapshot,
-            pdb: None,
-            sha256,
-            legacy_sha256: legacy,
-            region: None,
-        }
+        Ok(Self { path: path_utf8(path)?.to_owned(), kind, pdb: None, sha256, region })
     }
 
     /// RGN-3: ответ сырого региона; у прочих `None`.
@@ -219,12 +189,6 @@ impl PreparedImage {
     #[must_use]
     pub fn sha256(&self) -> [u8; 32] {
         self.sha256
-    }
-
-    /// F24: ключ папки дампа до F24, если он есть (см. поле).
-    #[must_use]
-    pub fn legacy_sha256(&self) -> Option<[u8; 32]> {
-        self.legacy_sha256
     }
 
     #[must_use]
@@ -257,8 +221,8 @@ pub fn prepare_image(path: &Path, pdb: Option<&Path>) -> Result<PreparedImage, E
     let path_s = path_utf8(&canon)?.to_owned();
     let sniffed =
         hash_and_sniff(&canon).map_err(|e| Error::MissingPath(format!("{shown}: {e}")))?;
-    let (sha256, legacy, kind, region) = match sniffed {
-        Sniffed::Image { sha256, legacy, kind, region } => (sha256, legacy, kind, region),
+    let (sha256, kind, region) = match sniffed {
+        Sniffed::Image { sha256, kind, region } => (sha256, kind, region),
         Sniffed::Unknown => return Err(Error::NotAnImage(shown)),
         Sniffed::NeedsRegionAnswer { file_sha256 } => {
             return Err(Error::RegionNeedsParams { why: needs_answer(&canon), file_sha256 });
@@ -275,7 +239,7 @@ pub fn prepare_image(path: &Path, pdb: Option<&Path>) -> Result<PreparedImage, E
         }
         None => None,
     };
-    Ok(PreparedImage { path: path_s, kind, pdb, sha256, legacy_sha256: legacy, region })
+    Ok(PreparedImage { path: path_s, kind, pdb, sha256, region })
 }
 
 /// Фраза отказа `RGN0030` для сырого файла без ответа — та же, что у
@@ -407,15 +371,15 @@ fn sniff_kind(bytes: &[u8]) -> Option<ImageKind> {
 enum Sniffed {
     Image {
         sha256: [u8; 32],
-        /// F24: ключ папки дампа до F24 (только у папки).
-        legacy: Option<[u8; 32]>,
         kind: ImageKind,
         region: Option<vect_image::RegionParams>,
     },
     /// Не PE, не минидамп, не папка дампа и не регион.
     Unknown,
     /// RGN-3: сырой файл без ответа; хеш его байтов — для поиска ответа.
-    NeedsRegionAnswer { file_sha256: [u8; 32] },
+    NeedsRegionAnswer {
+        file_sha256: [u8; 32],
+    },
 }
 
 /// sha256 файла потоком (буфер 1 МиБ, не весь файл) и вид по магии; у
@@ -423,26 +387,20 @@ enum Sniffed {
 /// сырого региона (RGN-3) — его ключ (`vect_image::region_identity`).
 fn hash_and_sniff(path: &Path) -> std::io::Result<Sniffed> {
     if vect_image::snapshot_folder(path).is_some() {
-        let keys = vect_image::snapshot_keys(path).map_err(std::io::Error::other)?;
-        return Ok(Sniffed::Image {
-            sha256: keys.key,
-            legacy: keys.legacy,
-            kind: ImageKind::Snapshot,
-            region: None,
-        });
+        let sha256 = vect_image::snapshot_identity(path).map_err(std::io::Error::other)?;
+        return Ok(Sniffed::Image { sha256, kind: ImageKind::Snapshot, region: None });
     }
     let raw = vect_image::raw_region(path);
     let (file_sha256, kind) = stream_hash(path)?;
     Ok(match raw {
         vect_image::RawRegion::Region(spec) => Sniffed::Image {
             sha256: vect_image::region_identity(&file_sha256, spec.params),
-            legacy: None,
             kind: ImageKind::Region,
             region: Some(spec.params),
         },
         vect_image::RawRegion::NeedsAnswer => Sniffed::NeedsRegionAnswer { file_sha256 },
         vect_image::RawRegion::NotRaw => match kind {
-            Some(kind) => Sniffed::Image { sha256: file_sha256, legacy: None, kind, region: None },
+            Some(kind) => Sniffed::Image { sha256: file_sha256, kind, region: None },
             None => Sniffed::Unknown,
         },
     })

@@ -81,8 +81,7 @@ impl App {
         }
         let tag = agent_tag();
         self.agent.opening.insert(tag, OpenReq { env, shown, project });
-        let samples = self.sample_store_dir();
-        self.worker.send_tagged(tag, Job::Open { path: key, samples });
+        self.worker.send_tagged(tag, Job::Open { path: key });
     }
 
     /// Отказ `open`: файл держат вкладки нескольких проектов, агент не

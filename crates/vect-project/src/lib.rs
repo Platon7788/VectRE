@@ -18,7 +18,7 @@
 //! замок redb, файл не меняется (ни записи, ни заголовка при закрытии).
 //! [`Project::open`] — запись. Схема одна — [`SCHEMA_VERSION`]: файл
 //! другой (старше или новее) не открывается и не меняется ([`check_format`]);
-//! старый проект пересоздают.
+//! старый проект пересоздают, старое хранилище образца очищают.
 //!
 //! **Долгое — вне замка.** Пока `Project` жив, файл заперт для всех
 //! остальных (UI, `vectre-mcp`). Хеш образа ([`prepare_image`],
@@ -40,9 +40,9 @@ mod marks;
 pub mod origin;
 mod paths;
 mod region_policy;
-mod rekey;
 pub mod samples;
 mod sharing;
+mod test_support;
 
 pub use file_id::{FileId, FileMeta};
 pub use format::check_format;
@@ -59,6 +59,7 @@ pub use sharing::{
     Held, PEER_WAIT, WAIT_FRESH, WAIT_POLL, WaitNotice, open_patiently, someone_waits,
     wait_marker_path,
 };
+pub use test_support::set_schema_for_tests;
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -103,7 +104,8 @@ const FUNCTION_INDEX: TableDefinition<u64, &str> = TableDefinition::new("functio
 /// образа, которого нет в `images`, не бывает (запись требует образа —
 /// `require_image`, удаление чистит каскадом). Файл схемы старше
 /// ([`Error::OldFormat`]) или новее ([`Error::NewerFormat`]) не
-/// открывается и не меняется: миграции нет, старый проект пересоздают.
+/// открывается и не меняется: миграции нет, старый проект пересоздают,
+/// старое хранилище образца очищают.
 pub const SCHEMA_VERSION: u64 = 7;
 const KEY_SCHEMA: &str = "schema_version";
 const KEY_CREATED: &str = "created";
@@ -169,20 +171,14 @@ pub enum Error {
     #[error(transparent)]
     Refused(Refusal),
     /// Файл старого формата (`found` — `schema N` или формат файла redb):
-    /// не открыт и не изменён — проект пересоздают.
-    #[error(
-        "{path}: project file uses an older format ({found}); this VectRE needs \
-         schema {current} — recreate the project",
-        current = SCHEMA_VERSION
-    )]
-    OldFormat { path: String, found: String },
-    /// Файл схемы новее этой сборки: не открыт и не изменён.
-    #[error(
-        "{path}: project file is newer than this VectRE understands (schema {schema}; \
-         this VectRE needs schema {current}) — open it with a newer VectRE",
-        current = SCHEMA_VERSION
-    )]
-    NewerFormat { path: String, schema: u64 },
+    /// не открыт и не изменён. Проект пересоздают; хранилище образца
+    /// (`store`, [`samples`]) очищают — «Очистить сохранённый анализ».
+    #[error("{}", format::old_text(path, found, *store))]
+    OldFormat { path: String, found: String, store: bool },
+    /// Файл схемы новее этой сборки: не открыт и не изменён (`store` — как
+    /// у [`Error::OldFormat`]).
+    #[error("{}", format::newer_text(path, *schema, *store))]
+    NewerFormat { path: String, schema: u64, store: bool },
 }
 
 impl Error {
@@ -192,12 +188,14 @@ impl Error {
     }
 
     /// Пометка списков (проекты, образцы, хаб) для файла другого формата:
-    /// `old format — recreate` / `newer format — needs a newer VectRE`;
-    /// прочие ошибки — `None`.
+    /// проект — `old format — recreate`, хранилище образца — `old format —
+    /// clear the saved analysis`, любой новее — `newer format — needs a
+    /// newer VectRE`; прочие ошибки — `None`.
     #[must_use]
     pub fn format_note(&self) -> Option<&'static str> {
         match self {
-            Self::OldFormat { .. } => Some("old format — recreate"),
+            Self::OldFormat { store: false, .. } => Some("old format — recreate"),
+            Self::OldFormat { store: true, .. } => Some("old format — clear the saved analysis"),
             Self::NewerFormat { .. } => Some("newer format — needs a newer VectRE"),
             _ => None,
         }
@@ -383,12 +381,15 @@ impl Project {
     /// при закрытии. Запись — [`Error::ReadOnly`].
     ///
     /// Файл другой схемы — отказ, как у [`Self::open`]. Файл, не закрытый
-    /// чисто (сбой писателя), сначала восстанавливается открытием на запись
-    /// (redb; таблицы не меняются), и только потом читается его схема.
+    /// чисто (сбой писателя): схема читается из восстановленной копии
+    /// ([`check_format`]), и только файл текущей схемы восстанавливается
+    /// открытием на запись (redb; таблицы не меняются); файл другой схемы
+    /// не меняется.
     pub fn open_read(path: &Path) -> Result<Self, Error> {
         let db = match ReadOnlyDatabase::open(path) {
             Ok(db) => db,
             Err(DatabaseError::RepairAborted) => {
+                format::check_unclean(path)?;
                 repair(path)?;
                 ReadOnlyDatabase::open(path).map_err(|e| open_error(path, e))?
             }
@@ -472,8 +473,8 @@ fn create_tables(txn: &WriteTransaction) -> Result<(), Error> {
     marks::create_tables(txn)
 }
 
-/// Файл, не закрытый чисто (сбой писателя): открытие на запись его
-/// восстанавливает, ничего не меняя в таблицах.
+/// Файл текущей схемы, не закрытый чисто (сбой писателя): открытие на
+/// запись его восстанавливает, ничего не меняя в таблицах.
 fn repair(path: &Path) -> Result<(), Error> {
     drop(Database::open(path).map_err(|e| open_error(path, e))?);
     Ok(())

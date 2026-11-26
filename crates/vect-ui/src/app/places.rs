@@ -1,29 +1,13 @@
-//! APPDIR: где лежат файлы — тосты о переезде прежнего каталога приложения
-//! (`%LOCALAPPDATA%\VectRE` → рядом с программой), о первом хранилище
-//! образца вкладки без проекта и о хранилищах, оставшихся в прежнем
-//! каталоге артефактов после его смены в Настройках.
+//! APPDIR: где лежат файлы — тосты о первом хранилище образца вкладки без
+//! проекта и о хранилищах, оставшихся в прежнем каталоге артефактов после
+//! его смены в Настройках.
 
 use std::path::Path;
 
-use vect_perf::app_dir::Migration;
-
 use super::App;
-use crate::i18n::{Key, Locale};
-use crate::toast::ToastLevel;
+use crate::i18n::Key;
 
 impl App {
-    /// Переезд этого процесса (`vect_ui::run` → `migrate_legacy`) — тостами.
-    pub(super) fn announce_app_dir_move(&mut self) {
-        if let Some(m) = vect_perf::app_dir::last_migration() {
-            for (level, text) in migration_toasts(self.locale(), m) {
-                match level {
-                    ToastLevel::Warn => self.toasts.push_warn(text),
-                    _ => self.toasts.push_info(text),
-                }
-            }
-        }
-    }
-
     /// Писатель создал хранилище образца вкладки `image_id`, которого до
     /// этой правки не было — один раз сказать, где оно.
     pub(super) fn announce_new_sample_store(&mut self, image_id: u64) {
@@ -62,38 +46,6 @@ impl App {
     }
 }
 
-/// Тосты переезда: итог (сведения), конфликты и перенаправленный каталог
-/// артефактов (сведения), неудачи (предупреждения).
-pub(crate) fn migration_toasts(loc: Locale, m: &Migration) -> Vec<(ToastLevel, String)> {
-    let mut out = vec![(
-        ToastLevel::Info,
-        loc.t(Key::AppDirMoved)
-            .replace("{n}", &m.moved.to_string())
-            .replace("{from}", &m.from.display().to_string())
-            .replace("{to}", &m.to.display().to_string()),
-    )];
-    for (kept, bak) in &m.kept_both {
-        out.push((
-            ToastLevel::Info,
-            loc.t(Key::AppDirMoveKept)
-                .replace("{kept}", &kept.display().to_string())
-                .replace("{bak}", &bak.display().to_string()),
-        ));
-    }
-    if let Some((from, to)) = &m.artifacts_rebased {
-        out.push((
-            ToastLevel::Info,
-            loc.t(Key::AppDirMoveRebased)
-                .replace("{from}", &from.display().to_string())
-                .replace("{to}", &to.display().to_string()),
-        ));
-    }
-    for e in &m.errors {
-        out.push((ToastLevel::Warn, loc.t(Key::AppDirMoveFailed).replace("{err}", e)));
-    }
-    out
-}
-
 /// Другой каталог и в старом есть хоть один файл или подкаталог.
 pub(crate) fn stores_left_behind(old: &Path, new: &Path) -> bool {
     let same = crate::project_hub::same_path(old, new);
@@ -102,31 +54,7 @@ pub(crate) fn stores_left_behind(old: &Path, new: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
-
-    #[test]
-    fn a_move_reads_as_one_line_per_fact_and_failures_warn() {
-        let m = Migration {
-            from: PathBuf::from(r"C:\Users\u\AppData\Local\VectRE"),
-            to: PathBuf::from(r"D:\Новая папка"),
-            moved: 4,
-            kept_both: vec![(
-                PathBuf::from(r"D:\Новая папка\locations.txt"),
-                PathBuf::from(r"D:\Новая папка\locations.txt.bak"),
-            )],
-            artifacts_rebased: None,
-            errors: vec!["crumbs\\9: denied".into()],
-        };
-        let toasts = migration_toasts(Locale::En, &m);
-        assert_eq!(toasts.len(), 3);
-        assert_eq!(toasts[0].0, ToastLevel::Info);
-        assert!(toasts[0].1.contains("(4)") && toasts[0].1.contains(r"D:\Новая папка"));
-        assert!(toasts[1].1.contains("locations.txt.bak"));
-        assert_eq!(toasts[2].0, ToastLevel::Warn);
-        assert!(toasts[2].1.contains("denied"));
-    }
 
     #[test]
     fn only_a_non_empty_other_dir_is_left_behind() {

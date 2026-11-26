@@ -72,6 +72,7 @@ pub struct SampleOut {
     pub image_id: Option<String>,
     /// Имя файла.
     pub name: String,
+    /// Путь файла образца; пуст, если образец не прочитан (см. `store`).
     pub path: String,
     /// sha256 **содержимого** файла (hex) — не путь; `null` — неизвестен.
     pub sha256: Option<String>,
@@ -99,11 +100,16 @@ pub struct SampleOut {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored: Option<StoredOut>,
     /// Хранилище образца другого формата — не прочитано:
-    /// `old format — recreate` (сохранённый анализ старой сборки; его
-    /// убирает «Очистить сохранённый анализ») или `newer format — needs a
-    /// newer VectRE`.
+    /// `old format — clear the saved analysis` (сохранённый анализ старой
+    /// сборки; его убирает «Очистить сохранённый анализ») или `newer format
+    /// — needs a newer VectRE`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Путь хранилища другого формата (строка с `note`). У строки, чей
+    /// образец из хранилища не прочитан, `path` пуст и `present = false`:
+    /// открыть нечего, `store` — не образец, а `.vectre` хранилища.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
 }
 
 /// SCR-2: что лежит в хранилище образца без проекта.

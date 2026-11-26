@@ -113,8 +113,5 @@ pub use view::{
 /// the window; `None` — a `--new-instance` window, nothing is listened to.
 pub fn run(paths: Vec<PathBuf>, instance: Option<single_instance::Listener>) -> anyhow::Result<()> {
     panic_hook::install();
-    // APPDIR: прежний `%LOCALAPPDATA%\VectRE` переезжает в каталог
-    // приложения до сторожа (крошки) и настроек; тост — `App::new`.
-    let _ = vect_perf::app_dir::migrate_legacy();
     event_loop::run(paths, instance)
 }

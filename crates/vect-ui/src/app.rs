@@ -474,10 +474,8 @@ impl App {
         if !cfg!(test) {
             settings.adopt_shared_locations();
         }
-        let mut app = Self::with_settings(settings, true, wake);
+        let app = Self::with_settings(settings, true, wake);
         app.sync_cache_config();
-        // APPDIR: переезд прежнего `%LOCALAPPDATA%\VectRE` (`vect_ui::run`).
-        app.announce_app_dir_move();
         app
     }
 
@@ -629,8 +627,7 @@ impl App {
 
     /// Только `send(Job)`: `Project::open` / magic — на рабочем потоке.
     pub fn queue_open(&mut self, path: PathBuf) {
-        let samples = self.sample_store_dir();
-        self.worker.send(Job::Open { path, samples });
+        self.worker.send(Job::Open { path });
     }
 
     /// Аргументы старта и пути второго запуска (MG-7): каждый — как

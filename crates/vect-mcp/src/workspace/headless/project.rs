@@ -230,11 +230,13 @@ impl Headless {
                 self.with_project(|p| match find(p)? {
                     // Кто-то записал его, пока мы хешировали.
                     Some(id) => Ok(id),
-                    // F24: та же папка дампа под ключом до F24 (другой путь
-                    // записи) — запись переносится под новый ключ.
-                    None => match p.adopt_legacy_key(&prepared)? {
-                        Some(id) if prepared.legacy_sha256().is_some() => Ok(id),
-                        _ => Ok(p.add_prepared(&prepared)?),
+                    // Та же папка дампа (ключ — содержимое) под другим путём
+                    // записи — та же запись.
+                    None => match p.images()?.into_iter().find(|r| {
+                        r.kind == vect_project::ImageKind::Snapshot && r.sha256 == prepared.sha256()
+                    }) {
+                        Some(r) => Ok(r.id),
+                        None => Ok(p.add_prepared(&prepared)?),
                     },
                 })?
             }

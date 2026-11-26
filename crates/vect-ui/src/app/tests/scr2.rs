@@ -171,3 +171,87 @@ fn deleting_a_project_keeps_its_samples_knowledge_in_their_stores() {
     assert!(!samples::store_path(&stores, &bare.sha256()).exists(), "nothing to keep — no store");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Удаление проекта шагом хаба, ожидание конца плана.
+fn delete_via_hub(app: &mut App, project: &Path) {
+    let op = ProjectFileOp::Delete {
+        path: project.to_path_buf(),
+        unreadable_ok: false,
+        samples_dir: None,
+    };
+    app.project_modal.exec_for_test(vec![project_hub::Action::File(op)]);
+    app.drive_hub();
+    pump(app, &|a| {
+        a.drive_hub();
+        !a.project_modal.is_busy()
+    });
+}
+
+/// NOMIGR-R #7: хранилище образца старого формата — удаление проекта с
+/// этим образцом отказывает словами хранилища (очистить сохранённый
+/// анализ, не «пересоздать проект»), хранилище байт в байт то же;
+/// «Очистить сохранённый анализ» образца проекта (не свободного) его
+/// убирает, и следующее удаление кладёт знания проекта в новое хранилище.
+#[test]
+fn an_old_store_refuses_the_project_delete_in_store_terms_until_it_is_cleared() {
+    let dir = vect_perf::app_dir::for_tests();
+    let project = dir.join("keeps.vectre");
+    let img = dir.join("old.dmp");
+    std::fs::write(&img, b"MDMP\0\x06").unwrap();
+    let prepared = vect_project::prepare_image(&img, None).unwrap();
+    let sha = prepared.sha256();
+    {
+        let p = Project::create(&project).unwrap();
+        let id = p.add_prepared(&prepared).unwrap();
+        p.rename_function(id, 0x4000, "kept").unwrap();
+    }
+    let store = samples::store_path(&dir.join("samples"), &sha);
+    drop(samples::ensure(&store, &prepared).unwrap());
+    vect_project::set_schema_for_tests(&store, 6, false).unwrap();
+    let bytes = std::fs::read(&store).unwrap();
+
+    let mut app = app_with_store(&dir);
+    app.phase = Phase::Main;
+    app.project_open = true;
+    delete_via_hub(&mut app, &project);
+    let texts = app.toasts.texts().join("\n");
+    assert!(texts.contains("the saved analysis of «old.dmp» is not usable"), "{texts}");
+    assert!(texts.contains("clear the saved analysis"), "{texts}");
+    assert!(!texts.contains("recreate the project"), "a store is not a project: {texts}");
+    assert!(project.exists(), "not deleted: its knowledge has nowhere to go");
+    assert_eq!(std::fs::read(&store).unwrap(), bytes, "the old store is byte-identical");
+
+    // Образец проекта — не свободный: хранилище находится по sha.
+    app.toasts = ToastState::default();
+    app.clear_stored(&img, &sha);
+    let cleared = app.locale().t(Key::StoreCleared).to_owned();
+    pump(&mut app, &|a| toasts_contain(a, &cleared));
+    assert!(!store.exists());
+
+    delete_via_hub(&mut app, &project);
+    assert!(!project.exists(), "deleted once the old store is cleared");
+    assert!(app.shutdown());
+    let names = read(&store, |p| p.sample_knowledge().unwrap().names);
+    assert_eq!(names.get(&0x4000).map(String::as_str), Some("kept"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// NOMIGR-R #1: проект другой схемы, не закрытый чисто (убитый писатель
+/// старой сборки), удаляется с первого раза, не открываясь: его схему
+/// говорит копия, сам файл не восстанавливается.
+#[test]
+fn an_unclean_project_of_another_schema_is_deleted_at_the_first_attempt() {
+    let dir = vect_perf::app_dir::for_tests();
+    let project = dir.join("crashed.vectre");
+    drop(Project::create(&project).unwrap());
+    vect_project::set_schema_for_tests(&project, 6, true).unwrap();
+    let mut app = app_with_store(&dir);
+    app.phase = Phase::Main;
+    app.project_open = true;
+    delete_via_hub(&mut app, &project);
+    assert!(!project.exists(), "deleted without opening it");
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert!(left.iter().all(|n| !n.to_string_lossy().contains(".probe-")), "{left:?}");
+    assert!(app.shutdown());
+    let _ = std::fs::remove_dir_all(dir);
+}

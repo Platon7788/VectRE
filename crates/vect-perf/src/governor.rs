@@ -492,9 +492,6 @@ pub fn default_crumbs_dir() -> Option<PathBuf> {
 /// крошки — в [`default_crumbs_dir`]. Строки для журнала хоста: потолок,
 /// Job Object, прошлые запуски, кончившиеся посреди работы.
 pub fn install_for_host(ceiling_gib: Option<u64>) -> (&'static Governor, Vec<String>) {
-    // APPDIR: прежний `%LOCALAPPDATA%\VectRE` переезжает до сбора крошек —
-    // крошки старого места тоже доходят до отчёта.
-    let moved = crate::app_dir::migrate_legacy().map(crate::app_dir::Migration::lines);
     let ceiling = ceiling_for(ceiling_gib.map(|g| g.saturating_mul(GIB)));
     let (gov, job) = install(ceiling, default_crumbs_dir());
     let gib = gov.ceiling().hard as f64 / GIB as f64;
@@ -502,7 +499,6 @@ pub fn install_for_host(ceiling_gib: Option<u64>) -> (&'static Governor, Vec<Str
         Ok(()) => format!("memory ceiling {gib:.1} GiB (governor + Job Object)"),
         Err(err) => format!("memory ceiling {gib:.1} GiB (governor only — Job Object: {err})"),
     }];
-    lines.extend(moved.into_iter().flatten());
     lines.extend(gov.previous_runs().iter().map(ToString::to_string));
     (gov, lines)
 }

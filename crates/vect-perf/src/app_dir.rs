@@ -13,18 +13,9 @@
 //! 3. `%LOCALAPPDATA%\VectRE` — последнее средство (установка, куда писать
 //!    нельзя).
 //!
-//! APPDIR (2026-10-12): до него настройки GUI шли рядом с exe, а
-//! `locations.txt`, крошки и ключи — всегда в `%LOCALAPPDATA%\VectRE` (два
-//! разных правила), то есть на C: у переносной установки на D:. Старое
-//! содержимое переезжает один раз ([`migrate_legacy`]).
-//!
 //! APPDIR-1: тесты, запускающие наши бинари, дают ребёнку свой каталог:
 //! [`test_command`] или [`for_tests`] (`std::env::temp_dir()`, у нас — TMP
 //! на D:).
-
-mod migrate;
-
-pub use migrate::{Migration, last_migration, migrate, migrate_legacy};
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -78,12 +69,6 @@ pub fn resolved() -> Option<AppDir> {
     resolve(std::env::var_os(APP_DIR_ENV), portable_exe_dir(), std::env::var_os("LOCALAPPDATA"))
 }
 
-/// Прежний (до APPDIR) каталог: `%LOCALAPPDATA%\VectRE`.
-#[must_use]
-pub fn legacy_dir() -> Option<PathBuf> {
-    local_dir(std::env::var_os("LOCALAPPDATA"))
-}
-
 fn local_dir(local: Option<OsString>) -> Option<PathBuf> {
     local.filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join("VectRE"))
 }
@@ -133,7 +118,7 @@ pub fn exe_dir_usable(dir: &Path, system: &[PathBuf]) -> bool {
 }
 
 /// `dir` — это `root` или под ним (без учёта регистра, как в Windows).
-pub(crate) fn is_under(dir: &Path, root: &Path) -> bool {
+fn is_under(dir: &Path, root: &Path) -> bool {
     let (d, r) = (norm(dir), norm(root));
     !r.is_empty() && (d == r || d.strip_prefix(&r).is_some_and(|rest| rest.starts_with('\\')))
 }

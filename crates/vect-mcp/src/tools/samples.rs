@@ -57,6 +57,7 @@ fn read_samples(path: &Path) -> Result<Vec<SampleOut>, String> {
                 project: Some(path.display().to_string()),
                 stored: None,
                 note: None,
+                store: None,
             }
         })
         .collect())
@@ -121,6 +122,7 @@ impl VectServer {
                     project: Some(p.path.display().to_string()),
                     stored: None,
                     note: None,
+                    store: None,
                 })
                 .collect();
             return Ok(Some((p.path.clone(), samples)));
@@ -171,14 +173,18 @@ fn samples_text(title: &str, samples: &[SampleOut]) -> String {
                 if st.function_index { ", function index" } else { "" }
             )
         });
+        // Образец не прочитан (хранилище другого формата) — вместо пути
+        // образца путь хранилища.
+        let (path, missing) = match (&s.store, s.path.is_empty()) {
+            (Some(store), true) => (format!("store {store}"), ""),
+            _ => (s.path.clone(), if s.present { "" } else { "  (missing)" }),
+        };
         let _ = writeln!(
             text,
-            "  {}{}  {}  {}{}{stored}{}",
+            "  {}{}  {}  {path}{missing}{stored}{}",
             s.name,
             s.image_id.as_ref().map(|i| format!(" [{i}]")).unwrap_or_default(),
             s.kind.as_deref().unwrap_or("?"),
-            s.path,
-            if s.present { "" } else { "  (missing)" },
             s.note.as_ref().map(|n| format!("  saved analysis: {n}")).unwrap_or_default()
         );
     }
@@ -189,7 +195,7 @@ fn samples_text(title: &str, samples: &[SampleOut]) -> String {
 impl VectServer {
     #[tool(
         name = "projects",
-        description = "Проекты: открытые у этого хоста (`open`; у GUI-хоста — все открытые в GUI, активный — `current`) и недавние проекты GUI (`recent_projects` из `VectRE.app` рядом с GUI; только чтение) — путь, есть ли файл, сколько образов (`null` — файл занят или не читается; файл другого формата — `note`: `old format — recreate`). Открыть проект — `project_open` (у GUI-хоста — в самом GUI).",
+        description = "Проекты: открытые у этого хоста (`open`; у GUI-хоста — все открытые в GUI, активный — `current`) и недавние проекты GUI (`recent_projects` из `VectRE.app` рядом с GUI; только чтение) — путь, есть ли файл, сколько образов (`null` — файл занят или не читается; файл другого формата — `note`: `old format — recreate` или `newer format — needs a newer VectRE`). Открыть проект — `project_open` (у GUI-хоста — в самом GUI).",
         output_schema = schema_for_type::<ProjectsOut>()
     )]
     async fn projects(
@@ -331,7 +337,7 @@ impl VectServer {
 
     #[tool(
         name = "samples_recent",
-        description = "Недавние образцы: `scope` = `project` (образцы открытого проекта), `projectless` (свободные образцы хаба GUI, новые первыми, и образцы только с сохранённым анализом) или `all`. `stored` — сохранённый анализ образца без проекта (имена, комментарии, seed'ы, области, индекс функций; хранилище другого формата — `note` строки: `old format — recreate`); `note` ответа — каталога хранилищ у хоста нет.",
+        description = "Недавние образцы: `scope` = `project` (образцы открытого проекта), `projectless` (свободные образцы хаба GUI, новые первыми, и образцы только с сохранённым анализом) или `all`. `stored` — сохранённый анализ образца без проекта (имена, комментарии, seed'ы, области, индекс функций; хранилище другого формата — `note` строки: `old format — clear the saved analysis` или `newer format — needs a newer VectRE`, путь хранилища — `store`; если образец из него не прочитан — `path` пуст, `present: false`); `note` ответа — каталога хранилищ у хоста нет.",
         output_schema = schema_for_type::<SamplesRecentOut>()
     )]
     async fn samples_recent(
@@ -424,6 +430,8 @@ fn projectless_samples(store_dir: Option<&Path>) -> Vec<SampleOut> {
                 store_dir.zip(sha).map(|(d, sha)| vect_project::samples::store_path(d, &sha));
             let (stored, note) =
                 store.as_deref().filter(|p| p.is_file()).map_or((None, None), stored_of);
+            // Хранилище другого формата — его путь отдельно от пути образца.
+            let unread = note.as_ref().and(store.as_ref()).map(|p| p.display().to_string());
             if let Some(p) = store {
                 seen.insert(p);
             }
@@ -440,6 +448,7 @@ fn projectless_samples(store_dir: Option<&Path>) -> Vec<SampleOut> {
                 project: None,
                 stored,
                 note,
+                store: unread,
             }
         })
         .collect();
@@ -471,19 +480,21 @@ fn projectless_samples(store_dir: Option<&Path>) -> Vec<SampleOut> {
             project: None,
             stored: stored_of(&store).0,
             note: None,
+            store: None,
         });
     }
     out
 }
 
 /// Строка `samples_recent` о хранилище другого формата: образ в нём не
-/// прочитан — путь и sha256 (имя файла) самого хранилища, `note`.
+/// прочитан — образца в строке нет (`path` пуст, `present = false`), путь
+/// самого хранилища — в `store`, sha256 — его имя, `note`.
 fn old_store_row(store: &Path, note: &str) -> SampleOut {
     SampleOut {
         image_id: None,
-        name: file_label(store),
-        present: store.is_file(),
-        path: store.display().to_string(),
+        name: UNREAD_SAMPLE.to_owned(),
+        present: false,
+        path: String::new(),
         sha256: store.file_stem().map(|s| s.to_string_lossy().into_owned()),
         kind: None,
         index_state: None,
@@ -492,8 +503,12 @@ fn old_store_row(store: &Path, note: &str) -> SampleOut {
         project: None,
         stored: None,
         note: Some(note.to_owned()),
+        store: Some(store.display().to_string()),
     }
 }
+
+/// Имя строки, чей образец не прочитан (хранилище другого формата).
+const UNREAD_SAMPLE: &str = "(sample not read)";
 
 /// sha256 из hex.
 fn parse_sha(s: &str) -> Option<[u8; 32]> {

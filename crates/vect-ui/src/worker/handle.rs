@@ -33,7 +33,7 @@ pub(super) fn handle_job(
         return project.run_sync(job, msgs);
     }
     match job {
-        Job::Open { path, samples } => {
+        Job::Open { path } => {
             let _ = emit_progress(
                 msgs,
                 &wake,
@@ -42,7 +42,7 @@ pub(super) fn handle_job(
                 Some(0.1),
                 path.display().to_string(),
             );
-            match open_scratch(&path, samples.as_deref()) {
+            match open_scratch(&path) {
                 Ok(image) => Msg::OpenedScratch { image },
                 Err(refusal) => refusal.into_msg(path, None),
             }

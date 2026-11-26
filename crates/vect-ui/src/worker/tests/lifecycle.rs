@@ -345,7 +345,7 @@ fn job_completion_wakes_parked_loop() {
     let worker = Worker::spawn(move || {
         let _ = woke_tx.send(());
     });
-    worker.send(Job::Open { path: PathBuf::from("no-such-vect-ui-wake-test.exe"), samples: None });
+    worker.send(Job::Open { path: PathBuf::from("no-such-vect-ui-wake-test.exe") });
     let msg = recv_reply(&worker).expect("worker Msg");
     assert!(matches!(msg, Msg::OpenFailed { .. }));
     assert!(woke_rx.recv_timeout(REPLY_BOUND).is_ok(), "wake after Msg");
@@ -376,7 +376,7 @@ fn worker_pool_spawns_at_least_two_threads() {
         path: PathBuf::from("no-such-catalog.bin"),
         pdb: None,
     });
-    worker.send(Job::Open { path: PathBuf::from("no-such-pool-open.exe"), samples: None });
+    worker.send(Job::Open { path: PathBuf::from("no-such-pool-open.exe") });
     let got = (0..2).filter_map(|_| recv_reply(&worker)).count();
     assert_eq!(got, 2, "pool should complete both jobs");
 }

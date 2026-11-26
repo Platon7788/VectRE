@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use vect_image::{Cancel, Image, snapshot_keys, test_input};
+use vect_image::{Cancel, Image, snapshot_identity, test_input};
 
 const OWNER_FOLDER: &str = r"D:\Dll_DUMP\AdenLand\L2.bin_dump_11-10-2026_19_41_25";
 
@@ -97,9 +97,8 @@ fn open_a_real_dump_folder() {
     );
     println!("private after     +{:.1} MiB", mib(private().saturating_sub(before)));
     let t = Instant::now();
-    let keys = snapshot_keys(&dir).expect("key");
-    println!("key               {:.3} s, {}", t.elapsed().as_secs_f64(), hex(&keys.key));
-    println!("key before F24    {}", keys.legacy.map_or_else(|| "-".to_owned(), |k| hex(&k)));
+    let key = snapshot_identity(&dir).expect("key");
+    println!("key               {:.3} s, {}", t.elapsed().as_secs_f64(), hex(&key));
 }
 
 fn hex(b: &[u8]) -> String {

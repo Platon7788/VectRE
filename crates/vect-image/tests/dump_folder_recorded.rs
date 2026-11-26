@@ -6,10 +6,8 @@
 //!
 //! Строки TSV (поля через табуляцию, папки по пути, куски по базе, затем
 //! по имени — порядок не зависит от обхода каталога):
-//! - `F folder schema key_v1 key pieces diag_total` — папка; `key_v1` —
-//!   ключ до F24 (`SnapshotKeys::legacy`: должен совпасть с колонкой `key`
-//!   записи 182338d7), `key` — ключ rdex V2
-//!   ([`snapshot_keys`]) в hex либо `refused:<код>` (тогда `schema` и
+//! - `F folder schema key pieces diag_total` — папка; `key` — ключ rdex
+//!   ([`snapshot_identity`]) в hex либо `refused:<код>` (тогда `schema` и
 //!   счёты — `-`);
 //! - `P folder kind base size file mapped name` — кусок: `module` или
 //!   `region` (`file` — `-`, если регион не записан);
@@ -20,7 +18,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use vect_image::{Cancel, Image, MANIFEST_NAME, snapshot_keys, test_input};
+use vect_image::{Cancel, Image, MANIFEST_NAME, snapshot_identity, test_input};
 
 const OWNER_ROOT: &str = r"D:\Dll_DUMP";
 
@@ -76,17 +74,17 @@ fn record(dir: &Path, out: &mut String) -> String {
         Ok(image) => image,
         Err(e) => {
             let c = e.to_string();
-            let _ = writeln!(out, "F\t{name}\t-\t-\trefused:{}\t-\t-", code(&c));
+            let _ = writeln!(out, "F\t{name}\t-\trefused:{}\t-\t-", code(&c));
             return format!("{name}: refused {}", code(&c));
         }
     };
     let Some(info) = image.dump_meta().and_then(|m| m.snapshot.as_deref()) else {
-        let _ = writeln!(out, "F\t{name}\t-\t-\trefused:no-passport\t-\t-");
+        let _ = writeln!(out, "F\t{name}\t-\trefused:no-passport\t-\t-");
         return format!("{name}: no passport");
     };
-    let (key_v1, key) = match snapshot_keys(dir) {
-        Ok(k) => (k.legacy.map_or_else(|| "-".to_owned(), |l| hex(&l)), hex(&k.key)),
-        Err(e) => ("-".to_owned(), format!("refused:{}", code(&e.to_string()))),
+    let key = match snapshot_identity(dir) {
+        Ok(k) => hex(&k),
+        Err(e) => format!("refused:{}", code(&e.to_string())),
     };
     let mut pieces: Vec<(u64, String, String)> = Vec::new();
     for m in &info.modules {
@@ -111,12 +109,7 @@ fn record(dir: &Path, out: &mut String) -> String {
         *rgn.entry(code(line).to_owned()).or_default() += count(line);
     }
     let total: usize = rgn.values().sum();
-    let _ = writeln!(
-        out,
-        "F\t{name}\t{}\t{key_v1}\t{key}\t{}\t{total}",
-        info.schema_version,
-        pieces.len()
-    );
+    let _ = writeln!(out, "F\t{name}\t{}\t{key}\t{}\t{total}", info.schema_version, pieces.len());
     for (_, _, row) in &pieces {
         let _ = writeln!(out, "P\t{name}\t{row}");
     }
@@ -125,10 +118,9 @@ fn record(dir: &Path, out: &mut String) -> String {
     }
     let rgn_list: Vec<String> = rgn.iter().map(|(c, n)| format!("{c}×{n}")).collect();
     format!(
-        "{name}: v{} key {} (v1 {}) pieces {} diag {total} [{}]",
+        "{name}: v{} key {} pieces {} diag {total} [{}]",
         info.schema_version,
         key.get(..16).unwrap_or(&key),
-        key_v1.get(..16).unwrap_or(&key_v1),
         pieces.len(),
         rgn_list.join(", ")
     )
