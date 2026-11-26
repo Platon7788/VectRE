@@ -222,42 +222,16 @@ pub fn list(samples_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Убрать хранилище образца (SCR-2, «Очистить сохранённый анализ»):
-/// файл и его копии миграции рядом. Нет файла — `Ok(false)`.
+/// только его файл — соседние файлы (`<файл>.bak` и любые другие) не
+/// трогаются. Нет файла — `Ok(false)`.
 ///
 /// # Errors
 /// Ввод-вывод (файл занят другим процессом — тоже ошибка, ничего не удалено).
 pub fn remove(path: &Path) -> std::io::Result<bool> {
     match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    }
-    if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
-        let prefix = format!("{}.", name.to_string_lossy());
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for e in entries.flatten() {
-                let n = e.file_name();
-                let n = n.to_string_lossy();
-                if n.strip_prefix(&prefix).is_some_and(is_backup_suffix) {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
-    }
-    Ok(true)
-}
-
-/// Хвост имени копии миграции после `<файл>.`: `bak`, `bak2`, … (миграция
-/// в схему 7, [`crate::backup_path`]) и `v<N>.bak` (копии прежних
-/// пошаговых миграций, оставшиеся на диске).
-fn is_backup_suffix(tail: &str) -> bool {
-    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-    match tail.strip_prefix("bak") {
-        Some(n) => digits(n),
-        None => tail
-            .strip_prefix('v')
-            .and_then(|t| t.strip_suffix(".bak"))
-            .is_some_and(|n| !n.is_empty() && digits(n)),
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
 }
 

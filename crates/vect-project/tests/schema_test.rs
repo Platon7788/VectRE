@@ -1,6 +1,6 @@
 //! Схема проекта: каскад удаления образа, монотонные id, `Locked` вместо
-//! «битого файла», неизвестная запись журнала не клинит undo. Миграция
-//! старых схем — `migrate_test` / `migrate_schemas_test`.
+//! «битого файла», неизвестная запись журнала не клинит undo. Файл другой
+//! схемы — `format_test`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -16,10 +16,9 @@
 //!
 //! **Чтение и запись.** [`Project::open_read`] — только чтение: общий
 //! замок redb, файл не меняется (ни записи, ни заголовка при закрытии).
-//! [`Project::open`] — запись. Живая схема одна — [`SCHEMA_VERSION`]:
-//! файл старой (1–6, redb 4) любое открытие сначала один раз переписывает
-//! в неё (модуль `migrate`, копия `<файл>.bak` рядом); обычные чтение и
-//! запись старых таблиц не знают.
+//! [`Project::open`] — запись. Схема одна — [`SCHEMA_VERSION`]: файл
+//! другой (старше или новее) не открывается и не меняется ([`check_format`]);
+//! старый проект пересоздают.
 //!
 //! **Долгое — вне замка.** Пока `Project` жив, файл заперт для всех
 //! остальных (UI, `vectre-mcp`). Хеш образа ([`prepare_image`],
@@ -32,12 +31,12 @@
 
 mod annotations;
 mod file_id;
+mod format;
 mod images;
 mod import;
 mod index;
 mod knowledge;
 mod marks;
-mod migrate;
 pub mod origin;
 mod paths;
 mod region_policy;
@@ -46,12 +45,12 @@ pub mod samples;
 mod sharing;
 
 pub use file_id::{FileId, FileMeta};
+pub use format::check_format;
+use format::{check_schema, open_error};
 pub use images::{ImageBundle, PreparedImage, hash_file, prepare_image};
 pub use import::ImportReport;
 pub use index::{CheckedIndex, FunctionIndex, FunctionIndexRow, IndexCandidate, IndexSource};
 pub use marks::{ListingBookmark, ListingMark, ListingMarks};
-pub use migrate::backup_path;
-use migrate::{ensure_modern, require_current};
 pub use origin::{Edit, ItemKind, Owner, Refusal, UndoReport};
 pub use paths::{
     annotation_key, annotation_va, canonical_path, input_annotation_key, is_share_or_device,
@@ -102,10 +101,9 @@ const FUNCTION_INDEX: TableDefinition<u64, &str> = TableDefinition::new("functio
 /// Схема 7 (REDB5, 2026-11-25): строки в родных типах redb 5 (`Option<&str>`
 /// с нишей `&str`); все таблицы заведены явно (`create_tables`); строк
 /// образа, которого нет в `images`, не бывает (запись требует образа —
-/// `require_image`, удаление чистит каскадом). Схемы 1–6 (redb 4) —
-/// только вход модуля `migrate`: он переписывает такой файл в схему 7 при
-/// первом открытии. Файл новее — отказ: сборка схемы 7 удалила бы образ,
-/// не зная его новых таблиц, и оставила бы их строки сиротами.
+/// `require_image`, удаление чистит каскадом). Файл схемы старше
+/// ([`Error::OldFormat`]) или новее ([`Error::NewerFormat`]) не
+/// открывается и не меняется: миграции нет, старый проект пересоздают.
 pub const SCHEMA_VERSION: u64 = 7;
 const KEY_SCHEMA: &str = "schema_version";
 const KEY_CREATED: &str = "created";
@@ -170,12 +168,39 @@ pub enum Error {
     /// Правка не принята правилом происхождения (MCP-1, [`origin`]).
     #[error(transparent)]
     Refused(Refusal),
+    /// Файл старого формата (`found` — `schema N` или формат файла redb):
+    /// не открыт и не изменён — проект пересоздают.
+    #[error(
+        "{path}: project file uses an older format ({found}); this VectRE needs \
+         schema {current} — recreate the project",
+        current = SCHEMA_VERSION
+    )]
+    OldFormat { path: String, found: String },
+    /// Файл схемы новее этой сборки: не открыт и не изменён.
+    #[error(
+        "{path}: project file is newer than this VectRE understands (schema {schema}; \
+         this VectRE needs schema {current}) — open it with a newer VectRE",
+        current = SCHEMA_VERSION
+    )]
+    NewerFormat { path: String, schema: u64 },
 }
 
 impl Error {
     /// Временная ошибка: файл держит другой владелец — стоит повторить.
     pub fn is_locked(&self) -> bool {
         matches!(self, Self::Locked(_))
+    }
+
+    /// Пометка списков (проекты, образцы, хаб) для файла другого формата:
+    /// `old format — recreate` / `newer format — needs a newer VectRE`;
+    /// прочие ошибки — `None`.
+    #[must_use]
+    pub fn format_note(&self) -> Option<&'static str> {
+        match self {
+            Self::OldFormat { .. } => Some("old format — recreate"),
+            Self::NewerFormat { .. } => Some("newer format — needs a newer VectRE"),
+            _ => None,
+        }
     }
 
     fn from_redb(err: impl Into<redb::Error>) -> Self {
@@ -289,23 +314,12 @@ enum Db {
     Read(ReadOnlyDatabase),
 }
 
-/// Что сделала миграция старого файла при этом открытии.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Migration {
-    /// Схема файла до миграции.
-    pub from: u64,
-    /// Копия файла до миграции байт в байт (`<файл>.bak`, занят другой
-    /// копией — `.bak2`, …) — откат для старой сборки.
-    pub backup: PathBuf,
-}
-
 /// Открытый проект. На запись ([`Project::open`]) — эксклюзивный замок,
 /// на чтение ([`Project::open_read`]) — общий, пока значение живо.
 pub struct Project {
     db: Db,
     /// Каталог `.vectre` — база для относительных путей образов.
     dir: PathBuf,
-    migration: Option<Migration>,
 }
 
 fn next_seq(ops: &redb::Table<'_, u64, OpRow>) -> Result<u64, Error> {
@@ -355,40 +369,33 @@ impl Project {
     /// Открыть существующий `.vectre` на запись. Усечённый или чужой файл —
     /// ошибка; файл держит другой владелец — [`Error::Locked`].
     ///
-    /// Файл старой схемы сначала один раз мигрирует (копия `<файл>.bak`,
-    /// см. [`Self::migration`]); файл новее [`SCHEMA_VERSION`] — отказ.
+    /// Файл другой схемы ([`check_format`]) — отказ до открытия на запись:
+    /// файл не меняется.
     pub fn open(path: &Path) -> Result<Self, Error> {
-        let migration = ensure_modern(path)?;
-        let db = Database::open(path).map_err(|e| Error::from_redb(e).locked_at(path))?;
-        require_current(&db, path)?;
-        Ok(Self { db: Db::Write(db), dir: project_dir(path), migration })
+        check_format(path)?;
+        let db = Database::open(path).map_err(|e| open_error(path, e))?;
+        check_schema(&db, path)?;
+        Ok(Self { db: Db::Write(db), dir: project_dir(path) })
     }
 
     /// Открыть `.vectre` только на чтение: общий замок (другие читатели не
     /// мешают, писатель ждёт), файл не меняется — ни записи, ни заголовка
     /// при закрытии. Запись — [`Error::ReadOnly`].
     ///
-    /// Файл старой схемы — как у [`Self::open`]: сначала один раз мигрирует
-    /// (единственная запись, которую делает чтение). Файл, не закрытый
-    /// чисто (сбой писателя), сначала восстанавливается открытием на запись.
+    /// Файл другой схемы — отказ, как у [`Self::open`]. Файл, не закрытый
+    /// чисто (сбой писателя), сначала восстанавливается открытием на запись
+    /// (redb; таблицы не меняются), и только потом читается его схема.
     pub fn open_read(path: &Path) -> Result<Self, Error> {
-        let migration = ensure_modern(path)?;
         let db = match ReadOnlyDatabase::open(path) {
             Ok(db) => db,
             Err(DatabaseError::RepairAborted) => {
                 repair(path)?;
-                ReadOnlyDatabase::open(path).map_err(|e| Error::from_redb(e).locked_at(path))?
+                ReadOnlyDatabase::open(path).map_err(|e| open_error(path, e))?
             }
-            Err(e) => return Err(Error::from_redb(e).locked_at(path)),
+            Err(e) => return Err(open_error(path, e)),
         };
-        require_current(&db, path)?;
-        Ok(Self { db: Db::Read(db), dir: project_dir(path), migration })
-    }
-
-    /// Миграция, сделанная этим открытием (схема до неё и копия файла).
-    #[must_use]
-    pub fn migration(&self) -> Option<&Migration> {
-        self.migration.as_ref()
+        check_schema(&db, path)?;
+        Ok(Self { db: Db::Read(db), dir: project_dir(path) })
     }
 
     /// Открыт ли проект только на чтение.
@@ -440,7 +447,7 @@ impl Project {
             meta.insert(KEY_NEXT_IMAGE_ID, 1).map_err(Error::from_redb)?;
         }
         txn.commit().map_err(Error::from_redb)?;
-        Ok(Self { db: Db::Write(db), dir, migration: None })
+        Ok(Self { db: Db::Write(db), dir })
     }
 
     /// Абсолютный путь из хранимого: относительный — от каталога `.vectre`.
@@ -450,7 +457,7 @@ impl Project {
     }
 }
 
-/// Все таблицы схемы [`SCHEMA_VERSION`] — явно (создание файла и миграция):
+/// Все таблицы схемы [`SCHEMA_VERSION`] — явно (создание файла):
 /// читатель не гадает, «нет таблицы» это или «пусто», — нет таблицы значит
 /// битый файл.
 fn create_tables(txn: &WriteTransaction) -> Result<(), Error> {
@@ -468,7 +475,7 @@ fn create_tables(txn: &WriteTransaction) -> Result<(), Error> {
 /// Файл, не закрытый чисто (сбой писателя): открытие на запись его
 /// восстанавливает, ничего не меняя в таблицах.
 fn repair(path: &Path) -> Result<(), Error> {
-    drop(Database::open(path).map_err(|e| Error::from_redb(e).locked_at(path))?);
+    drop(Database::open(path).map_err(|e| open_error(path, e))?);
     Ok(())
 }
 

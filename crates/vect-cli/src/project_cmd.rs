@@ -16,32 +16,16 @@ pub(super) fn project_new(path: &str) -> Result<()> {
 }
 
 /// `.vectre` на чтение: общий замок; занятый файл (UI пишет) ждём с
-/// заявкой, как MCP. Файл старой схемы сначала мигрирует (копия `.bak`).
+/// заявкой, как MCP. Файл другой схемы — отказ (файл не меняется).
 pub(super) fn open_read(path: &str) -> Result<vect_project::Held> {
-    let p = vect_project::open_patiently(Path::new(path), true, vect_project::PEER_WAIT)
-        .with_context(|| format!("opening {path}"))?;
-    report_migration(path, &p);
-    Ok(p)
+    vect_project::open_patiently(Path::new(path), true, vect_project::PEER_WAIT)
+        .with_context(|| format!("opening {path}"))
 }
 
-/// `.vectre` на запись (старая схема мигрирует с копией `.bak`).
+/// `.vectre` на запись.
 fn open_write(path: &str) -> Result<vect_project::Held> {
-    let p = vect_project::open_patiently(Path::new(path), false, vect_project::PEER_WAIT)
-        .with_context(|| format!("opening {path}"))?;
-    report_migration(path, &p);
-    Ok(p)
-}
-
-/// Миграция этого открытия — строкой в stderr (stdout — ответ команды).
-fn report_migration(path: &str, p: &vect_project::Project) {
-    if let Some(m) = p.migration() {
-        eprintln!(
-            "{path}: migrated from schema {} to {}; the old file is kept as {}",
-            m.from,
-            vect_project::SCHEMA_VERSION,
-            m.backup.display()
-        );
-    }
+    vect_project::open_patiently(Path::new(path), false, vect_project::PEER_WAIT)
+        .with_context(|| format!("opening {path}"))
 }
 
 /// RVA адреса `addr` образа `image_id`: запись — короткое чтение проекта,

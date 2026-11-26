@@ -44,7 +44,7 @@ mod tests;
 mod warm;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -286,12 +286,6 @@ impl Worker {
             threads.push(handle);
         }
         Self { jobs: inbox, pool, msgs: msg_rx, threads, writer, project, opened }
-    }
-
-    /// REDB5: миграции старых `.vectre`, сделанные писателем проекта с
-    /// прошлого вызова ([`ProjectWriter::take_migrations`]).
-    pub(crate) fn take_project_migrations(&self) -> Vec<(PathBuf, vect_project::Migration)> {
-        self.writer.take_migrations()
     }
 
     /// MG-3: вход пула для GUI-хоста MCP — чтения агента на слотах

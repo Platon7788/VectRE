@@ -1,5 +1,5 @@
 //! Маркеры и закладки листинга — переживают переоткрытие, снимаются,
-//! уходят с образом (файл схемы 5 без них — `migrate_schemas_test`).
+//! уходят с образом.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

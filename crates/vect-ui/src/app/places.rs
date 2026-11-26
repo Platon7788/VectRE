@@ -24,15 +24,6 @@ impl App {
         }
     }
 
-    /// REDB5: писатель один раз переписал старый `.vectre` в текущую схему
-    /// — сказать, где копия прежнего файла.
-    pub(super) fn announce_project_migrations(&mut self) {
-        for (path, m) in self.worker.take_project_migrations() {
-            let text = project_migrated_toast(self.locale(), &path, &m);
-            self.toasts.push_info(text);
-        }
-    }
-
     /// Писатель создал хранилище образца вкладки `image_id`, которого до
     /// этой правки не было — один раз сказать, где оно.
     pub(super) fn announce_new_sample_store(&mut self, image_id: u64) {
@@ -69,19 +60,6 @@ impl App {
             self.toasts.push_warn(text);
         }
     }
-}
-
-/// Тост миграции старого `.vectre` (REDB5).
-pub(crate) fn project_migrated_toast(
-    loc: Locale,
-    path: &Path,
-    m: &vect_project::Migration,
-) -> String {
-    loc.t(Key::ProjectMigrated)
-        .replace("{path}", &path.display().to_string())
-        .replace("{from}", &m.from.to_string())
-        .replace("{to}", &vect_project::SCHEMA_VERSION.to_string())
-        .replace("{backup}", &m.backup.display().to_string())
 }
 
 /// Тосты переезда: итог (сведения), конфликты и перенаправленный каталог
@@ -161,15 +139,5 @@ mod tests {
         assert!(stores_left_behind(&old, &new));
         assert!(!stores_left_behind(&old, &old), "the same dir");
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_project_migration_names_the_file_the_schemas_and_the_backup() {
-        let m = vect_project::Migration { from: 6, backup: PathBuf::from(r"D:\p\a.vectre.bak") };
-        let text = project_migrated_toast(Locale::En, Path::new(r"D:\p\a.vectre"), &m);
-        assert!(text.contains(r"D:\p\a.vectre "), "{text}");
-        assert!(text.contains("schema 6 → 7") && text.contains(r"D:\p\a.vectre.bak"), "{text}");
-        let ru = project_migrated_toast(Locale::Ru, Path::new(r"D:\p\a.vectre"), &m);
-        assert!(ru.contains("схема 6 → 7"), "{ru}");
     }
 }

@@ -71,6 +71,16 @@ pub(super) fn handle_project_job(
             // писателе, прямо перед удалением: план хаба мог устареть.
             let mut released = Vec::new();
             let checked = match &op {
+                // Файл другого формата: семплы не прочитать, и проектом он
+                // не открывается — просто удаляется (после подтверждения
+                // хаба, как любой проект).
+                ProjectFileOp::Delete { path, .. }
+                    if vect_project::check_format(path)
+                        .is_err_and(|e| e.format_note().is_some()) =>
+                {
+                    tracing::info!(path = %path.display(), "deleting a project file of another format");
+                    Ok(())
+                }
                 ProjectFileOp::Delete { path, unreadable_ok, samples_dir } => {
                     match session.read(path, |p| p.images()) {
                         Ok(records) => {
@@ -364,7 +374,7 @@ fn keep_knowledge(
 }
 
 fn open_project_msg(session: &mut Session, path: &Path) -> Result<Msg, String> {
-    // Только чтение (файл старой схемы при этом один раз мигрирует).
+    // Только чтение: файл не меняется (файл другой схемы — отказ).
     let (records, overlay, comments, user_functions) = session.read(path, |project| {
         let records = project.images()?;
         let overlay = project.names()?;

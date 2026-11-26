@@ -16,7 +16,7 @@ pub(crate) const ENCODING_POLICY: TableDefinition<u64, &str> =
 pub(crate) const CLASS_NAMES: TableDefinition<(u64, &str), &str> =
     TableDefinition::new("class_names");
 
-/// Таблицы знаний и происхождения — явно (создание файла и миграция).
+/// Таблицы знаний и происхождения — явно (создание файла).
 pub(crate) fn create_tables(txn: &WriteTransaction) -> Result<(), Error> {
     txn.open_table(ENCODING_POLICY).map_err(Error::from_redb)?;
     txn.open_table(CLASS_NAMES).map_err(Error::from_redb)?;

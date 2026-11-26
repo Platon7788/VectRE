@@ -37,11 +37,6 @@ macro_rules! place_keys {
         "Правки образца «{name}» без проекта сохраняются в {path} (файл создан этой правкой; папка — Настройки → Проекты)",
         "Edits of «{name}» without a project are kept in {path} (the file was made by this edit; the folder — Settings → Projects)",
     ),
-    /// REDB5: старый `.vectre` переписан в текущую схему при открытии.
-    ProjectMigrated => (
-        "Проект {path} переведён на новый формат файла (схема {from} → {to}); прежний файл сохранён как {backup} — его откроет старая версия VectRE",
-        "Project {path} was converted to the new file format (schema {from} → {to}); the previous file is kept as {backup} — an older VectRE opens it",
-    ),
     AppDirMoved => (
         "Файлы VectRE перенесены ({n}) из {from} в {to}: каталог приложения теперь рядом с программой",
         "VectRE files moved ({n}) from {from} to {to}: the app directory is now next to the program",

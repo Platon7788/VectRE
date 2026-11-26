@@ -37,7 +37,7 @@ pub struct ListingMarks {
     pub bookmarks: BTreeMap<u64, ListingBookmark>,
 }
 
-/// Таблицы маркеров и закладок — явно (создание файла и миграция).
+/// Таблицы маркеров и закладок — явно (создание файла).
 pub(crate) fn create_tables(txn: &WriteTransaction) -> Result<(), Error> {
     txn.open_table(LISTING_MARKS).map_err(Error::from_redb)?;
     txn.open_table(LISTING_BOOKMARKS).map_err(Error::from_redb)?;

@@ -82,7 +82,7 @@ fn import_fills_gaps_keeps_the_projects_values_and_undoes_as_one_origin() {
 }
 
 #[test]
-fn a_store_is_summarised_listed_and_removed_with_its_backups() {
+fn a_store_is_summarised_listed_and_removed_without_its_neighbours() {
     let dir = tmp_dir("summary");
     let _g = Guard(dir.clone());
     let image = sample(&dir);
@@ -97,11 +97,20 @@ fn a_store_is_summarised_listed_and_removed_with_its_backups() {
     Project::create(&project).unwrap().add_prepared(&image).unwrap();
     assert!(samples::summary(&project).is_err());
 
-    let backup =
-        store.with_file_name(format!("{}.v4.bak", store.file_name().unwrap().to_string_lossy()));
-    std::fs::write(&backup, b"old").unwrap();
+    // Удаление берёт только файл хранилища: соседние копии — не его.
+    let name = store.file_name().unwrap().to_string_lossy().into_owned();
+    let neighbours: Vec<PathBuf> = ["bak", "bak2", "v4.bak"]
+        .iter()
+        .map(|tail| store.with_file_name(format!("{name}.{tail}")))
+        .collect();
+    for n in &neighbours {
+        std::fs::write(n, b"someone else's copy").unwrap();
+    }
     assert!(samples::remove(&store).unwrap());
-    assert!(!store.exists() && !backup.exists());
+    assert!(!store.exists());
+    for n in &neighbours {
+        assert_eq!(std::fs::read(n).unwrap(), b"someone else's copy", "{}", n.display());
+    }
     assert!(!samples::remove(&store).unwrap(), "nothing left to remove");
     assert_eq!(samples::summary(&store).unwrap(), None);
 }

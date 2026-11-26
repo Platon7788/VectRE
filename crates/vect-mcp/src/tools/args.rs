@@ -77,10 +77,6 @@ pub struct ProjectOut {
     pub path: String,
     /// Сколько образов в таблице `images`.
     pub images: usize,
-    /// Только если это открытие переписало файл старой схемы в текущую:
-    /// схема до и путь копии прежнего файла (`<файл>.bak`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub migrated: Option<String>,
 }
 
 /// Аргумент инструментов, которым нужен только образ.

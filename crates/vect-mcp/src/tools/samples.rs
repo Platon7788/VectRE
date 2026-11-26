@@ -31,8 +31,10 @@ fn sha_hex(sha: &[u8; 32]) -> String {
 /// Образцы проекта `path` из самого `.vectre` (на чтение, с повтором, пока
 /// его держит другой владелец) — с состоянием индекса функций.
 fn read_samples(path: &Path) -> Result<Vec<SampleOut>, String> {
-    let held = vect_project::open_patiently(path, true, vect_project::PEER_WAIT)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let held = vect_project::open_patiently(path, true, vect_project::PEER_WAIT).map_err(|e| {
+        // Ошибка формата уже называет файл.
+        if e.format_note().is_some() { e.to_string() } else { format!("{}: {e}", path.display()) }
+    })?;
     let records = held.images().map_err(|e| e.to_string())?;
     Ok(records
         .into_iter()
@@ -54,16 +56,21 @@ fn read_samples(path: &Path) -> Result<Vec<SampleOut>, String> {
                 scope: None,
                 project: Some(path.display().to_string()),
                 stored: None,
+                note: None,
             }
         })
         .collect())
 }
 
-/// Сколько образов в проекте `path`; `None` — файл не прочитан (занят,
-/// нет, чужой).
-fn count_images(path: &Path) -> Option<usize> {
-    let p = vect_project::Project::open_read(path).ok()?;
-    p.images().ok().map(|v| v.len())
+/// Сколько образов в проекте `path` (`None` — файл не прочитан: занят,
+/// нет, чужой) и пометка файла другого формата
+/// ([`vect_project::Error::format_note`]) — его список показывает, а не
+/// падает.
+fn count_images(path: &Path) -> (Option<usize>, Option<String>) {
+    match vect_project::Project::open_read(path).and_then(|p| p.images()) {
+        Ok(v) => (Some(v.len()), None),
+        Err(e) => (None, e.format_note().map(str::to_owned)),
+    }
 }
 
 impl VectServer {
@@ -113,6 +120,7 @@ impl VectServer {
                     scope: None,
                     project: Some(p.path.display().to_string()),
                     stored: None,
+                    note: None,
                 })
                 .collect();
             return Ok(Some((p.path.clone(), samples)));
@@ -165,12 +173,13 @@ fn samples_text(title: &str, samples: &[SampleOut]) -> String {
         });
         let _ = writeln!(
             text,
-            "  {}{}  {}  {}{}{stored}",
+            "  {}{}  {}  {}{}{stored}{}",
             s.name,
             s.image_id.as_ref().map(|i| format!(" [{i}]")).unwrap_or_default(),
             s.kind.as_deref().unwrap_or("?"),
             s.path,
-            if s.present { "" } else { "  (missing)" }
+            if s.present { "" } else { "  (missing)" },
+            s.note.as_ref().map(|n| format!("  saved analysis: {n}")).unwrap_or_default()
         );
     }
     text
@@ -180,7 +189,7 @@ fn samples_text(title: &str, samples: &[SampleOut]) -> String {
 impl VectServer {
     #[tool(
         name = "projects",
-        description = "Проекты: открытые у этого хоста (`open`; у GUI-хоста — все открытые в GUI, активный — `current`) и недавние проекты GUI (`recent_projects` из `VectRE.app` рядом с GUI; только чтение) — путь, есть ли файл, сколько образов (`null` — файл занят или не читается). Открыть проект — `project_open` (у GUI-хоста — в самом GUI).",
+        description = "Проекты: открытые у этого хоста (`open`; у GUI-хоста — все открытые в GUI, активный — `current`) и недавние проекты GUI (`recent_projects` из `VectRE.app` рядом с GUI; только чтение) — путь, есть ли файл, сколько образов (`null` — файл занят или не читается; файл другого формата — `note`: `old format — recreate`). Открыть проект — `project_open` (у GUI-хоста — в самом GUI).",
         output_schema = schema_for_type::<ProjectsOut>()
     )]
     async fn projects(
@@ -199,6 +208,7 @@ impl VectServer {
                 .map(|(rank, path)| {
                     // Открытый у GUI проект заперт его писателем: число — из контекста.
                     let busy = opened.iter().any(|c| paths_same(c, &path));
+                    let (images, note) = if busy { (None, None) } else { count_images(&path) };
                     ProjectRefOut {
                         name: path
                             .file_stem()
@@ -206,7 +216,8 @@ impl VectServer {
                             .unwrap_or_default(),
                         present: path.is_file(),
                         rank,
-                        images: if busy { None } else { count_images(&path) },
+                        images,
+                        note,
                         path: path.display().to_string(),
                     }
                 })
@@ -261,10 +272,11 @@ impl VectServer {
                 "  {}  {}{}",
                 r.name,
                 r.path,
-                match (r.present, r.images) {
-                    (false, _) => "  (missing)".to_owned(),
-                    (true, Some(n)) => format!("  {n} images"),
-                    (true, None) => String::new(),
+                match (r.present, r.images, &r.note) {
+                    (false, ..) => "  (missing)".to_owned(),
+                    (true, Some(n), _) => format!("  {n} images"),
+                    (true, None, Some(note)) => format!("  ({note})"),
+                    (true, None, None) => String::new(),
                 }
             );
         }
@@ -319,7 +331,7 @@ impl VectServer {
 
     #[tool(
         name = "samples_recent",
-        description = "Недавние образцы: `scope` = `project` (образцы открытого проекта), `projectless` (свободные образцы хаба GUI, новые первыми, и образцы только с сохранённым анализом) или `all`. `stored` — сохранённый анализ образца без проекта (имена, комментарии, seed'ы, области, индекс функций); `note` — каталога хранилищ у хоста нет.",
+        description = "Недавние образцы: `scope` = `project` (образцы открытого проекта), `projectless` (свободные образцы хаба GUI, новые первыми, и образцы только с сохранённым анализом) или `all`. `stored` — сохранённый анализ образца без проекта (имена, комментарии, seed'ы, области, индекс функций; хранилище другого формата — `note` строки: `old format — recreate`); `note` ответа — каталога хранилищ у хоста нет.",
         output_schema = schema_for_type::<SamplesRecentOut>()
     )]
     async fn samples_recent(
@@ -386,16 +398,22 @@ fn projectless_samples(store_dir: Option<&Path>) -> Vec<SampleOut> {
         .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), p))
         .collect();
     stores.sort_by_key(|a| std::cmp::Reverse(a.0));
-    let stored_of = |store: &Path| -> Option<StoredOut> {
-        let s = vect_project::samples::summary(store).ok()??;
-        Some(StoredOut {
-            store: store.display().to_string(),
-            names: s.names,
-            comments: s.comments,
-            seeds: s.seeds,
-            regions: s.regions,
-            function_index: s.function_index,
-        })
+    // Сводка хранилища и пометка файла другого формата (не прочитан).
+    let stored_of = |store: &Path| -> (Option<StoredOut>, Option<String>) {
+        match vect_project::samples::summary(store) {
+            Ok(s) => (
+                s.map(|s| StoredOut {
+                    store: store.display().to_string(),
+                    names: s.names,
+                    comments: s.comments,
+                    seeds: s.seeds,
+                    regions: s.regions,
+                    function_index: s.function_index,
+                }),
+                None,
+            ),
+            Err(e) => (None, e.format_note().map(str::to_owned)),
+        }
     };
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<SampleOut> = free
@@ -404,7 +422,8 @@ fn projectless_samples(store_dir: Option<&Path>) -> Vec<SampleOut> {
             let sha = f.sha256.as_deref().and_then(parse_sha);
             let store =
                 store_dir.zip(sha).map(|(d, sha)| vect_project::samples::store_path(d, &sha));
-            let stored = store.as_deref().filter(|p| p.is_file()).and_then(stored_of);
+            let (stored, note) =
+                store.as_deref().filter(|p| p.is_file()).map_or((None, None), stored_of);
             if let Some(p) = store {
                 seen.insert(p);
             }
@@ -420,12 +439,21 @@ fn projectless_samples(store_dir: Option<&Path>) -> Vec<SampleOut> {
                 scope: Some("projectless".to_owned()),
                 project: None,
                 stored,
+                note,
             }
         })
         .collect();
     for (_, store) in stores.into_iter().filter(|(_, p)| !seen.contains(p)) {
-        let Ok(held) = vect_project::open_patiently(&store, true, vect_project::PEER_WAIT) else {
-            continue;
+        let held = match vect_project::open_patiently(&store, true, vect_project::PEER_WAIT) {
+            Ok(held) => held,
+            // Хранилище другого формата: образ не прочитать — строка о
+            // самом хранилище (sha256 — его имя), чтобы его было видно.
+            Err(e) => {
+                if let Some(note) = e.format_note() {
+                    out.push(old_store_row(&store, note));
+                }
+                continue;
+            }
         };
         let rec = held.sample_image_id().ok().and_then(|id| held.image(id).ok().flatten());
         drop(held);
@@ -441,10 +469,30 @@ fn projectless_samples(store_dir: Option<&Path>) -> Vec<SampleOut> {
             added: None,
             scope: Some("projectless".to_owned()),
             project: None,
-            stored: stored_of(&store),
+            stored: stored_of(&store).0,
+            note: None,
         });
     }
     out
+}
+
+/// Строка `samples_recent` о хранилище другого формата: образ в нём не
+/// прочитан — путь и sha256 (имя файла) самого хранилища, `note`.
+fn old_store_row(store: &Path, note: &str) -> SampleOut {
+    SampleOut {
+        image_id: None,
+        name: file_label(store),
+        present: store.is_file(),
+        path: store.display().to_string(),
+        sha256: store.file_stem().map(|s| s.to_string_lossy().into_owned()),
+        kind: None,
+        index_state: None,
+        added: None,
+        scope: Some("projectless".to_owned()),
+        project: None,
+        stored: None,
+        note: Some(note.to_owned()),
+    }
 }
 
 /// sha256 из hex.

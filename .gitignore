@@ -12,8 +12,6 @@ app/VectRE.rc
 # Project files produced by VectRE itself
 *.vectre
 *.vectre-cache
-# ...except the synthetic redb-4 fixture of the REDB5 migration tests.
-!crates/vect-project/tests/fixtures/*.vectre
 
 # Logs / dumps
 *.log

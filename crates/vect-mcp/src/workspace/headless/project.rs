@@ -12,8 +12,8 @@ fn open_project(path: &Path) -> Result<Held, vect_project::Error> {
     open_patiently(path, false, PEER_WAIT)
 }
 
-/// То же на чтение: общий замок, файл не меняется (кроме разовой миграции
-/// файла старой схемы — копия `<файл>.bak`).
+/// То же на чтение: общий замок, файл не меняется (файл другой схемы —
+/// отказ).
 fn open_project_read(path: &Path) -> Result<Held, vect_project::Error> {
     open_patiently(path, true, PEER_WAIT)
 }
@@ -113,7 +113,7 @@ impl Headless {
         out
     }
 
-    /// Одно чтение открытого проекта (общий замок, без миграции).
+    /// Одно чтение открытого проекта (общий замок, файл не меняется).
     fn read_project<T>(
         &self,
         f: impl FnOnce(&Project) -> Result<T, ProjectFailure>,
@@ -353,19 +353,15 @@ impl Headless {
         guard_project_path(path)?;
         let shown = path.to_string_lossy().into_owned();
         let same = self.project_state().as_ref().is_some_and(|p| paths_eq(&p.path, path));
-        let mut migrated = None;
         if !same {
             // Проверить, что это проект, — и отпустить.
-            let held = open_project_read(path)?;
-            migrated = held.migration().map(crate::workspace::migrated_note);
-            // Штамп — после разовой миграции: она переписала файл.
-            let cache = ProjectCache::read(&held, stamp_of(path))?;
-            drop(held);
+            let stamp = stamp_of(path);
+            let cache = ProjectCache::read(&*open_project_read(path)?, stamp)?;
             *self.project_state() = Some(OpenProject::new(path, Some(cache)));
         }
         self.sync_open_images()?;
         let images = self.project_cache()?.map_or(0, |c| c.images.len());
-        Ok(ProjectInfo { path: shown, images, migrated })
+        Ok(ProjectInfo { path: shown, images })
     }
 
     pub(in crate::workspace) fn project_save(
@@ -375,13 +371,11 @@ impl Headless {
         guard_project_path(path)?;
         let shown = path.to_string_lossy().into_owned();
         let same = self.project_state().as_ref().is_some_and(|p| paths_eq(&p.path, path));
-        let mut migrated = None;
         if !same {
             if path.exists() {
-                // Проверить, что это проект (файл старой схемы при этом
-                // один раз мигрирует).
-                migrated =
-                    open_project_read(path)?.migration().map(crate::workspace::migrated_note);
+                // Проверить, что это проект (файл другой схемы — отказ),
+                // без записи.
+                drop(open_project_read(path)?);
             } else {
                 drop(Project::create(path)?);
             }
@@ -400,7 +394,7 @@ impl Headless {
             ))));
         }
         let images = self.project_cache()?.map_or(0, |c| c.images.len());
-        Ok(ProjectInfo { path: shown, images, migrated })
+        Ok(ProjectInfo { path: shown, images })
     }
 
     /// Seed'ы проекта — во все открытые образы (после смены проекта).

@@ -128,3 +128,43 @@ async fn without_a_project_agent_edits_go_to_the_sample_store_and_come_back() {
             .unwrap_err();
     assert!(e.to_string().contains("no project open"), "{e}");
 }
+
+/// Хранилище образца старого формата: `samples_recent` показывает его
+/// строкой «old format — recreate», а не молчит и не падает; файл не
+/// меняется.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_sample_store_is_listed_as_old_format() {
+    use redb::{Database, TableDefinition};
+    const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+    let dir = temp_dir("old-store");
+    let _g = Guard(dir.clone());
+    let img = dir.join("s.dmp");
+    std::fs::write(&img, b"MDMP\x07\x07").unwrap();
+    let image = vect_project::prepare_image(&img, None).unwrap();
+    let samples_dir = dir.join("samples");
+    let store = samples::store_path(&samples_dir, &image.sha256());
+    drop(samples::ensure(&store, &image).unwrap());
+    {
+        let db = Database::open(&store).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(META).unwrap().insert("schema_version", 6u64).unwrap();
+        txn.commit().unwrap();
+    }
+    let bytes = std::fs::read(&store).unwrap();
+    let live = server(Some(samples_dir)).await;
+    let recent = call(&live, "samples_recent", serde_json::json!({ "scope": "projectless" })).await;
+    let shown = text(&recent);
+    assert_ne!(recent.is_error, Some(true), "{shown}");
+    assert!(shown.contains("saved analysis: old format — recreate"), "{shown}");
+    let out = recent.structured_content.expect("a structure");
+    let hex = store.file_stem().unwrap().to_string_lossy().into_owned();
+    let row = out["samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sha256"].as_str() == Some(hex.as_str()))
+        .unwrap_or_else(|| panic!("the old store is listed: {out}"));
+    assert_eq!(row["note"], "old format — recreate", "{row}");
+    assert!(row["stored"].is_null(), "{row}");
+    assert_eq!(std::fs::read(&store).unwrap(), bytes, "the store is byte-identical");
+}

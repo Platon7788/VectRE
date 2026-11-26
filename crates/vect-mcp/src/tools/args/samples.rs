@@ -21,8 +21,13 @@ pub struct ProjectRefOut {
     /// Порядок в списке GUI: 0 — открывался последним.
     pub rank: usize,
     /// Образов в проекте; `null` — файл не прочитан (занят GUI, другой
-    /// процесс, нет файла).
+    /// процесс, нет файла, другой формат — см. `note`).
     pub images: Option<usize>,
+    /// Файл другого формата: `old format — recreate` (старый проект не
+    /// открывается — его пересоздают) или `newer format — needs a newer
+    /// VectRE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Проект, открытый у хоста (MP-3: у GUI-хоста — каждый открытый в GUI).
@@ -93,6 +98,12 @@ pub struct SampleOut {
     /// образца); нет у образцов проекта и у образцов без хранилища.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored: Option<StoredOut>,
+    /// Хранилище образца другого формата — не прочитано:
+    /// `old format — recreate` (сохранённый анализ старой сборки; его
+    /// убирает «Очистить сохранённый анализ») или `newer format — needs a
+    /// newer VectRE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// SCR-2: что лежит в хранилище образца без проекта.

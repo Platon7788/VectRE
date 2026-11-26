@@ -80,7 +80,7 @@ pub(crate) const OP_ORIGINS: TableDefinition<u64, OpOriginRow> = TableDefinition
 pub(crate) type OwnerKey = (u8, u64, u64);
 pub(crate) const OWNERS: TableDefinition<OwnerKey, (&str, u64)> = TableDefinition::new("owners");
 
-/// Завести таблицы происхождения (создание файла и миграция).
+/// Завести таблицы происхождения (создание файла).
 pub(crate) fn create_tables(txn: &WriteTransaction) -> Result<(), Error> {
     txn.open_table(OP_ORIGINS).map_err(Error::from_redb)?;
     txn.open_table(OWNERS).map_err(Error::from_redb)?;

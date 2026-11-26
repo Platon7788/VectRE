@@ -179,20 +179,6 @@ pub struct AppliedPatch {
 pub struct ProjectInfo {
     pub path: String,
     pub images: usize,
-    /// REDB5: этим открытием файл старой схемы переписан в текущую —
-    /// фраза со схемой до и путём копии прежнего файла (у GUI-хоста —
-    /// всегда `None`: файл открывает и о миграции говорит GUI).
-    pub migrated: Option<String>,
-}
-
-/// Фраза [`ProjectInfo::migrated`].
-pub(crate) fn migrated_note(m: &vect_project::Migration) -> String {
-    format!(
-        "migrated from schema {} to {}; the previous file is kept as {}",
-        m.from,
-        vect_project::SCHEMA_VERSION,
-        m.backup.display()
-    )
 }
 
 /// Ошибка `project_open` / `project_save` и записей в проект.

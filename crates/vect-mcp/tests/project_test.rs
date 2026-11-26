@@ -620,27 +620,35 @@ async fn writes_check_the_address_and_the_length() {
     assert_eq!(names.values().next().map(String::as_str), Some("checked"));
 }
 
-/// REDB5: `project_open` старого `.vectre` (redb 4, схема 6) один раз
-/// переписывает его в текущую схему и говорит об этом в ответе — схема до
-/// и копия прежнего файла; второе открытие — без этого поля.
+/// Старый `.vectre` (решение владельца 2026-11-26: миграции нет):
+/// `project_open`, `project_save` и `project_samples` отказывают с текстом
+/// «пересоздайте проект», файл байт в байт тот же.
 #[tokio::test(flavor = "multi_thread")]
-async fn project_open_of_an_old_file_reports_its_migration_once() {
-    const OLD: &[u8] = include_bytes!("../../vect-project/tests/fixtures/schema6-redb4.vectre");
+async fn an_old_vectre_is_refused_by_open_save_and_samples_and_left_untouched() {
+    use redb::{Database, TableDefinition};
+    const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
     let vectre = temp_vectre("old");
     let _g = Guard(&vectre);
-    std::fs::write(&vectre, OLD).unwrap();
-    let backup = vect_project::backup_path(&vectre);
-    let _gb = Guard(&backup);
+    drop(Project::create(&vectre).unwrap());
+    {
+        let db = Database::open(&vectre).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(META).unwrap().insert("schema_version", 6u64).unwrap();
+        txn.commit().unwrap();
+    }
+    let bytes = std::fs::read(&vectre).unwrap();
+    let want = "project file uses an older format (schema 6); this VectRE needs schema 7 — \
+                recreate the project";
     let live = start().await;
     let args = serde_json::json!({ "path": vectre.display().to_string() });
-    let opened = call(&live, "project_open", args.clone()).await;
-    let shown = text(&opened);
-    assert!(shown.contains("3 images; migrated from schema 6 to 7"), "{shown}");
-    let out = opened.structured_content.expect("structured");
-    let note = out["migrated"].as_str().expect("migrated");
-    assert!(note.contains(&backup.display().to_string()), "{note}");
-    assert_eq!(std::fs::read(&backup).unwrap(), OLD, "the backup is the old file");
-    call(&live, "project_close", serde_json::json!({})).await;
-    let again = call(&live, "project_open", args).await;
-    assert!(again.structured_content.expect("structured").get("migrated").is_none());
+    for tool in ["project_open", "project_save"] {
+        let e = common::try_call(&live, tool, args.clone()).await.expect_err(tool);
+        let rmcp::ServiceError::McpError(e) = e else { panic!("{tool}: {e:?}") };
+        assert!(e.message.contains(want), "{tool}: {}", e.message);
+    }
+    let listed = call(&live, "project_samples", serde_json::json!({ "project": args["path"] }));
+    let listed = listed.await;
+    assert_eq!(listed.is_error, Some(true));
+    assert!(text(&listed).contains(want), "{}", text(&listed));
+    assert_eq!(std::fs::read(&vectre).unwrap(), bytes, "the file is byte-identical");
 }
