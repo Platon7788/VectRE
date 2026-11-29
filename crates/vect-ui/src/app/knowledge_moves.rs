@@ -8,7 +8,9 @@
 //!   образца переносится в проект;
 //! - образец уходит из проекта в свободные — знания проекта о нём ложатся в
 //!   его хранилище, и запись удаляется только после этого (одно задание
-//!   писателя, `Job::RemoveImage`); так же — у каждого образца удаляемого
+//!   писателя, `Job::RemoveImage`) и только если ничего не теряется: в
+//!   хранилище по тем же адресам другие значения или проект поправили во
+//!   время переноса — отказ, запись остаётся; так же — у каждого образца удаляемого
 //!   проекта (SCR-2b: писатель перед удалением файла, см.
 //!   `ProjectFileOp::Delete`);
 //! - «Импортировать сохранённый анализ» у образца проекта и «Очистить
@@ -108,7 +110,9 @@ impl App {
             }
             KnowledgeOp::Export { ref project, .. }
             | KnowledgeOp::ExportProject { ref project, .. } => {
-                if report.imported() == 0 {
+                // Другие значения в хранилище — всегда словами тоста, даже
+                // когда переносить было нечего.
+                if report.imported() == 0 && report.kept == 0 {
                     return;
                 }
                 let key = if matches!(op, KnowledgeOp::ExportProject { .. }) {
@@ -116,9 +120,14 @@ impl App {
                 } else {
                     Key::KnowledgeExported
                 };
-                let text =
+                let mut text =
                     counts(loc.t(key)).replace("{project}", &project_hub::project_label(project));
-                self.toasts.push_info(text);
+                if report.kept > 0 {
+                    text.push_str(&counts(loc.t(Key::KnowledgeExportKept)));
+                    self.toasts.push_warn(text);
+                } else {
+                    self.toasts.push_info(text);
+                }
             }
             KnowledgeOp::Clear { store } => {
                 tracing::info!(store = %store.display(), "sample store cleared");

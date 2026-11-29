@@ -11,6 +11,7 @@ use vect_project::ImageKind;
 use vect_project::Project;
 
 use super::dispatch::{emit_progress, panic_fallback};
+use super::knowledge_jobs;
 use super::protocol::{Job, KnowledgeOp, ListingMarksOp, Msg, ProjectFileOp};
 use super::{Out, ProjectSink};
 use crate::analysis::{AnalysisPhase, AnalysisTask};
@@ -442,9 +443,25 @@ pub(super) fn open_scratch(path: &Path) -> Result<ImageTab, OpenRefusal> {
     Ok(ImageTab::from_path_with_hash(scratch_image_id(&digest), path, prepared.kind(), digest))
 }
 
+/// Тесты: что сделать (другой процесс правит проект) между переносом знаний
+/// образа проекта по пути и удалением его записи.
+#[cfg(test)]
+pub(super) type BeforeRemove = (PathBuf, Box<dyn FnOnce() + Send>);
+#[cfg(test)]
+pub(super) static BEFORE_REMOVE: std::sync::Mutex<Vec<BeforeRemove>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Образ `image_id` (номер записи) уходит из проекта: с `samples_dir` —
-/// сначала его знания в хранилище образца, одним заданием писателя; не
-/// сохранились — запись не удаляется (см. `Job::RemoveImage`).
+/// сначала его знания в хранилище образца, одним заданием писателя; запись
+/// удаляется, только если ничего не теряется (см. `Job::RemoveImage`):
+///
+/// - знания не сохранились — отказ;
+/// - в хранилище по тем же адресам уже другие значения (имя, комментарий,
+///   решение об области) — импорт их не перезаписал, и удаление записи
+///   потеряло бы значения проекта: отказ с числом таких адресов;
+/// - пока писатель переносил знания, проект отпускался (сессия держит один
+///   файл) — другой процесс (`vectre-mcp`) мог его поправить: знания прямо
+///   перед удалением сверяются с перенесёнными, другие — отказ.
 fn remove_image_from_project(
     session: &mut Session,
     project_path: &Path,
@@ -452,25 +469,61 @@ fn remove_image_from_project(
     samples_dir: Option<&Path>,
     msgs: &Out,
 ) -> Result<(), String> {
-    if let Some(dir) = samples_dir {
-        let result = super::knowledge_jobs::export(session, project_path, image_id, dir);
-        let err = result.as_ref().err().cloned();
-        let op = KnowledgeOp::Export {
-            project: project_path.to_path_buf(),
-            image_id,
-            samples_dir: dir.to_path_buf(),
-        };
-        // Ответ удаления идёт следом и будит UI; этот — до него, по порядку.
-        let _ = msgs.send(Msg::KnowledgeDone { op, result });
-        if let Some(err) = err {
-            return Err(format!(
-                "{}: image #{image_id} is not detached — its knowledge was not kept in its saved \
-                 analysis ({err})",
-                project_path.display()
-            ));
+    let not_detached = |why: String| {
+        format!("{}: image #{image_id} is not detached — {why}", project_path.display())
+    };
+    let exported = match samples_dir {
+        Some(dir) => {
+            let result = knowledge_jobs::export_knowledge(session, project_path, image_id, dir);
+            let op = KnowledgeOp::Export {
+                project: project_path.to_path_buf(),
+                image_id,
+                samples_dir: dir.to_path_buf(),
+            };
+            let report = result.as_ref().map(|(r, _)| *r).map_err(Clone::clone);
+            // Ответ удаления идёт следом и будит UI; этот — до него, по порядку.
+            let _ = msgs.send(Msg::KnowledgeDone { op, result: report });
+            let (report, knowledge) = result.map_err(|err| {
+                not_detached(format!("its knowledge was not kept in its saved analysis ({err})"))
+            })?;
+            if report.kept > 0 {
+                return Err(not_detached(format!(
+                    "its saved analysis already holds other values at {} address(es) (names, \
+                     comments or region decisions), and the project's values there would be \
+                     lost; make them the same or clear them in the project or in the saved \
+                     analysis (or clear the saved analysis), then detach it again",
+                    report.kept
+                )));
+            }
+            Some(knowledge)
+        }
+        None => None,
+    };
+    #[cfg(test)]
+    {
+        let mut hooks = BEFORE_REMOVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = hooks.iter().position(|(p, _)| p == project_path) {
+            (hooks.remove(n).1)();
         }
     }
-    session.with(project_path, |p| p.remove_image(image_id))
+    let removed = session.with(project_path, |p| {
+        if let Some(exported) = &exported
+            && p.image_knowledge(image_id)? != *exported
+        {
+            return Ok(false);
+        }
+        p.remove_image(image_id)?;
+        Ok(true)
+    })?;
+    if removed {
+        Ok(())
+    } else {
+        Err(not_detached(
+            "its knowledge changed while it was being kept in its saved analysis (another \
+             program edited the project); detach it again"
+                .to_owned(),
+        ))
+    }
 }
 
 /// RV-D 14: перенос образа между проектами без потери аннотаций. Порядок
@@ -509,16 +562,21 @@ pub(super) fn add_image_to_project(
         if let Some(id) = records.iter().find(|r| r.sha256 == prepared.sha256()).map(|r| r.id) {
             return Ok((id, true, records));
         }
-        // NOMIGR-R2: та же папка дампа под другим ключом — отказ, не вторая
+        // Путь записи сравнивается так же, как в `vectre-mcp`: записанный не
+        // байт в байт (регистр, относительный, junction) — тот же образ.
+        let same_path =
+            |r: &vect_project::ImageRecord| vect_project::same_image_path(&r.path, prepared.path());
+        // NOMIGR-R2: та же папка дампа с другим ключом — отказ, не вторая
         // запись.
-        for r in records.iter().filter(|r| r.path == prepared.path()) {
+        for r in records.iter().filter(|r| same_path(r)) {
             prepared.check_same_folder_key(r)?;
         }
         // RGN-3: процесс держит один ответ на путь — тот же файл региона с
         // другим ответом в одном проекте переоткрывался бы чужим ответом.
-        if let Some(r) = records.iter().find(|r| {
-            r.region.is_some() && r.region != prepared.region() && r.path == prepared.path()
-        }) {
+        if let Some(r) = records
+            .iter()
+            .find(|r| r.region.is_some() && r.region != prepared.region() && same_path(r))
+        {
             let now = r.region.map(|p| p.to_text()).unwrap_or_default();
             return Err(vect_project::Error::NotAnImage(format!(
                 "{}: the project already holds this region file as {now} (#{}); remove it first",

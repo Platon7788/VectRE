@@ -456,18 +456,12 @@ fn old_bytes(db: &Database, addr: u64, len: usize) -> Option<Vec<u8>> {
     page.bytes(db).get(off..off.checked_add(len)?).map(<[u8]>::to_vec)
 }
 
-/// Тот же файл, что открыт в слоте с каноническим путём `key`? `stored` —
-/// путь из `.vectre`, то есть **недоверенные данные**: сетевой путь или
-/// устройство не трогаются вовсе (ни `canonicalize`, ни `open` — утечка
-/// NTLM по `\\host\share`, вечное чтение `CON`), относительный — тоже.
+/// Тот же файл, что открыт в слоте с каноническим путём `key`? Одно
+/// сравнение с UI — [`vect_project::same_image_path`]: `stored` — путь из
+/// `.vectre`, **недоверенные данные** (сетевой путь и устройство не
+/// трогаются вовсе — утечка NTLM по `\\host\share`, вечное чтение `CON`).
 pub(super) fn record_is(stored: &Path, key: &Path) -> bool {
-    if stored == key {
-        return true;
-    }
-    if is_share_or_device(stored) || !stored.is_absolute() {
-        return false;
-    }
-    canonical_path(stored).is_ok_and(|c| c == key)
+    vect_project::same_image_path(stored, key)
 }
 
 /// Открытые образы и книга их идентификаторов — под одним замком: номер

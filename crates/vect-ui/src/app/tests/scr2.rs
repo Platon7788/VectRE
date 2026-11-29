@@ -246,12 +246,16 @@ fn an_old_store_refuses_the_project_delete_in_store_terms_until_it_is_cleared() 
 #[test]
 fn an_unclean_project_of_another_schema_is_deleted_at_the_first_attempt() {
     let dir = vect_perf::app_dir::for_tests();
-    let project = dir.join("crashed.vectre");
+    // Свой каталог проекта: в каталоге артефактов App сам, в своё время,
+    // заводит кэш анализа — он не «рядом с проектом».
+    let projects = dir.join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    let project = projects.join("crashed.vectre");
     drop(Project::create(&project).unwrap());
     vect_project::set_schema_for_tests(&project, 6, true).unwrap();
     let listing = || {
         let mut v: Vec<_> =
-            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+            std::fs::read_dir(&projects).unwrap().flatten().map(|e| e.file_name()).collect();
         v.sort();
         v
     };
@@ -343,5 +347,70 @@ fn a_failed_export_keeps_the_record() {
         p.names_of_image(record).unwrap()
     });
     assert_eq!(names.get(&0x4000).map(String::as_str), Some("kept"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Хранилище образца `img` с именем `name` на 0x4000 (и `extra` на 0x5000).
+fn store_with_name(dir: &Path, img: &Path, name: &str, extra: Option<&str>) -> PathBuf {
+    let prepared = vect_project::prepare_image(img, None).unwrap();
+    let store = samples::store_path(&dir.join("samples"), &prepared.sha256());
+    let p = samples::ensure(&store, &prepared).unwrap();
+    let id = p.sample_image_id().unwrap();
+    p.rename_function(id, 0x4000, name).unwrap();
+    if let Some(extra) = extra {
+        p.rename_function(id, 0x5000, extra).unwrap();
+    }
+    store
+}
+
+/// NOMIGR-R3 #1: в хранилище на том же адресе уже другое имя — импорт его
+/// не перезаписывает, и удаление записи потеряло бы имя проекта: уход
+/// образца в свободные отказывает с числом таких адресов, запись и её имя
+/// остаются, тост говорит, сколько значений не заменено.
+#[test]
+fn detaching_with_other_values_in_the_store_keeps_the_record() {
+    let dir = vect_perf::app_dir::for_tests();
+    let (project, img, record) = project_with_named(&dir, "conflict.dmp", b"MDMP\x00\x21");
+    let store = store_with_name(&dir, &img, "store_name", None);
+
+    let mut app = app_with_store(&dir);
+    app.phase = Phase::Main;
+    app.project_open = true;
+    detach_via_hub(&mut app, &project, record);
+    let status = app.project_modal.status_text().unwrap_or_default().to_owned();
+    assert!(status.contains("is not detached"), "the step failed: {status}");
+    assert!(status.contains("already holds other values at 1 address"), "{status}");
+    let kept = app.locale().t(Key::KnowledgeExportKept).replace("{kept}", "1");
+    assert!(toasts_contain(&mut app, &kept), "{:?}", app.toasts.texts());
+    assert!(app.shutdown());
+    let names = read(&project, |p| {
+        assert_eq!(p.images().unwrap().len(), 1, "the record stays");
+        p.names_of_image(record).unwrap()
+    });
+    assert_eq!(names.get(&0x4000).map(String::as_str), Some("kept"), "the project's name stays");
+    let stored = read(&store, |p| p.sample_knowledge().unwrap().names);
+    assert_eq!(stored.get(&0x4000).map(String::as_str), Some("store_name"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// NOMIGR-R3 #1: в хранилище то же имя и другие адреса — конфликта нет,
+/// образец уходит, хранилище — объединение.
+#[test]
+fn detaching_with_equal_values_in_the_store_detaches() {
+    let dir = vect_perf::app_dir::for_tests();
+    let (project, img, record) = project_with_named(&dir, "agree.dmp", b"MDMP\x00\x22");
+    let store = store_with_name(&dir, &img, "kept", Some("store_only"));
+
+    let mut app = app_with_store(&dir);
+    app.phase = Phase::Main;
+    app.project_open = true;
+    detach_via_hub(&mut app, &project, record);
+    let status = app.project_modal.status_text().unwrap_or_default().to_owned();
+    assert!(!status.contains("is not detached"), "{status}");
+    assert!(app.shutdown());
+    assert!(read(&project, |p| p.images().unwrap()).is_empty(), "the record left the project");
+    let stored = read(&store, |p| p.sample_knowledge().unwrap().names);
+    assert_eq!(stored.get(&0x4000).map(String::as_str), Some("kept"));
+    assert_eq!(stored.get(&0x5000).map(String::as_str), Some("store_only"));
     let _ = std::fs::remove_dir_all(dir);
 }

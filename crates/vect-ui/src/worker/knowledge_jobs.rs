@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use vect_project::samples::Knowledge;
 use vect_project::{ImportReport, PreparedImage, origin, samples};
 
 use super::protocol::KnowledgeOp;
@@ -80,6 +81,17 @@ pub(super) fn export(
     image_id: u64,
     samples_dir: &Path,
 ) -> Result<ImportReport, String> {
+    export_knowledge(session, project, image_id, samples_dir).map(|(report, _)| report)
+}
+
+/// [`export`], и какими знания были, когда их прочли: уход образца из
+/// проекта сверяет с ними файл прямо перед удалением записи.
+pub(super) fn export_knowledge(
+    session: &mut Session,
+    project: &Path,
+    image_id: u64,
+    samples_dir: &Path,
+) -> Result<(ImportReport, Knowledge), String> {
     let (rec, knowledge) = session.read(project, |p| {
         let rec = p
             .image(image_id)?
@@ -87,7 +99,7 @@ pub(super) fn export(
         Ok((rec, p.image_knowledge(image_id)?))
     })?;
     if knowledge.is_empty() {
-        return Ok(ImportReport::default());
+        return Ok((ImportReport::default(), knowledge));
     }
     let store = samples::store_path(samples_dir, &rec.sha256);
     // Хранилище другого формата знаний не примет и не меняется: отказ словами
@@ -103,10 +115,11 @@ pub(super) fn export(
         PreparedImage::known(&rec.path, rec.kind, rec.sha256).map_err(|e| e.to_string())?;
     samples::create(&store, &prepared).map_err(|e| e.to_string())?;
     let from = from_project(project);
-    session.with(&store, |p| {
+    let report = session.with(&store, |p| {
         p.check_sample(&rec.sha256)?;
         p.import_knowledge(p.sample_image_id()?, &knowledge, &from)
-    })
+    })?;
+    Ok((report, knowledge))
 }
 
 /// [`export`] по каждому из образов `ids` проекта `project`, отчёт — сумма.

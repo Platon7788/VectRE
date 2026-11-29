@@ -50,14 +50,43 @@ fn project_with_schema(dir: &Path, schema: u64, unclean: bool) -> (PathBuf, Tabl
     let id = p.add_image(&img, None).unwrap();
     p.rename_function(id, 0x1000, "kept").unwrap();
     drop(p);
-    let (list, mut meta) = tables(&path);
-    meta.insert("schema_version".into(), schema);
+    let then = with_schema(tables(&path), schema);
     set_schema(&path, schema, unclean);
-    (path, (list, meta))
+    (path, then)
 }
 
-/// Таблицы файла: имя и число строк каждой, всё `meta`.
-type Tables = (Vec<(String, u64)>, BTreeMap<String, u64>);
+/// Таблицы файла: имя и число строк каждой, всё `meta` и каждая строка
+/// (ключ и значение) образов, имён и журнала — значения, которые
+/// восстановление redb обязано сохранить.
+type Tables = (Vec<(String, u64)>, BTreeMap<String, u64>, Vec<String>);
+
+/// `tables`, какими их оставит запись `meta.schema_version = schema`.
+fn with_schema(mut tables: Tables, schema: u64) -> Tables {
+    tables.1.insert("schema_version".into(), schema);
+    tables
+}
+
+/// Строки таблицы `name` с ключом `K` и значением `V` — текстом `Debug`.
+fn rows<K: redb::Key + 'static, V: redb::Value + 'static>(
+    txn: &redb::ReadTransaction,
+    name: &str,
+) -> Vec<String>
+where
+    for<'a> K::SelfType<'a>: std::fmt::Debug,
+    for<'a> V::SelfType<'a>: std::fmt::Debug,
+{
+    use redb::ReadableTable as _;
+    let def: redb::TableDefinition<K, V> = redb::TableDefinition::new(name);
+    let table = txn.open_table(def).unwrap();
+    table
+        .iter()
+        .unwrap()
+        .map(|e| {
+            let (k, v) = e.unwrap();
+            format!("{name}: {:?} = {:?}", k.value(), v.value())
+        })
+        .collect()
+}
 
 fn tables(path: &Path) -> Tables {
     use redb::TableHandle as _;
@@ -84,7 +113,10 @@ fn tables(path: &Path) -> Tables {
             (k.value().to_owned(), v.value())
         })
         .collect();
-    (list, meta)
+    let mut values = rows::<u64, (&str, &str, Option<&str>, &[u8])>(&txn, "images");
+    values.extend(rows::<(u64, u64), &str>(&txn, "overlay"));
+    values.extend(rows::<u64, (&str, u64, u64, Option<&str>, &str)>(&txn, "ops"));
+    (list, meta, values)
 }
 
 fn names_in(dir: &Path) -> Vec<String> {
@@ -104,8 +136,9 @@ fn mtime(path: &Path) -> std::time::SystemTime {
 /// Каждое открытие — отказ `want`, каталог после — как до. Каждое
 /// открытие — у своего файла (той же копии байт): одно не должно прятать
 /// другое. `expect` — `None`: файл чистый, его байты и mtime — те же;
-/// `Some` — не закрытый чисто: redb его восстановил, таблицы — `expect`,
-/// и следующее открытие — тот же отказ.
+/// `Some` — не закрытый чисто: redb его восстановил, таблицы и значения —
+/// `expect` (записанные до убийства писателя), и следующее открытие — тот
+/// же отказ.
 fn refused(path: &Path, expect: Option<&Tables>, want: impl Fn(&Error) -> bool) -> String {
     let dir = path.parent().unwrap();
     let opens: [fn(&Path) -> Option<Error>; 5] = [
@@ -132,7 +165,7 @@ fn refused(path: &Path, expect: Option<&Tables>, want: impl Fn(&Error) -> bool) 
                 assert_eq!(mtime(&own), at, "its mtime is the same ({n})");
             }
             Some(then) => {
-                assert_eq!(&tables(&own), then, "repaired, tables unchanged ({n})");
+                assert_eq!(&tables(&own), then, "repaired, values unchanged ({n})");
                 let again = open(&own).expect("still refused once repaired");
                 assert_eq!(again.to_string(), e.to_string(), "({n})");
             }
@@ -221,7 +254,7 @@ fn an_unclean_file_of_the_current_schema_is_repaired_and_opens() {
         assert_eq!(p.names().unwrap().len(), 1, "the name is kept");
         drop(p);
         assert_eq!(names_in(&dir), names, "nothing next to it");
-        assert_eq!(tables(&path), then, "repaired in place, tables unchanged");
+        assert_eq!(tables(&path), then, "repaired in place, values unchanged");
     }
 }
 
@@ -235,14 +268,20 @@ fn an_old_sample_store_is_listed_and_noted_not_a_failure_and_removable() {
     let samples_dir = dir.join("samples");
     let store = samples::store_path(&samples_dir, &image.sha256());
     for unclean in [false, true] {
-        drop(samples::ensure(&store, &image).unwrap());
+        let p = samples::ensure(&store, &image).unwrap();
+        p.rename_function(p.sample_image_id().unwrap(), 0x1000, "kept").unwrap();
+        drop(p);
+        let then = with_schema(tables(&store), 6);
         set_schema(&store, 6, unclean);
         // Чистый файл не меняется ни на байт; не закрытый чисто redb
-        // восстанавливает первым же чтением — дальше и он не меняется.
+        // восстанавливает первым же чтением (значения — те, что записаны до
+        // убийства писателя) — дальше и он не меняется ни на байт.
         let clean = (!unclean).then(|| (std::fs::read(&store).unwrap(), mtime(&store)));
         assert_eq!(samples::list(&samples_dir), std::slice::from_ref(&store));
         let e = samples::summary(&store).unwrap_err();
         assert_eq!(e.format_note(), Some("old format — clear the saved analysis"), "{e}");
+        assert_eq!(tables(&store), then, "the values are those written before");
+        let first = (std::fs::read(&store).unwrap(), mtime(&store));
         let e = samples::ensure(&store, &image).err().expect("not rewritten for the new image");
         assert!(matches!(e, Error::OldFormat { store: true, .. }), "{e:?}");
         let text = e.to_string();
@@ -253,7 +292,9 @@ fn an_old_sample_store_is_listed_and_noted_not_a_failure_and_removable() {
             assert_eq!(&std::fs::read(&store).unwrap(), bytes);
             assert_eq!(&mtime(&store), at);
         }
-        assert_eq!(tables(&store).1.get("schema_version"), Some(&6), "still schema 6");
+        assert_eq!(std::fs::read(&store).unwrap(), first.0, "later reads change no byte");
+        assert_eq!(mtime(&store), first.1, "later reads leave its mtime");
+        assert_eq!(tables(&store), then, "still the same values, schema 6");
         // «Очистить сохранённый анализ» убирает его, не открывая.
         assert!(samples::remove(&store).unwrap());
         assert!(samples::list(&samples_dir).is_empty());

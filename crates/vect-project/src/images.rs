@@ -202,9 +202,11 @@ impl PreparedImage {
     }
 
     /// NOMIGR-R2: `record` — запись той же папки дампа (путь сверил
-    /// вызывающий) под другим ключом (`V1` до F24 — проект пересохранён
-    /// схемой 7): отказ «remove it first». Вторая запись разделила бы знания
-    /// образца надвое (DUP-1), а переключать ключ — легаси. Прочее — `Ok`.
+    /// вызывающий, [`crate::same_image_path`]) с другим ключом: папку
+    /// захватили заново (ключ — по содержимому) или запись сделала прежняя
+    /// сборка (`V1` до F24). Отказ «remove it first»: вторая запись
+    /// разделила бы знания образца надвое (DUP-1), а переключать ключ —
+    /// легаси. Прочее — `Ok`.
     ///
     /// # Errors
     /// [`Error::SameFolderOtherKey`].
@@ -216,8 +218,8 @@ impl PreparedImage {
             return Ok(());
         }
         Err(Error::SameFolderOtherKey(format!(
-            "{}: the project already holds this dump folder as #{} under an older key; remove \
-             it first",
+            "{}: the project already holds this dump folder path as #{} with different contents \
+             or key; remove it first",
             self.path, record.id
         )))
     }

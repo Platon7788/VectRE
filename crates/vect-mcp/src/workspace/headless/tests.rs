@@ -67,7 +67,7 @@ fn dump_folder(dir: &Path) -> std::path::PathBuf {
     vect_project::canonical_path(&folder).expect("canonical")
 }
 
-/// NOMIGR-R2: проект держит ту же папку дампа под другим (прежним) ключом —
+/// NOMIGR-R2: проект держит ту же папку дампа с другим ключом —
 /// открытие её отказывает записать вторую запись: «remove it first».
 #[test]
 fn a_dump_folder_held_under_an_older_key_is_not_added_twice() {
@@ -86,7 +86,8 @@ fn a_dump_folder_held_under_an_older_key_is_not_added_twice() {
     let warning = warning.expect("not registered");
     assert!(
         warning.contains(&format!(
-            "already holds this dump folder as #{id} under an older key; remove it first"
+            "already holds this dump folder path as #{id} with different contents or key; \
+             remove it first"
         )),
         "{warning}"
     );

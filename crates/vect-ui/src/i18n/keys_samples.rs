@@ -49,6 +49,11 @@ macro_rules! sample_keys {
         "Знания образца из «{project}» сохранены в его анализе без проекта: имён {names}, комментариев {comments}, «Сделать функцией» {seeds}, решений об областях {regions}",
         "The sample's knowledge from «{project}» is kept in its analysis without a project: {names} names, {comments} comments, {seeds} Make function, {regions} region decisions",
     ),
+    /// Хвост тоста переноса в хранилище: `kept > 0`.
+    KnowledgeExportKept => (
+        "; по адресам: {kept} — в анализе без проекта уже были другие значения, они не заменены значениями проекта",
+        "; at {kept} address(es) the analysis without a project already held other values — they were not replaced by the project's",
+    ),
     KnowledgeExportedProject => (
         "Проект «{project}» удаляется — знания его образцов сохранены в их анализе без проекта: имён {names}, комментариев {comments}, «Сделать функцией» {seeds}, решений об областях {regions}",
         "Project «{project}» is being deleted — its samples' knowledge is kept in their analysis without a project: {names} names, {comments} comments, {seeds} Make function, {regions} region decisions",

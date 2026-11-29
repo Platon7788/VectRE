@@ -20,6 +20,12 @@
 //! другой (старше или новее) не открывается и не меняется ([`check_format`]);
 //! старый проект пересоздают, старое хранилище образца очищают.
 //!
+//! **Исключение — файл, не закрытый чисто** (убитый писатель): любое
+//! открытие, и [`Project::open_read`], и [`check_format`], сначала даёт redb
+//! восстановить его на месте (значения таблиц те же), и только потом
+//! читает схему — так и файл другой схемы меняется этим восстановлением
+//! (см. `format.rs`, `docs/files.md`).
+//!
 //! **Долгое — вне замка.** Пока `Project` жив, файл заперт для всех
 //! остальных (UI, `vectre-mcp`). Хеш образа ([`prepare_image`],
 //! [`IndexCandidate::check_file`]) считается без открытого проекта;
@@ -54,6 +60,7 @@ pub use marks::{ListingBookmark, ListingMark, ListingMarks};
 pub use origin::{Edit, ItemKind, Owner, Refusal, UndoReport};
 pub use paths::{
     annotation_key, annotation_va, canonical_path, input_annotation_key, is_share_or_device,
+    same_image_path,
 };
 pub use sharing::{
     Held, PEER_WAIT, WAIT_FRESH, WAIT_POLL, WaitNotice, open_patiently, someone_waits,
@@ -158,8 +165,8 @@ pub enum Error {
     /// хост ищет запомненный ответ, не читая файл второй раз.
     #[error("{why}")]
     RegionNeedsParams { why: String, file_sha256: [u8; 32] },
-    /// NOMIGR-R2: проект уже держит ту же папку дампа под другим ключом
-    /// (`V1` до F24) — вторая запись не создаётся
+    /// NOMIGR-R2: проект уже держит ту же папку дампа с другим ключом
+    /// (содержимое изменилось или `V1` до F24) — вторая запись не создаётся
     /// ([`PreparedImage::check_same_folder_key`]).
     #[error("{0}")]
     SameFolderOtherKey(String),

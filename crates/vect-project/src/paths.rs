@@ -85,6 +85,57 @@ pub fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
     Ok(strip_verbatim_disk(canon))
 }
 
+/// Запись проекта с путём `stored` ([`ImageRecord::path`]: относительный в
+/// файле уже взят от каталога `.vectre`) — тот же файл или папка, что
+/// канонический путь `key` ([`canonical_path`])? Одно сравнение для UI и
+/// `vectre-mcp`: путь в файле бывает записан не байт в байт так, как его
+/// сегодня даёт `canonicalize` — другой регистр (Windows), `.` / `..`
+/// относительного пути, `\\?\`, junction или symlink.
+///
+/// `stored` — **недоверенные данные**: сетевой путь или устройство не
+/// трогаются вовсе (ни `canonicalize`, ни `open` — см.
+/// [`is_share_or_device`]), относительный — тоже. Есть на диске — сравнение
+/// канонических путей; нет — по тексту (без `\\?\`, `.` и `..`; на Windows —
+/// без учёта регистра).
+#[must_use]
+pub fn same_image_path(stored: &Path, key: &Path) -> bool {
+    if stored == key {
+        return true;
+    }
+    if is_share_or_device(stored) || !stored.is_absolute() {
+        return false;
+    }
+    let key = strip_verbatim_disk(key.to_path_buf());
+    match canonical_path(stored) {
+        Ok(canon) => canon == key,
+        Err(_) => same_text(&lexical(&strip_verbatim_disk(stored.to_path_buf())), &lexical(&key)),
+    }
+}
+
+/// Путь без `.` и с `..`, снятыми по тексту (файла нет — спросить не у кого).
+fn lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn same_text(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
+}
+
 fn strip_verbatim_disk(path: PathBuf) -> PathBuf {
     if let Some(s) = path.to_str()
         && let Some(rest) = s.strip_prefix(r"\\?\")

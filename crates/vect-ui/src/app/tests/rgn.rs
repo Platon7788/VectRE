@@ -1,6 +1,7 @@
 //! RGN-1: папка дампа регионов открывается одной вкладкой — через манифест
 //! («Файл → Открыть»), через саму папку (бросок, второй запуск) — та же.
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 use super::*;
@@ -64,13 +65,9 @@ fn a_dump_folder_opens_as_one_snapshot_tab_by_manifest_or_folder() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// NOMIGR-R2 #5: проект держит ту же папку дампа под другим (прежним, до
-/// F24) ключом — добавление её снова — отказ «remove it first», не вторая
-/// запись с пустыми знаниями.
-#[test]
-fn re_adding_a_dump_folder_held_under_an_older_key_is_refused() {
+/// Папка дампа без модулей (один регион) в `dir/dump`: канонический путь.
+fn dump_folder(dir: &Path) -> PathBuf {
     use serde_json::json;
-    let dir = vect_perf::app_dir::for_tests().join(format!("rgn-oldkey-{}", std::process::id()));
     let folder = dir.join("dump");
     std::fs::create_dir_all(&folder).unwrap();
     let file = "region_0000000000900000_00001000_RW.bin";
@@ -90,19 +87,54 @@ fn re_adding_a_dump_folder_held_under_an_older_key_is_refused() {
         json!({"schema_version": 1, "process": {"name": "app.exe", "bitness": 32},
                "sidecars": [], "loose_regions_manifest": "regions_manifest.json"}),
     );
-    let canon = vect_project::canonical_path(&folder).unwrap();
+    vect_project::canonical_path(&folder).unwrap()
+}
+
+/// Проект `dir/p.vectre` держит папку `dir/dump` записью с путём `stored`
+/// и другим ключом; её добавление снова — отказ «remove it first», не
+/// вторая запись с пустыми знаниями.
+fn re_adding_is_refused(tag: &str, stored: impl FnOnce(&Path) -> PathBuf) {
+    let dir = vect_perf::app_dir::for_tests().join(format!("rgn-{tag}-{}", std::process::id()));
+    let canon = dump_folder(&dir);
     let project = dir.join("p.vectre");
-    let old = vect_project::PreparedImage::known(&canon, ImageKind::Snapshot, [7; 32]).unwrap();
+    let stored = stored(&canon);
+    let old = vect_project::PreparedImage::known(&stored, ImageKind::Snapshot, [7; 32]).unwrap();
     let id = vect_project::Project::create(&project).unwrap().add_prepared(&old).unwrap();
 
-    let mut app = App::new(|| {});
+    let mut app = App::headless(crate::settings::Settings::default(), || {});
     app.phase = Phase::Main;
-    app.queue_add_image(project.clone(), folder.clone());
-    let want = format!("already holds this dump folder as #{id} under an older key; remove it");
+    app.queue_add_image(project.clone(), dir.join("dump"));
+    let want = format!(
+        "already holds this dump folder path as #{id} with different contents or key; remove it"
+    );
     pump(&mut app, &|a| a.toasts.texts().iter().any(|t| t.contains(&want)));
     assert!(app.shutdown());
     let held = vect_project::open_patiently(&project, true, vect_project::PEER_WAIT).unwrap();
     assert_eq!(held.images().unwrap().len(), 1, "no second record");
     drop(held);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// NOMIGR-R2 #5 / NOMIGR-R3 #3: проект держит ту же папку дампа с другим
+/// ключом (захвачена заново или записана до F24) — отказ, текст не про
+/// «прежний ключ».
+#[test]
+fn re_adding_a_dump_folder_held_with_another_key_is_refused() {
+    re_adding_is_refused("otherkey", Path::to_path_buf);
+}
+
+/// NOMIGR-R3 #4: путь записи — относительный (от каталога `.vectre`, с
+/// `..`), не байт в байт канонический — та же папка, тот же отказ (как в
+/// `vectre-mcp`).
+#[test]
+fn a_dump_folder_held_by_a_relative_path_is_the_same_folder() {
+    re_adding_is_refused("relative", |_| PathBuf::from("sub/../dump"));
+}
+
+/// NOMIGR-R3 #4: путь записи отличается только регистром (Windows) — та
+/// же папка.
+#[cfg(windows)]
+#[test]
+fn a_dump_folder_held_by_another_case_is_the_same_folder() {
+    re_adding_is_refused("case", |canon| PathBuf::from(canon.to_string_lossy().to_uppercase()));
 }

@@ -25,6 +25,7 @@ use crate::listing_doc::ListingDoc;
 mod bench;
 mod chunk_cost;
 mod chunks;
+mod detach;
 mod frame_names;
 mod lifecycle;
 mod names;
