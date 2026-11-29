@@ -200,6 +200,27 @@ impl PreparedImage {
     pub fn path(&self) -> &Path {
         Path::new(&self.path)
     }
+
+    /// NOMIGR-R2: `record` — запись той же папки дампа (путь сверил
+    /// вызывающий) под другим ключом (`V1` до F24 — проект пересохранён
+    /// схемой 7): отказ «remove it first». Вторая запись разделила бы знания
+    /// образца надвое (DUP-1), а переключать ключ — легаси. Прочее — `Ok`.
+    ///
+    /// # Errors
+    /// [`Error::SameFolderOtherKey`].
+    pub fn check_same_folder_key(&self, record: &ImageRecord) -> Result<(), Error> {
+        if self.kind != ImageKind::Snapshot
+            || record.kind != ImageKind::Snapshot
+            || record.sha256 == self.sha256
+        {
+            return Ok(());
+        }
+        Err(Error::SameFolderOtherKey(format!(
+            "{}: the project already holds this dump folder as #{} under an older key; remove \
+             it first",
+            self.path, record.id
+        )))
+    }
 }
 
 /// Проверить и захешировать образ для [`Project::add_prepared`]: sha256 —

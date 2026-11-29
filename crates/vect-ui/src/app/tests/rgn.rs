@@ -63,3 +63,46 @@ fn a_dump_folder_opens_as_one_snapshot_tab_by_manifest_or_folder() {
     assert!(app.shutdown());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// NOMIGR-R2 #5: проект держит ту же папку дампа под другим (прежним, до
+/// F24) ключом — добавление её снова — отказ «remove it first», не вторая
+/// запись с пустыми знаниями.
+#[test]
+fn re_adding_a_dump_folder_held_under_an_older_key_is_refused() {
+    use serde_json::json;
+    let dir = vect_perf::app_dir::for_tests().join(format!("rgn-oldkey-{}", std::process::id()));
+    let folder = dir.join("dump");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = "region_0000000000900000_00001000_RW.bin";
+    std::fs::write(folder.join(file), vec![0x11u8; 0x1000]).unwrap();
+    let region = json!({"base": "0x900000", "size": 0x1000, "protection": "RW",
+                        "category": "DataMemoryWritable", "file": file,
+                        "non_resident_bytes": 0, "hints": []});
+    let write = |name: &str, v: serde_json::Value| {
+        std::fs::write(folder.join(name), serde_json::to_vec(&v).unwrap()).unwrap();
+    };
+    write(
+        "regions_manifest.json",
+        json!({"schema_version": 1, "bitness": 32, "regions": [region]}),
+    );
+    write(
+        "dump_manifest.json",
+        json!({"schema_version": 1, "process": {"name": "app.exe", "bitness": 32},
+               "sidecars": [], "loose_regions_manifest": "regions_manifest.json"}),
+    );
+    let canon = vect_project::canonical_path(&folder).unwrap();
+    let project = dir.join("p.vectre");
+    let old = vect_project::PreparedImage::known(&canon, ImageKind::Snapshot, [7; 32]).unwrap();
+    let id = vect_project::Project::create(&project).unwrap().add_prepared(&old).unwrap();
+
+    let mut app = App::new(|| {});
+    app.phase = Phase::Main;
+    app.queue_add_image(project.clone(), folder.clone());
+    let want = format!("already holds this dump folder as #{id} under an older key; remove it");
+    pump(&mut app, &|a| a.toasts.texts().iter().any(|t| t.contains(&want)));
+    assert!(app.shutdown());
+    let held = vect_project::open_patiently(&project, true, vect_project::PEER_WAIT).unwrap();
+    assert_eq!(held.images().unwrap().len(), 1, "no second record");
+    drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
+}

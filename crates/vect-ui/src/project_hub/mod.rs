@@ -542,6 +542,13 @@ impl ProjectModalState {
         self.registry.entries().iter().map(|e| e.meta.path.clone()).collect()
     }
 
+    /// Тесты: строка состояния хаба (ошибки шагов).
+    #[cfg(test)]
+    #[must_use]
+    pub fn status_text(&self) -> Option<&str> {
+        self.status.as_ref().map(|s| s.text.as_str())
+    }
+
     /// Тесты: метка шага в полёте.
     #[cfg(test)]
     #[must_use]

@@ -100,7 +100,7 @@ impl Headless {
 
     /// Образ слота, подготовленный к хранилищу (sha256 — один раз, пока
     /// файл тот же). Блокирующий: хеш потоком.
-    fn prepared(&self, slot: &ImageSlot) -> Result<PreparedImage, ProjectFailure> {
+    pub(super) fn prepared(&self, slot: &ImageSlot) -> Result<PreparedImage, ProjectFailure> {
         let stamp = FileMeta::of(&slot.key).ok();
         if let Some(stamp) = &stamp
             && let Some((seen, image)) = lock(&self.stores.prepared).get(&slot.key)

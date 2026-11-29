@@ -126,8 +126,9 @@ pub(super) fn handle_project_job(
             });
             Msg::ProjectImages { path: project, result }
         }
-        Job::RemoveImage { project, image_id } => {
-            match remove_image_from_project(session, &project, record_of(image_id)) {
+        Job::RemoveImage { project, image_id, samples_dir } => {
+            let kept = samples_dir.as_deref();
+            match remove_image_from_project(session, &project, record_of(image_id), kept, msgs) {
                 Ok(()) => Msg::RemovedImage { image_id },
                 Err(err) => Msg::OpenFailed { err },
             }
@@ -441,11 +442,34 @@ pub(super) fn open_scratch(path: &Path) -> Result<ImageTab, OpenRefusal> {
     Ok(ImageTab::from_path_with_hash(scratch_image_id(&digest), path, prepared.kind(), digest))
 }
 
+/// Образ `image_id` (номер записи) уходит из проекта: с `samples_dir` —
+/// сначала его знания в хранилище образца, одним заданием писателя; не
+/// сохранились — запись не удаляется (см. `Job::RemoveImage`).
 fn remove_image_from_project(
     session: &mut Session,
     project_path: &Path,
     image_id: u64,
+    samples_dir: Option<&Path>,
+    msgs: &Out,
 ) -> Result<(), String> {
+    if let Some(dir) = samples_dir {
+        let result = super::knowledge_jobs::export(session, project_path, image_id, dir);
+        let err = result.as_ref().err().cloned();
+        let op = KnowledgeOp::Export {
+            project: project_path.to_path_buf(),
+            image_id,
+            samples_dir: dir.to_path_buf(),
+        };
+        // Ответ удаления идёт следом и будит UI; этот — до него, по порядку.
+        let _ = msgs.send(Msg::KnowledgeDone { op, result });
+        if let Some(err) = err {
+            return Err(format!(
+                "{}: image #{image_id} is not detached — its knowledge was not kept in its saved \
+                 analysis ({err})",
+                project_path.display()
+            ));
+        }
+    }
     session.with(project_path, |p| p.remove_image(image_id))
 }
 
@@ -484,6 +508,11 @@ pub(super) fn add_image_to_project(
         let records = project.images()?;
         if let Some(id) = records.iter().find(|r| r.sha256 == prepared.sha256()).map(|r| r.id) {
             return Ok((id, true, records));
+        }
+        // NOMIGR-R2: та же папка дампа под другим ключом — отказ, не вторая
+        // запись.
+        for r in records.iter().filter(|r| r.path == prepared.path()) {
+            prepared.check_same_folder_key(r)?;
         }
         // RGN-3: процесс держит один ответ на путь — тот же файл региона с
         // другим ответом в одном проекте переоткрывался бы чужим ответом.

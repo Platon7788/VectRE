@@ -1,118 +1,46 @@
 //! Формат файла `.vectre`: эта сборка открывает только схему
 //! [`SCHEMA_VERSION`]. Файл другой схемы — старше (прежние сборки) или
-//! новее (будущие) — не открывается и не меняется: из него читается только
-//! `meta` под общим замком redb, ни байта записи. Старый проект пересоздают,
+//! новее (будущие) — не открывается и не меняется: из чистого файла
+//! читается только `meta` под общим замком redb, ни байта записи (не
+//! закрытый чисто — ниже). Старый проект пересоздают,
 //! старое хранилище образца очищают (решение владельца 2026-11-26: миграции
 //! нет).
 //!
 //! **Файл, не закрытый чисто** (сбой или убийство писателя — любой сборки)
-//! без восстановления redb не читается, а восстановление — запись. Его схема
-//! читается из копии: копия рядом с файлом (тот же диск; не вышло — под
-//! `TMP`), redb восстанавливает её, из неё читается `meta`, копия
-//! удаляется. Сам файл восстанавливается только в схеме [`SCHEMA_VERSION`]
-//! ([`Project::open`], [`Project::open_read`]); файл другой схемы остаётся
-//! байт в байт тем же. Ответ копии помнится по штампу файла
-//! ([`FileMeta`]): списки, что перечитывают его снова, не копируют его
-//! каждый раз.
+//! без восстановления redb не читается (`RepairAborted`). redb
+//! восстанавливает его на месте — открытием на запись, ни содержимого, ни
+//! таблиц не меняя, — и только потом читается его схема: файл другой схемы
+//! после этого — тот же отказ. Так — на каждом пути (открытие на запись и на
+//! чтение, списки, удаление в хабе). Другой процесс восстанавливает тот же
+//! файл в это же время — [`Error::Locked`]: [`open_patiently`] подождёт.
+//!
+//! [`open_patiently`]: crate::open_patiently
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
 
 use super::*;
 
 /// Файл `path` — в схеме [`SCHEMA_VERSION`]; старше —
-/// [`Error::OldFormat`], новее — [`Error::NewerFormat`]. Файл не меняется:
-/// чистый читается под общим замком redb, не закрытый чисто — через
-/// восстановленную копию (см. модуль).
+/// [`Error::OldFormat`], новее — [`Error::NewerFormat`]. Чистый файл
+/// читается под общим замком redb и не меняется; не закрытый чисто сначала
+/// восстанавливает redb (см. модуль).
 ///
 /// # Errors
 /// Другая схема, нет `meta` / `schema_version`, ввод-вывод, замок.
 pub fn check_format(path: &Path) -> Result<(), Error> {
     match ReadOnlyDatabase::open(path) {
         Ok(ro) => check_schema(&ro, path),
-        Err(DatabaseError::RepairAborted) => check_unclean(path),
+        Err(DatabaseError::RepairAborted) => check_schema(&repaired(path)?, path),
         Err(e) => Err(open_error(path, e)),
     }
 }
 
-/// Схема файла `path`, не закрытого чисто (redb: `RepairAborted`), — из
-/// восстановленной копии; сам файл не меняется (см. модуль).
-pub(crate) fn check_unclean(path: &Path) -> Result<(), Error> {
-    static REFUSED: Mutex<Option<HashMap<PathBuf, (FileMeta, Format)>>> = Mutex::new(None);
-    let stamp = FileMeta::of(path).ok();
-    let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    {
-        let seen = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
-        if let (Some(stamp), Some((was, format))) = (stamp, seen.as_ref().and_then(|m| m.get(&key)))
-            && *was == stamp
-        {
-            return judge(*format, path);
-        }
-    }
-    let format = probe_copy(path)?;
-    let verdict = judge(format, path);
-    // Помнится только отказ: файл текущей схемы сейчас восстановят, и его
-    // штамп сменится.
-    if verdict.is_err()
-        && let Some(stamp) = stamp
-    {
-        let mut seen = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
-        let map = seen.get_or_insert_with(HashMap::new);
-        if map.len() >= 64 {
-            map.clear();
-        }
-        map.insert(key, (stamp, format));
-    }
-    verdict
-}
-
-/// Копия файла, удаляемая с концом значения.
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-/// `meta` файла `path` из его копии, восстановленной redb.
-fn probe_copy(path: &Path) -> Result<Format, Error> {
-    let copy = scratch_copy(path)?;
-    let db = Database::open(&copy.0).map_err(|e| open_error(path, e))?;
-    let format = read_format(&db, path);
-    drop(db);
-    drop(copy);
-    format
-}
-
-/// Копия `path` под своим именем: рядом с ним (тот же диск), не вышло
-/// (каталог только на чтение) — под `TMP`. Копия пишется потоком в новый
-/// файл: атрибут «только чтение» исходного файла на неё не переходит.
-fn scratch_copy(path: &Path) -> Result<Scratch, Error> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut name = path.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
-    name.push(format!(".probe-{}-{n}.tmp", std::process::id()));
-    let mut source = std::fs::File::open(path).map_err(Error::Io)?;
-    let mut last = None;
-    for dir in [path.parent().map(Path::to_path_buf), Some(std::env::temp_dir())] {
-        let Some(dir) = dir else { continue };
-        let at = dir.join(&name);
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&at) {
-            Ok(f) => f,
-            Err(e) => {
-                last = Some(e);
-                continue;
-            }
-        };
-        let scratch = Scratch(at);
-        std::io::Seek::rewind(&mut source).map_err(Error::Io)?;
-        std::io::copy(&mut source, &mut file).map_err(Error::Io)?;
-        file.sync_all().map_err(Error::Io)?;
-        return Ok(scratch);
-    }
-    Err(Error::Io(last.unwrap_or_else(|| std::io::Error::other("no place for a probe copy"))))
+/// Файл `path`, не закрытый чисто: redb восстанавливает его на месте
+/// (открытие на запись; таблицы не меняются), затем он открывается на
+/// чтение. Его держит другой — [`Error::Locked`].
+pub(crate) fn repaired(path: &Path) -> Result<ReadOnlyDatabase, Error> {
+    drop(Database::open(path).map_err(|e| open_error(path, e))?);
+    ReadOnlyDatabase::open(path).map_err(|e| open_error(path, e))
 }
 
 /// Ошибка открытия redb: файл прежнего формата самого redb — тоже
@@ -200,5 +128,28 @@ pub(crate) fn newer_text(path: &str, schema: u64, store: bool) -> String {
             "{path}: project file is newer than this VectRE understands (schema {schema}; this \
              VectRE needs schema {SCHEMA_VERSION}) — open it with a newer VectRE"
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Другой открыл файл на запись, пока этот восстанавливал бы его
+    /// (`RepairAborted` у обоих): [`Error::Locked`] — [`crate::open_patiently`]
+    /// ждёт, а не отказывает.
+    #[test]
+    fn a_repair_under_another_opener_is_locked() {
+        let dir = std::env::temp_dir().join(format!("vect-format-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("held.vectre");
+        drop(Project::create(&path).unwrap());
+        let held = Project::open(&path).unwrap();
+        let e = repaired(&path).err().expect("held by the other opener");
+        assert!(e.is_locked(), "{e:?}");
+        drop(held);
+        assert!(repaired(&path).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

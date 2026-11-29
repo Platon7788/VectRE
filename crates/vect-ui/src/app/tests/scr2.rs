@@ -92,11 +92,14 @@ fn a_sample_leaving_a_project_keeps_its_knowledge_and_clear_removes_it() {
     let store = samples::store_path(&dir.join("samples"), &sha);
 
     let mut app = app_with_store(&dir);
-    app.export_before_remove(&project, record);
+    app.phase = Phase::Main;
+    app.project_open = true;
+    detach_via_hub(&mut app, &project, record);
     let done = app.locale().t(Key::KnowledgeExported).split('«').next().unwrap().to_owned();
-    pump(&mut app, &|a| toasts_contain(a, &done));
+    assert!(toasts_contain(&mut app, &done), "{:?}", app.toasts.texts());
     let names = read(&store, |p| p.sample_knowledge().unwrap().names);
     assert_eq!(names.get(&0x3000).map(String::as_str), Some("project_name"));
+    assert!(read(&project, |p| p.images().unwrap()).is_empty(), "the record left the project");
 
     // Открытая вкладка без проекта этого образца — «Очистить» отказывает.
     let tab = crate::view::ImageTab::from_path_with_hash(
@@ -236,22 +239,109 @@ fn an_old_store_refuses_the_project_delete_in_store_terms_until_it_is_cleared() 
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// NOMIGR-R #1: проект другой схемы, не закрытый чисто (убитый писатель
-/// старой сборки), удаляется с первого раза, не открываясь: его схему
-/// говорит копия, сам файл не восстанавливается.
+/// NOMIGR-R #1 / NOMIGR-R2: проект другой схемы, не закрытый чисто
+/// (убитый писатель старой сборки), удаляется с первого раза: redb
+/// восстанавливает его на месте, схема — другая, и он удаляется, не
+/// открываясь проектом; рядом ничего не остаётся.
 #[test]
 fn an_unclean_project_of_another_schema_is_deleted_at_the_first_attempt() {
     let dir = vect_perf::app_dir::for_tests();
     let project = dir.join("crashed.vectre");
     drop(Project::create(&project).unwrap());
     vect_project::set_schema_for_tests(&project, 6, true).unwrap();
+    let listing = || {
+        let mut v: Vec<_> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        v.sort();
+        v
+    };
     let mut app = app_with_store(&dir);
     app.phase = Phase::Main;
     app.project_open = true;
+    let mut before = listing();
+    before.retain(|n| n.to_string_lossy() != "crashed.vectre");
     delete_via_hub(&mut app, &project);
     assert!(!project.exists(), "deleted without opening it");
-    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
-    assert!(left.iter().all(|n| !n.to_string_lossy().contains(".probe-")), "{left:?}");
+    assert_eq!(listing(), before, "nothing is left next to it");
     assert!(app.shutdown());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Образец `record` уходит из проекта `project` в свободные шагом хаба,
+/// ожидание конца плана.
+fn detach_via_hub(app: &mut App, project: &Path, record: u64) {
+    let remove = project_hub::Action::Remove { project: project.to_path_buf(), image_id: record };
+    app.project_modal.exec_for_test(vec![remove]);
+    app.drive_hub();
+    pump(app, &|a| {
+        a.drive_hub();
+        !a.project_modal.is_busy()
+    });
+}
+
+/// Проект с образцом `name` и именем `kept` на 0x4000: путь проекта,
+/// образ, номер записи.
+fn project_with_named(dir: &Path, name: &str, magic: &[u8]) -> (PathBuf, PathBuf, u64) {
+    let project = dir.join("keeps.vectre");
+    let img = dir.join(name);
+    std::fs::write(&img, magic).unwrap();
+    let prepared = vect_project::prepare_image(&img, None).unwrap();
+    let p = Project::create(&project).unwrap();
+    let id = p.add_prepared(&prepared).unwrap();
+    p.rename_function(id, 0x4000, "kept").unwrap();
+    (project, img, id)
+}
+
+/// NOMIGR-R2 #4: уход образца в свободные, когда его хранилище старого
+/// формата, — отказ словами хранилища: запись и её имена остаются в
+/// проекте, хранилище байт в байт то же.
+#[test]
+fn detaching_a_sample_whose_store_is_old_keeps_the_record_and_its_names() {
+    let dir = vect_perf::app_dir::for_tests();
+    let (project, img, record) = project_with_named(&dir, "old.dmp", b"MDMP ");
+    let prepared = vect_project::prepare_image(&img, None).unwrap();
+    let store = samples::store_path(&dir.join("samples"), &prepared.sha256());
+    drop(samples::ensure(&store, &prepared).unwrap());
+    vect_project::set_schema_for_tests(&store, 6, false).unwrap();
+    let bytes = std::fs::read(&store).unwrap();
+
+    let mut app = app_with_store(&dir);
+    app.phase = Phase::Main;
+    app.project_open = true;
+    detach_via_hub(&mut app, &project, record);
+    let status = app.project_modal.status_text().unwrap_or_default().to_owned();
+    assert!(status.contains("is not detached"), "the step failed: {status}");
+    assert!(status.contains("clear the saved analysis"), "in store terms: {status}");
+    assert!(!status.contains("recreate the project"), "{status}");
+    assert!(app.shutdown());
+    let names = read(&project, |p| {
+        assert_eq!(p.images().unwrap().len(), 1, "the record stays");
+        p.names_of_image(record).unwrap()
+    });
+    assert_eq!(names.get(&0x4000).map(String::as_str), Some("kept"));
+    assert_eq!(std::fs::read(&store).unwrap(), bytes, "the old store is byte-identical");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// NOMIGR-R2 #4: хранилище не создаётся (на месте каталога хранилищ —
+/// файл): экспорт не удался — запись и её имена остаются.
+#[test]
+fn a_failed_export_keeps_the_record() {
+    let dir = vect_perf::app_dir::for_tests();
+    let (project, _img, record) = project_with_named(&dir, "stuck.dmp", b"MDMP ");
+    std::fs::write(dir.join("samples"), b"not a directory").unwrap();
+
+    let mut app = app_with_store(&dir);
+    app.phase = Phase::Main;
+    app.project_open = true;
+    detach_via_hub(&mut app, &project, record);
+    let status = app.project_modal.status_text().unwrap_or_default().to_owned();
+    assert!(status.contains("is not detached"), "the step failed: {status}");
+    assert!(app.shutdown());
+    let names = read(&project, |p| {
+        assert_eq!(p.images().unwrap().len(), 1, "the record stays");
+        p.names_of_image(record).unwrap()
+    });
+    assert_eq!(names.get(&0x4000).map(String::as_str), Some("kept"));
     let _ = std::fs::remove_dir_all(dir);
 }

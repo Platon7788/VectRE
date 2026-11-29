@@ -199,9 +199,9 @@ impl App {
             project_hub::Action::Add { project, path } => Job::AddImage { project, path },
             project_hub::Action::Remove { project, image_id } => {
                 // SCR-2: образец уходит в свободные — знания проекта о нём в
-                // его хранилище образца (до удаления: писатель по порядку).
-                self.export_before_remove(&project, image_id);
-                Job::RemoveImage { project, image_id }
+                // его хранилище образца; не легли — запись остаётся (одно
+                // задание писателя, `Job::RemoveImage`).
+                Job::RemoveImage { project, image_id, samples_dir: self.sample_store_dir() }
             }
             project_hub::Action::Move { from, image_id, to } => {
                 Job::MoveImage { from, image_id, to }

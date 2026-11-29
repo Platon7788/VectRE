@@ -216,11 +216,17 @@ impl Headless {
         if self.project_path().is_none() {
             return Ok(None);
         }
-        let find = |p: &Project| -> Result<Option<u64>, ProjectFailure> {
-            Ok(p.images()?.into_iter().find(|r| record_is(&r.path, &slot.key)).map(|r| r.id))
+        let find = |p: &Project| -> Result<Option<vect_project::ImageRecord>, ProjectFailure> {
+            Ok(p.images()?.into_iter().find(|r| record_is(&r.path, &slot.key)))
         };
         let id = match self.read_project(find)? {
-            Some(id) => id,
+            // NOMIGR-R2: запись папки дампа по пути — та, только если ключ
+            // тот же (ключ папки — из кэша слота, хеш раз на штамп).
+            Some(r) if r.kind == vect_project::ImageKind::Snapshot => {
+                self.prepared(slot)?.check_same_folder_key(&r)?;
+                r.id
+            }
+            Some(r) => r.id,
             None => {
                 // Хеш образа — без открытого проекта (RV-D 15): многогигабайтный
                 // дамп хешируется секунды, UI за это время не должен ждать файл.
@@ -229,7 +235,10 @@ impl Headless {
                 let prepared = prepare_image(&slot.key, pdb)?;
                 self.with_project(|p| match find(p)? {
                     // Кто-то записал его, пока мы хешировали.
-                    Some(id) => Ok(id),
+                    Some(r) => {
+                        prepared.check_same_folder_key(&r)?;
+                        Ok(r.id)
+                    }
                     // Та же папка дампа (ключ — содержимое) под другим путём
                     // записи — та же запись.
                     None => match p.images()?.into_iter().find(|r| {

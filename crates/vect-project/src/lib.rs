@@ -158,6 +158,11 @@ pub enum Error {
     /// хост ищет запомненный ответ, не читая файл второй раз.
     #[error("{why}")]
     RegionNeedsParams { why: String, file_sha256: [u8; 32] },
+    /// NOMIGR-R2: проект уже держит ту же папку дампа под другим ключом
+    /// (`V1` до F24) — вторая запись не создаётся
+    /// ([`PreparedImage::check_same_folder_key`]).
+    #[error("{0}")]
+    SameFolderOtherKey(String),
     #[error("nothing to undo")]
     NothingToUndo,
     /// Запись в проект, открытый [`Project::open_read`].
@@ -381,18 +386,13 @@ impl Project {
     /// при закрытии. Запись — [`Error::ReadOnly`].
     ///
     /// Файл другой схемы — отказ, как у [`Self::open`]. Файл, не закрытый
-    /// чисто (сбой писателя): схема читается из восстановленной копии
-    /// ([`check_format`]), и только файл текущей схемы восстанавливается
-    /// открытием на запись (redb; таблицы не меняются); файл другой схемы
-    /// не меняется.
+    /// чисто (сбой писателя), сначала восстанавливает redb — на месте,
+    /// таблиц не меняя, — и только потом читается его схема
+    /// ([`check_format`]).
     pub fn open_read(path: &Path) -> Result<Self, Error> {
         let db = match ReadOnlyDatabase::open(path) {
             Ok(db) => db,
-            Err(DatabaseError::RepairAborted) => {
-                format::check_unclean(path)?;
-                repair(path)?;
-                ReadOnlyDatabase::open(path).map_err(|e| open_error(path, e))?
-            }
+            Err(DatabaseError::RepairAborted) => format::repaired(path)?,
             Err(e) => return Err(open_error(path, e)),
         };
         check_schema(&db, path)?;
@@ -471,13 +471,6 @@ fn create_tables(txn: &WriteTransaction) -> Result<(), Error> {
     txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
     knowledge::create_tables(txn)?;
     marks::create_tables(txn)
-}
-
-/// Файл текущей схемы, не закрытый чисто (сбой писателя): открытие на
-/// запись его восстанавливает, ничего не меняя в таблицах.
-fn repair(path: &Path) -> Result<(), Error> {
-    drop(Database::open(path).map_err(|e| open_error(path, e))?);
-    Ok(())
 }
 
 /// +1 к ревизии содержимого в транзакции записи.

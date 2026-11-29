@@ -74,7 +74,7 @@ pub(super) fn run(session: &mut Session, op: &KnowledgeOp) -> Result<ImportRepor
 
 /// Знания образа `image_id` (номер записи) проекта `project` → его хранилище
 /// в `samples_dir` (создаётся, если знания есть).
-fn export(
+pub(super) fn export(
     session: &mut Session,
     project: &Path,
     image_id: u64,

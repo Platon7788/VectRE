@@ -1,11 +1,12 @@
 //! Файл другой схемы (решение владельца 2026-11-26: миграции нет): старый
 //! и новый — отказ с понятным текстом, файл байт в байт тот же (и его
-//! mtime), рядом и под `TMP` ничего не остаётся; так же — файл, не
-//! закрытый чисто (убитый писатель): его схема читается из копии, сам он не
-//! восстанавливается. Списки хранилищ видят такой файл как «другой
-//! формат», а не падают; хранилище говорит словами хранилища («clear the
-//! saved analysis»), не «recreate the project».
+//! mtime), рядом ничего не остаётся. Файл, не закрытый чисто (убитый
+//! писатель), redb сначала восстанавливает на месте — таблицы те же, — и
+//! файл другой схемы после этого — тот же отказ. Списки хранилищ видят
+//! такой файл как «другой формат», а не падают; хранилище говорит словами
+//! хранилища («clear the saved analysis»), не «recreate the project».
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -39,15 +40,51 @@ fn set_schema(path: &Path, schema: u64, unclean: bool) {
     );
 }
 
-fn project_with_schema(dir: &Path, schema: u64, unclean: bool) -> PathBuf {
+/// Проект с образом и именем, затем схема `schema`; второе — его таблицы,
+/// какими их должен найти любой, кто прочтёт файл ([`tables`]).
+fn project_with_schema(dir: &Path, schema: u64, unclean: bool) -> (PathBuf, Tables) {
     let path = dir.join("p.vectre");
     let img = dir.join("a.dmp");
     std::fs::write(&img, b"MDMP\x00\x00").unwrap();
     let p = Project::create(&path).unwrap();
-    p.add_image(&img, None).unwrap();
+    let id = p.add_image(&img, None).unwrap();
+    p.rename_function(id, 0x1000, "kept").unwrap();
     drop(p);
+    let (list, mut meta) = tables(&path);
+    meta.insert("schema_version".into(), schema);
     set_schema(&path, schema, unclean);
-    path
+    (path, (list, meta))
+}
+
+/// Таблицы файла: имя и число строк каждой, всё `meta`.
+type Tables = (Vec<(String, u64)>, BTreeMap<String, u64>);
+
+fn tables(path: &Path) -> Tables {
+    use redb::TableHandle as _;
+    use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
+    let db = redb::ReadOnlyDatabase::open(path).unwrap();
+    let txn = db.begin_read().unwrap();
+    let mut list: Vec<(String, u64)> = txn
+        .list_tables()
+        .unwrap()
+        .map(|h| {
+            let name = h.name().to_owned();
+            (name, txn.open_untyped_table(h).unwrap().len().unwrap())
+        })
+        .collect();
+    list.sort();
+    let def: redb::TableDefinition<&str, u64> = redb::TableDefinition::new("meta");
+    let meta = txn
+        .open_table(def)
+        .unwrap()
+        .iter()
+        .unwrap()
+        .map(|e| {
+            let (k, v) = e.unwrap();
+            (k.value().to_owned(), v.value())
+        })
+        .collect();
+    (list, meta)
 }
 
 fn names_in(dir: &Path) -> Vec<String> {
@@ -60,26 +97,16 @@ fn names_in(dir: &Path) -> Vec<String> {
     v
 }
 
-/// Копии-пробы этого процесса под `TMP` (`<файл>.probe-<pid>-…`).
-fn probes_in_tmp() -> Vec<String> {
-    let mark = format!(".probe-{}-", std::process::id());
-    std::fs::read_dir(std::env::temp_dir())
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.contains(&mark))
-        .collect()
-}
-
 fn mtime(path: &Path) -> std::time::SystemTime {
     std::fs::metadata(path).unwrap().modified().unwrap()
 }
 
-/// Каждое открытие — отказ `want`; файл (байты и mtime) и каталог после —
-/// как до, проб под `TMP` не осталось. Каждое открытие — у своего файла
-/// (той же копии байт): ответ пробы помнится по файлу, и одно открытие не
-/// должно прятать другое.
-fn refused_untouched(path: &Path, want: impl Fn(&Error) -> bool) -> String {
+/// Каждое открытие — отказ `want`, каталог после — как до. Каждое
+/// открытие — у своего файла (той же копии байт): одно не должно прятать
+/// другое. `expect` — `None`: файл чистый, его байты и mtime — те же;
+/// `Some` — не закрытый чисто: redb его восстановил, таблицы — `expect`,
+/// и следующее открытие — тот же отказ.
+fn refused(path: &Path, expect: Option<&Tables>, want: impl Fn(&Error) -> bool) -> String {
     let dir = path.parent().unwrap();
     let opens: [fn(&Path) -> Option<Error>; 5] = [
         |p| check_format(p).err(),
@@ -99,8 +126,17 @@ fn refused_untouched(path: &Path, want: impl Fn(&Error) -> bool) -> String {
         let (bytes, at, names) = (std::fs::read(&own).unwrap(), mtime(&own), names_in(dir));
         let e = open(&own).expect("refused");
         assert!(want(&e), "{e:?}");
-        assert_eq!(std::fs::read(&own).unwrap(), bytes, "the file is byte-identical ({n})");
-        assert_eq!(mtime(&own), at, "its mtime is the same ({n})");
+        match expect {
+            None => {
+                assert_eq!(std::fs::read(&own).unwrap(), bytes, "byte-identical ({n})");
+                assert_eq!(mtime(&own), at, "its mtime is the same ({n})");
+            }
+            Some(then) => {
+                assert_eq!(&tables(&own), then, "repaired, tables unchanged ({n})");
+                let again = open(&own).expect("still refused once repaired");
+                assert_eq!(again.to_string(), e.to_string(), "({n})");
+            }
+        }
         assert_eq!(names_in(dir), names, "nothing is left next to it ({n})");
         if n == 0 {
             text = e.to_string();
@@ -108,7 +144,6 @@ fn refused_untouched(path: &Path, want: impl Fn(&Error) -> bool) -> String {
             std::fs::remove_file(&own).unwrap();
         }
     }
-    assert!(probes_in_tmp().is_empty(), "no probe copy left under TMP: {:?}", probes_in_tmp());
     text
 }
 
@@ -116,8 +151,8 @@ fn refused_untouched(path: &Path, want: impl Fn(&Error) -> bool) -> String {
 fn an_older_schema_is_refused_with_a_recreate_message_and_left_untouched() {
     let dir = tmp_dir("old");
     let _g = Guard(dir.clone());
-    let path = project_with_schema(&dir, SCHEMA_VERSION - 1, false);
-    let text = refused_untouched(&path, |e| matches!(e, Error::OldFormat { store: false, .. }));
+    let (path, _) = project_with_schema(&dir, SCHEMA_VERSION - 1, false);
+    let text = refused(&path, None, |e| matches!(e, Error::OldFormat { store: false, .. }));
     assert_eq!(
         text,
         format!(
@@ -133,8 +168,8 @@ fn an_older_schema_is_refused_with_a_recreate_message_and_left_untouched() {
 fn a_newer_schema_is_refused_and_left_untouched() {
     let dir = tmp_dir("new");
     let _g = Guard(dir.clone());
-    let path = project_with_schema(&dir, SCHEMA_VERSION + 1, false);
-    let text = refused_untouched(&path, |e| matches!(e, Error::NewerFormat { schema: 8, .. }));
+    let (path, _) = project_with_schema(&dir, SCHEMA_VERSION + 1, false);
+    let text = refused(&path, None, |e| matches!(e, Error::NewerFormat { schema: 8, .. }));
     assert!(text.contains("newer than this VectRE understands (schema 8"), "{text}");
     assert!(check_format(&path).unwrap_err().format_note().is_some_and(|n| n.contains("newer")));
 }
@@ -143,50 +178,50 @@ fn a_newer_schema_is_refused_and_left_untouched() {
 fn the_current_schema_opens() {
     let dir = tmp_dir("current");
     let _g = Guard(dir.clone());
-    let path = project_with_schema(&dir, SCHEMA_VERSION, false);
+    let (path, _) = project_with_schema(&dir, SCHEMA_VERSION, false);
     check_format(&path).unwrap();
     assert_eq!(Project::open_read(&path).unwrap().images().unwrap().len(), 1);
     assert_eq!(Project::open(&path).unwrap().images().unwrap().len(), 1);
 }
 
-/// Убитый писатель оставил файл другой схемы не закрытым чисто: схема —
-/// из копии, файл не восстанавливается (ни байта, ни mtime), копий нет ни
-/// рядом, ни под `TMP`.
+/// Убитый писатель оставил файл другой схемы не закрытым чисто: redb
+/// восстанавливает его на месте (таблицы те же), затем — отказ по схеме;
+/// рядом ничего не остаётся.
 #[test]
-fn an_unclean_file_of_another_schema_is_refused_without_a_repair() {
+fn an_unclean_file_of_another_schema_is_repaired_then_refused() {
     for (schema, tag) in [(SCHEMA_VERSION - 1, "unclean-old"), (SCHEMA_VERSION + 1, "unclean-new")]
     {
         let dir = tmp_dir(tag);
         let _g = Guard(dir.clone());
-        let path = project_with_schema(&dir, schema, true);
-        let text = refused_untouched(&path, |e| e.format_note().is_some());
+        let (path, then) = project_with_schema(&dir, schema, true);
+        let text = refused(&path, Some(&then), |e| e.format_note().is_some());
         assert!(text.contains(&format!("schema {schema}")), "{text}");
         assert!(text.contains("project file"), "{text}");
-        assert!(
-            matches!(redb::ReadOnlyDatabase::open(&path), Err(redb::DatabaseError::RepairAborted)),
-            "still unclean: not repaired"
-        );
     }
 }
 
 /// Открытие проекта на чтение или на запись.
 type Opener = fn(&Path) -> Result<Project, Error>;
 
-/// Не закрытый чисто файл текущей схемы восстанавливается и открывается,
-/// как прежде; копия пробы не остаётся.
+/// Не закрытый чисто файл текущей схемы восстанавливается на месте и
+/// открывается — первым же открытием любого вида.
 #[test]
 fn an_unclean_file_of_the_current_schema_is_repaired_and_opens() {
-    let opens: [Opener; 2] = [Project::open_read, Project::open];
+    let opens: [Opener; 3] = [Project::open_read, Project::open, |p| {
+        check_format(p)?;
+        Project::open_read(p)
+    }];
     for (n, open) in opens.into_iter().enumerate() {
         let dir = tmp_dir(&format!("unclean-current-{n}"));
         let _g = Guard(dir.clone());
-        let path = project_with_schema(&dir, SCHEMA_VERSION, true);
+        let (path, then) = project_with_schema(&dir, SCHEMA_VERSION, true);
         let names = names_in(&dir);
-        check_format(&path).unwrap();
-        assert_eq!(open(&path).unwrap().images().unwrap().len(), 1);
-        assert_eq!(names_in(&dir), names, "no probe copy next to it");
-        assert!(redb::ReadOnlyDatabase::open(&path).is_ok(), "repaired in place");
-        assert!(probes_in_tmp().is_empty());
+        let p = open(&path).unwrap();
+        assert_eq!(p.images().unwrap().len(), 1);
+        assert_eq!(p.names().unwrap().len(), 1, "the name is kept");
+        drop(p);
+        assert_eq!(names_in(&dir), names, "nothing next to it");
+        assert_eq!(tables(&path), then, "repaired in place, tables unchanged");
     }
 }
 
@@ -202,7 +237,9 @@ fn an_old_sample_store_is_listed_and_noted_not_a_failure_and_removable() {
     for unclean in [false, true] {
         drop(samples::ensure(&store, &image).unwrap());
         set_schema(&store, 6, unclean);
-        let (bytes, at) = (std::fs::read(&store).unwrap(), mtime(&store));
+        // Чистый файл не меняется ни на байт; не закрытый чисто redb
+        // восстанавливает первым же чтением — дальше и он не меняется.
+        let clean = (!unclean).then(|| (std::fs::read(&store).unwrap(), mtime(&store)));
         assert_eq!(samples::list(&samples_dir), std::slice::from_ref(&store));
         let e = samples::summary(&store).unwrap_err();
         assert_eq!(e.format_note(), Some("old format — clear the saved analysis"), "{e}");
@@ -212,13 +249,15 @@ fn an_old_sample_store_is_listed_and_noted_not_a_failure_and_removable() {
         assert!(text.contains("the sample's saved analysis uses an older format"), "{text}");
         assert!(text.contains("clear the saved analysis"), "{text}");
         assert!(!text.contains("recreate the project"), "a store is not a project: {text}");
-        assert_eq!(std::fs::read(&store).unwrap(), bytes);
-        assert_eq!(mtime(&store), at);
+        if let Some((bytes, at)) = &clean {
+            assert_eq!(&std::fs::read(&store).unwrap(), bytes);
+            assert_eq!(&mtime(&store), at);
+        }
+        assert_eq!(tables(&store).1.get("schema_version"), Some(&6), "still schema 6");
         // «Очистить сохранённый анализ» убирает его, не открывая.
         assert!(samples::remove(&store).unwrap());
         assert!(samples::list(&samples_dir).is_empty());
     }
-    assert!(probes_in_tmp().is_empty());
 }
 
 /// Хранилище новее этой сборки — тоже словами хранилища.

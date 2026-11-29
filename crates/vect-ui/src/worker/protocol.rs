@@ -23,37 +23,26 @@ use super::queue::{agent_limit, job_priority};
 
 pub enum Job {
     /// Открыть `.vectre` или PE/minidump. I/O только здесь, не в `App::new`.
-    Open {
-        path: PathBuf,
-    },
+    Open { path: PathBuf },
     /// Persist a PE/minidump into an open `.vectre` and return its tab.
-    AddImage {
-        project: PathBuf,
-        path: PathBuf,
-    },
-    RemoveImage {
-        project: PathBuf,
-        image_id: u64,
-    },
+    AddImage { project: PathBuf, path: PathBuf },
+    /// Образ `image_id` уходит из проекта `project` в свободные. SCR-2:
+    /// `samples_dir` известен — знания проекта о нём сначала ложатся в его
+    /// хранилище ([`KnowledgeOp::Export`], ответ — отдельным
+    /// `Msg::KnowledgeDone`), и запись удаляется, только если они там: не
+    /// сохранились (хранилище другого формата, ввод-вывод, …) — запись и
+    /// знания остаются, ошибка — итог задания.
+    RemoveImage { project: PathBuf, image_id: u64, samples_dir: Option<PathBuf> },
     /// RV-D 14: перенести образ `image_id` из проекта `from` в `to` вместе
     /// с именами, комментариями, seed'ами и индексом функций (одна
     /// транзакция в `to`, затем удаление из `from`).
-    MoveImage {
-        from: PathBuf,
-        image_id: u64,
-        to: PathBuf,
-    },
+    MoveImage { from: PathBuf, image_id: u64, to: PathBuf },
     /// Вкладка закрыта: забыть образ (salsa `Database` + `ImageInput`).
     /// Id теперь на файл, и без этого каждый когда-либо открытый образец
     /// сидел бы в памяти до конца сессии; `LoadFunctions` открывает заново.
-    CloseImage {
-        image_id: u64,
-    },
+    CloseImage { image_id: u64 },
     /// Fast PE/minidump header probe — no function discovery.
-    ProbeSample {
-        image_id: u64,
-        path: PathBuf,
-    },
+    ProbeSample { image_id: u64, path: PathBuf },
     LoadFunctions {
         image_id: u64,
         path: PathBuf,
@@ -81,21 +70,15 @@ pub enum Job {
     /// closing images. Used when a peer writer (MCP tool in another
     /// process) may have added or renamed something. Cheap: it reads two
     /// small tables from the redb file. Result: `Msg::ProjectOverlayReloaded`.
-    ReloadProjectOverlay {
-        project: PathBuf,
-    },
+    ReloadProjectOverlay { project: PathBuf },
     /// Файловая операция над `.vectre` из хаба (создать / переименовать /
     /// удалить) — на писателе проекта, не на UI-потоке (UI-X-2 / P3).
-    ProjectFile {
-        op: ProjectFileOp,
-    },
+    ProjectFile { op: ProjectFileOp },
     /// UI-X-1 / UI-C-16: список образов `.vectre` для хаба проекта и для
     /// открытия образа из хаба — читается писателем проекта, не UI-потоком
     /// (раньше хаб открывал redb на каждом кадре). Ответ —
     /// `Msg::ProjectImages`.
-    PeekProjectImages {
-        project: PathBuf,
-    },
+    PeekProjectImages { project: PathBuf },
     Snapshot {
         image_id: u64,
         addr: u64,
@@ -149,24 +132,15 @@ pub enum Job {
         names: Arc<BTreeMap<u64, String>>,
     },
     /// Imports + exports + Local Types for one image. Independent of salsa.
-    LoadCatalog {
-        image_id: u64,
-        path: PathBuf,
-        pdb: Option<PathBuf>,
-    },
+    LoadCatalog { image_id: u64, path: PathBuf, pdb: Option<PathBuf> },
     /// B6: индекс строк образа. Слот воркера уже держит DB — переиспользуем
     /// его `strings_of` (salsa memo), чтобы кэш пришёлся тому же образу, что
     /// и `build_chunk` (аннотация строк в `.rdata`).
-    LoadStrings {
-        image_id: u64,
-    },
+    LoadStrings { image_id: u64 },
     /// Окно «Vftable»: таблицы модуля под адресом `addr` (PE — сам образ),
     /// факты rdex `module_types` (salsa-memo, раз на модуль). Ответ —
     /// `Msg::Vtables` с тем же `addr`.
-    LoadVtables {
-        image_id: u64,
-        addr: u64,
-    },
+    LoadVtables { image_id: u64, addr: u64 },
     /// STR-UI: число перекрёстных ссылок на каждую строку образа — в том же
     /// порядке, что строки [`Job::LoadStrings`] (`vect_db::strings`). Ответ
     /// — `Msg::StringXrefs`; пока discovery идёт, счёта нет (`None`).
@@ -177,61 +151,35 @@ pub enum Job {
     },
     /// Имена данных образа для `Ctrl+G` листинга: метки строк (`aHello`) и
     /// структуры rdex (`??_7Foo@@6B@`). Ответ — `Msg::DataNames`.
-    DataNames {
-        image_id: u64,
-    },
+    DataNames { image_id: u64 },
     /// UI-5: кучи дампа для окна «Кучи» (`vect_db::dump_heaps`) под
     /// остановкой окна. Ответ — `Msg::Heaps`.
-    Heaps {
-        image_id: u64,
-        stop: vect_db::QueryStop,
-    },
+    Heaps { image_id: u64, stop: vect_db::QueryStop },
     /// UI-5: перепись объектов дампа (rdex K2) над его кучами — по кнопке
     /// окна, под его остановкой. Ответ — `Msg::HeapCensus`.
-    HeapCensus {
-        image_id: u64,
-        heaps: Arc<rdex::facts::DumpHeaps>,
-        stop: vect_db::QueryStop,
-    },
+    HeapCensus { image_id: u64, heaps: Arc<rdex::facts::DumpHeaps>, stop: vect_db::QueryStop },
     /// UI-5: объект блока, чьи пользовательские данные начинаются на
     /// `addr` (ширина указателя кучи `width`). Ответ — `Msg::HeapObject`.
-    HeapObject {
-        image_id: u64,
-        addr: u64,
-        width: u64,
-        census: Option<Arc<rdex::facts::Census>>,
-    },
+    HeapObject { image_id: u64, addr: u64, width: u64, census: Option<Arc<rdex::facts::Census>> },
     /// LST-4: диагностики образа группами (`vect_db::image_diagnostic_groups`:
     /// открытие и, у дампа, обходы релокаций и куч). Ответ —
     /// `Msg::Diagnostics`; окно «Диагностики» и чип панели инструментов.
-    Diagnostics {
-        image_id: u64,
-    },
+    Diagnostics { image_id: u64 },
     /// F21: карта данных модуля с базой `base` (`vect_db::module_data_types`)
     /// — для типов строк данных листинга. Ставит пул (модуль
     /// `worker::data_maps`), не App. Ответ — `Msg::DataMapReady`.
-    DataMap {
-        image_id: u64,
-        base: u64,
-    },
+    DataMap { image_id: u64, base: u64 },
     /// MEM-1a: порция прогрева сигнатур образа с компоненты `from` графа
     /// вызовов (`vect_db::warm_step`). Ответ — `Msg::SignaturesWarmed`.
-    WarmSignatures {
-        image_id: u64,
-        from: u32,
-    },
+    WarmSignatures { image_id: u64, from: u32 },
     /// MEM-1b: факты всего образа, которые нужны полному чанку листинга
     /// (`noreturn_functions`, `call_graph`, `data_refs`) — после discovery и
     /// после записи seed'ов (модуль `worker::facts`). Ставит сам пул; ответ
     /// — `Msg::ImageFacts`.
-    ImageFacts {
-        image_id: u64,
-    },
+    ImageFacts { image_id: u64 },
     /// MEM-1b: области кода образа и решения о них
     /// (`vect_db::region_plausibility`). Ответ — `Msg::Regions`.
-    Regions {
-        image_id: u64,
-    },
+    Regions { image_id: u64 },
     /// MEM-1b: решение пользователя об области с началом `start` — во вход
     /// базы слота и, если вкладка в проекте, в `.vectre`. Ответ —
     /// `Msg::RegionPolicySet`.
@@ -244,19 +192,13 @@ pub enum Job {
     /// SCR-2: знания образа между хранилищем образца и проектом
     /// ([`KnowledgeOp`]) — на писателе, по порядку с правками. Ответ —
     /// `Msg::KnowledgeDone`.
-    Knowledge {
-        op: KnowledgeOp,
-    },
+    Knowledge { op: KnowledgeOp },
     /// SCR-1: хранилище образца вкладки без проекта (`store`,
     /// `vect_project::samples`). `create: None` — прочитать знания, если файл
     /// есть (открытие вкладки: имена и комментарии возвращаются); `Some` —
     /// создать файл, если его нет, и сверить образец (перед первой правкой).
     /// Ответ — `Msg::SampleStore`.
-    SampleStore {
-        store: PathBuf,
-        image_id: u64,
-        create: Option<vect_project::PreparedImage>,
-    },
+    SampleStore { store: PathBuf, image_id: u64, create: Option<vect_project::PreparedImage> },
     /// Имя функции в `.vectre` (overlay + журнал ops): проекта или — у
     /// вкладки без проекта (scratch id) — её хранилища образца (SCR-1).
     RenameFunction {
@@ -288,11 +230,7 @@ pub enum Job {
     /// Маркеры и закладки листинга вкладки в её файле знаний (проект или
     /// хранилище образца): прочитать при открытии или записать порцию
     /// изменений виджета. Ответ — `Msg::ListingMarks`.
-    ListingMarks {
-        project: PathBuf,
-        image_id: u64,
-        op: ListingMarksOp,
-    },
+    ListingMarks { project: PathBuf, image_id: u64, op: ListingMarksOp },
     /// B9b «Make function here» (P в IDA): пометить `rva` образа началом
     /// функции — в `.vectre` (таблица `user_functions` + журнал ops). Живой
     /// salsa-слот получает seed заданием [`Job::ApplySeeds`], которое App
@@ -311,32 +249,20 @@ pub enum Job {
     /// MCP-1: владельцы имён и комментариев проекта (кто поставил) —
     /// защита имён человека от перезаписи агентом. Ответ —
     /// `Msg::ProjectOwners`.
-    ReadOwners {
-        project: PathBuf,
-    },
+    ReadOwners { project: PathBuf },
     /// MCP-1: отменить все правки происхождения `origin` (пропуская позже
     /// изменённые другим). Ответ — `Msg::OriginUndone`.
-    UndoOrigin {
-        project: PathBuf,
-        origin: String,
-        ticket: u64,
-    },
+    UndoOrigin { project: PathBuf, origin: String, ticket: u64 },
     /// MG-1: seed'ы «Сделать функцией» образа — **всё множество** (ключи
     /// проекта, `VA − база`) — во вход базы живого слота, барьером записи
     /// (модуль `seeds`). Discovery идёт — множество ждёт её конца. `rev` —
     /// номер множества у App: старшее побеждает младшее, пришедшее позже.
     /// Ответ — `Msg::SeedsApplied`; после записи пул сам ставит
     /// [`Job::RefreshFunctions`].
-    ApplySeeds {
-        image_id: u64,
-        rev: u64,
-        seeds: Arc<[u64]>,
-    },
+    ApplySeeds { image_id: u64, rev: u64, seeds: Arc<[u64]> },
     /// MG-1: список функций слота на ревизии после записи seed'ов — разница
     /// со списком UI в `Msg::FunctionsDelta`. Ставит пул, не App.
-    RefreshFunctions {
-        image_id: u64,
-    },
+    RefreshFunctions { image_id: u64 },
     /// Чанк непрерывного листинга: строки для адресов чанка `key`
     /// (spec `2026-09-18-continuous-listing-design.md` §2). `comments` —
     /// пользовательские комментарии образа по VA (ложатся на строку адреса).
@@ -390,11 +316,7 @@ pub enum Job {
     /// High и Mid, не больше [`agent_limit`] одновременно) или Bulk
     /// (перепись: перед Low, одна одновременно). Ставит только
     /// [`WorkerPort::run_agent`].
-    Agent {
-        image_id: u64,
-        prio: vect_mcp::AgentPriority,
-        job: vect_mcp::AgentJob,
-    },
+    Agent { image_id: u64, prio: vect_mcp::AgentPriority, job: vect_mcp::AgentJob },
 }
 
 /// Файловая операция хаба над `.vectre`.
