@@ -9,11 +9,20 @@ use super::*;
 /// How deep [`walk`] follows a word's operations.
 const DEPTH: u8 = 6;
 
+/// How many values one [`walk`] visits, no more: past it the walk is
+/// exhausted ([`Parts::exhausted`]) and proves nothing either way. A `-Od`
+/// switch of K arms returning one `__int64` local has K-argument φs of
+/// `eax` and `edx`.
+const WALK_MAX: usize = 256;
+
 /// What a word is computed from ([`walk`]).
 #[derive(Default)]
 struct Parts {
-    /// Register versions whose low word it reads (behind register writes).
-    regs: ImageHashSet<ValueId>,
+    /// The instructions computing the word itself by an additive or
+    /// negating operation, reached through φs, copies and register writes
+    /// alone (`sub eax, ecx`, `neg eax`, the `neg edi` that `mov eax, edi`
+    /// moves): the operations whose borrow or carry is the low word's.
+    ops: ImageHashSet<u64>,
     /// Shifts of a register version's low word: (to the left, version).
     shifts: Vec<(bool, ValueId)>,
     /// The carry flags an add or subtract with carry (`adc`, `sbb`) takes
@@ -22,6 +31,24 @@ struct Parts {
     /// Loads reached through copies and register writes alone: (base,
     /// offset) of the address.
     loads: Vec<(ValueId, u64)>,
+    /// The walk stopped at [`WALK_MAX`]: what it collected is not all.
+    exhausted: bool,
+}
+
+/// What the `eax` at an exit is computed from ([`low_word`]), walked once
+/// for every `edx` leaf [`pair_high`] asks about at that exit.
+pub(super) struct LowWord(Parts);
+
+/// [`LowWord`] of the `eax` version `lo`.
+pub(super) fn low_word(
+    ssa: &SsaFunc,
+    defs: &[Option<(usize, usize)>],
+    phi_args: &ImageHashMap<ValueId, &[(BlockId, ValueId)]>,
+    lo: ValueId,
+) -> LowWord {
+    let mut l = Parts::default();
+    walk(ssa, defs, phi_args, lo, 0, true, &mut l, &mut ImageHashSet::default());
+    LowWord(l)
 }
 
 /// Whether the `edx` write `hi` at an exit is the high half of a 64-bit
@@ -39,28 +66,31 @@ struct Parts {
 ///
 /// The compiler computes no `edx` nobody reads: such a write at an exit
 /// beside its low half is a result. Followed behind φs of `eax`.
+///
+/// A walk past [`WALK_MAX`] proves nothing either way and counts as a high
+/// half: the width it leaves is a guess (`caller_return::decide`: an x86
+/// `edx:eax` only a reader of `edx` confirms), where counted as none a
+/// reader of `eax` confirmed the word.
 pub(super) fn pair_high(
     ssa: &SsaFunc,
     defs: &[Option<(usize, usize)>],
     phi_args: &ImageHashMap<ValueId, &[(BlockId, ValueId)]>,
     hi: ValueId,
-    lo: ValueId,
+    lo: &LowWord,
     ptr: u16,
 ) -> bool {
     let mut h = Parts::default();
     walk(ssa, defs, phi_args, hi, 0, true, &mut h, &mut ImageHashSet::default());
-    let mut l = Parts::default();
-    walk(ssa, defs, phi_args, lo, 0, true, &mut l, &mut ImageHashSet::default());
-    // The flag's operation reads the low word of a register version the
-    // low half is computed from (`CF` of the `sub`/`neg` on `eax`).
-    let carry = h.carries.iter().any(|&f| {
-        flag_op(ssa, defs, f).is_some_and(|op| {
-            op.inputs
-                .iter()
-                .filter_map(as_value)
-                .any(|x| low_word_of(ssa, defs, x).is_some_and(|r| l.regs.contains(&r)))
-        })
-    });
+    let l = &lo.0;
+    if h.exhausted || l.exhausted {
+        return true;
+    }
+    // The flag comes from the instruction computing the low word itself
+    // (`CF` of the `sub`/`neg` on `eax`): not a `cmp`/`test`, nor an
+    // operation on a register `eax` merely copies or is computed from
+    // (`mov eax, ecx; cmp ecx, 5; sbb edx, edx` is `edx = -(ecx < 5)`).
+    let carry =
+        h.carries.iter().any(|&f| flag_op(ssa, defs, f).is_some_and(|op| l.ops.contains(&op.addr)));
     let funnel =
         h.shifts.iter().any(|&(left, r)| l.shifts.iter().any(|&(l2, r2)| r2 == r && l2 != left));
     let mask = if ptr >= 8 { u64::MAX } else { (1u64 << (u32::from(ptr) * 8)) - 1 };
@@ -125,7 +155,11 @@ fn walk(
     out: &mut Parts,
     seen: &mut ImageHashSet<ValueId>,
 ) {
-    if depth > DEPTH || !seen.insert(v) {
+    if depth > DEPTH || out.exhausted || !seen.insert(v) {
+        return;
+    }
+    if seen.len() > WALK_MAX {
+        out.exhausted = true;
         return;
     }
     let next = |x: &Operand, plain: bool, out: &mut Parts, seen: &mut ImageHashSet<ValueId>| {
@@ -151,16 +185,28 @@ fn walk(
             if !matches!(op.inputs.get(1), Some(Operand::Const { value: 0, .. })) {
                 return;
             }
-            out.regs.insert(src);
-            match def_op(ssa, defs, src).map(|d| d.code) {
+            match def_op(ssa, defs, src) {
                 // The double-width sum of `adc`/`sbb`: the carry it takes in.
-                Some(OpCode::IntAdd | OpCode::IntSub) => carries(ssa, defs, src, 0, out),
+                Some(sum) if matches!(sum.code, OpCode::IntAdd | OpCode::IntSub) => {
+                    if plain {
+                        out.ops.insert(sum.addr);
+                    }
+                    carries(ssa, defs, src, 0, out);
+                }
                 _ => next(&Operand::Value(src), plain, out, seen),
             }
         }
         OpCode::Copy | OpCode::IntZExt => next(&op.inputs[0], plain, out, seen),
-        OpCode::IntNegate | OpCode::IntNot => next(&op.inputs[0], false, out, seen),
+        OpCode::IntNegate | OpCode::IntNot => {
+            if plain && op.code == OpCode::IntNegate {
+                out.ops.insert(op.addr);
+            }
+            next(&op.inputs[0], false, out, seen);
+        }
         OpCode::IntOr | OpCode::IntAnd | OpCode::IntXor | OpCode::IntAdd | OpCode::IntSub => {
+            if plain && matches!(op.code, OpCode::IntAdd | OpCode::IntSub) {
+                out.ops.insert(op.addr);
+            }
             for x in &op.inputs {
                 next(x, false, out, seen);
             }

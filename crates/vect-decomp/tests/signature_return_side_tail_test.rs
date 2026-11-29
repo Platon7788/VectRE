@@ -164,6 +164,15 @@ fn a_tail_beside_a_return_into_a_target_not_known_is_a_guess() {
                 "{bits} {cond}: {s:?}"
             );
             assert!(!s.ret_byte_fit, "{bits} {cond}: {s:?}");
+            assert!(s.ret_width_guessed, "{bits} {cond}: {s:?}");
+            // The readers unseen: the guess alone decides (x64: a reader of
+            // the low dword makes eight bytes a guess by itself).
+            let s = sig_with(bits, &f, &[(at, &h)], &[], &complete());
+            assert_eq!(
+                shape(s.ret),
+                Some((ValueKind::Int, abi.ptr, Confidence::Hypothesis)),
+                "{bits} {cond}: unseen: {s:?}"
+            );
         }
     }
 }
@@ -295,6 +304,13 @@ fn a_vtable_tail_is_a_guess() {
             Some((ValueKind::Int, ptr, Confidence::Hypothesis)),
             "{bits}: {s:?}"
         );
+        assert!(s.ret_width_guessed, "{bits}: {s:?}");
+        let s = sig_with(bits, &f, &[], &[], &complete());
+        assert_eq!(
+            shape(s.ret),
+            Some((ValueKind::Int, ptr, Confidence::Hypothesis)),
+            "{bits}: unseen: {s:?}"
+        );
     }
 }
 
@@ -306,7 +322,8 @@ fn x86_a_tail_into_an_inferred_word_beside_an_own_high_half_keeps_it() {
     // only into a result of the same type, so the own `edx` decides —
     // `Int:8` (a guess: no caller is known to read `edx`), not `Int:4
     // Confirmed` by the target's word and a reader of `eax`. Every caller
-    // known and none reading `edx`: the word.
+    // known and none reading `edx`: the word — a guess against the own high
+    // half (X86R: the callers prove only that the image needs the word).
     let reads = [site(&reader(32, |a| a.cmp(eax, 1000)), 32)];
     let some_callers = ReturnHints { demand: Demand::Read, ..Default::default() };
     let (f, at) = null_or_tail(32, false, true);
@@ -321,7 +338,7 @@ fn x86_a_tail_into_an_inferred_word_beside_an_own_high_half_keeps_it() {
         let s = sig_with(32, &f, &[(at, &g)], &reads, &complete());
         assert_eq!(
             shape(s.ret),
-            Some((ValueKind::Int, 4, Confidence::Confirmed)),
+            Some((ValueKind::Int, 4, Confidence::Hypothesis)),
             "{confidence:?}: {s:?}"
         );
     }
@@ -436,7 +453,15 @@ fn x64_a_side_tail_into_a_target_not_known_is_a_guess_beside_an_own_word() {
     let (f, _) = wide_or_tail(64, Tail::Indirect);
     let s = sig_with(64, &f, &[], &reads, &some_callers);
     assert_eq!(shape(s.ret), guess, "indirect: {s:?}");
+    assert!(s.ret_width_guessed, "indirect: {s:?}");
+    // The readers unseen: the guess alone decides — a reader of the low
+    // dword makes eight bytes a guess by itself (review a84fc72a #11).
+    let s = sig_with(64, &f, &[], &[], &some_callers);
+    assert_eq!(shape(s.ret), guess, "indirect, unseen: {s:?}");
     let (f, at) = wide_or_tail(64, Tail::Direct);
     let s = sig_with(64, &f, &[(at, &unknown)], &reads, &some_callers);
     assert_eq!(shape(s.ret), guess, "not known: {s:?}");
+    assert!(s.ret_width_guessed, "not known: {s:?}");
+    let s = sig_with(64, &f, &[(at, &unknown)], &[], &some_callers);
+    assert_eq!(shape(s.ret), guess, "not known, unseen: {s:?}");
 }

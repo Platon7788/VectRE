@@ -1,6 +1,6 @@
 //! x86 `edx:eax` return width: a caller reading EDX confirms it, callers that
-//! never touch EDX narrow it to a word when they are every call, and an EDX
-//! the function itself consumes is a leftover, not the high half.
+//! never touch EDX narrow it to a word (a guess) when they are every call,
+//! and an EDX the function itself consumes is a leftover, not the high half.
 mod common;
 use common::{ORIGIN32, budget, build, origin};
 use iced_x86::code_asm::*;
@@ -47,7 +47,9 @@ fn eax_only_callers_that_are_every_call_narrow_an_own_code_edx_eax_return() {
         assert!(result.done);
         let ret = result.value.ret.unwrap();
         assert_eq!(ret.size, 4, "no caller reads or forwards EDX: the high half is dead");
-        assert_eq!(ret.confidence, Confidence::Confirmed, "the caller reads EAX");
+        // A guess against the own EDX: the callers prove only that the
+        // image needs the low word (X86R: `_aullrem` was `Int:4 Confirmed`).
+        assert_eq!(ret.confidence, Confidence::Hypothesis, "the own EDX is a high half");
         // Not known to be every call (an address taken: a vtable slot, a
         // callback): an unseen caller may read EDX.
         let result = infer_signature(&callee, &frame, &abi, &[], sites, budget());

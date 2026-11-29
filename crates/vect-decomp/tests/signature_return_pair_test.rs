@@ -174,12 +174,70 @@ fn x86_an_edx_not_paired_with_eax_is_no_high_half() {
         a.ret()
     });
     assert_eq!(sig_with(32, &borrow, &reads, &some_callers()), word, "foreign borrow");
+    // review a84fc72a #1: the borrow of an instruction that does not compute
+    // `eax`'s own word — a bare `cmp` of the register `eax` copies (`edx =
+    // -(ecx < 5)`), a `sub` on the register `eax` is computed from.
+    let copied = build(32, |a| {
+        a.mov(eax, ecx)?;
+        a.cmp(ecx, 5)?;
+        a.sbb(edx, edx)?;
+        a.ret()
+    });
+    assert_eq!(sig_with(32, &copied, &reads, &some_callers()), word, "cmp of a copied register");
+    let beside = build(32, |a| {
+        a.lea(eax, dword_ptr(ecx + 1))?;
+        a.sub(ecx, ebx)?;
+        a.sbb(edx, edx)?;
+        a.ret()
+    });
+    assert_eq!(sig_with(32, &beside, &reads, &some_callers()), word, "sub beside eax's lea");
     let apart = build(32, |a| {
         a.mov(eax, dword_ptr(ecx))?;
         a.mov(edx, dword_ptr(ecx + 8))?;
         a.ret()
     });
     assert_eq!(sig_with(32, &apart, &reads, &some_callers()), word, "loads apart");
+}
+
+#[test]
+fn x86_a_pair_walk_past_its_budget_proves_nothing() {
+    // review a84fc72a #3: a `-Od` switch of `arms` cases, each loading
+    // `eax` and `edx` of its own (`mov eax, [ebp-8]; mov edx, [ebp-14h]`,
+    // not the word above): K-argument φs at the epilogue, the low half
+    // walked once for the exit, no more than its budget. Walked whole, the
+    // loads are apart — the word; past the budget the walk proves nothing
+    // either way — a high half not confirmed, never the word confirmed.
+    let reads = eax_reader();
+    let switch = |arms: u32| {
+        build(32, |a| {
+            let mut out = a.create_label();
+            let mut labels: Vec<CodeLabel> = (0..arms).map(|_| a.create_label()).collect();
+            a.push(ebp)?;
+            a.mov(ebp, esp)?;
+            a.sub(esp, 0x20)?;
+            for (i, l) in labels.iter().enumerate() {
+                a.cmp(ecx, i as i32)?;
+                a.je(*l)?;
+            }
+            a.xor(eax, eax)?;
+            a.xor(edx, edx)?;
+            a.jmp(out)?;
+            for l in &mut labels {
+                a.set_label(l)?;
+                a.mov(eax, dword_ptr(ebp - 8))?;
+                a.mov(edx, dword_ptr(ebp - 0x14))?;
+                a.jmp(out)?;
+            }
+            a.set_label(&mut out)?;
+            a.mov(esp, ebp)?;
+            a.pop(ebp)?;
+            a.ret()
+        })
+    };
+    let word = Some((ValueKind::Int, 4, Confidence::Confirmed));
+    assert_eq!(sig_with(32, &switch(8), &reads, &some_callers()), word, "8 arms");
+    let r = sig_with(32, &switch(300), &reads, &some_callers());
+    assert_eq!(r, Some((ValueKind::Int, 8, Confidence::Hypothesis)), "300 arms");
 }
 
 #[test]
@@ -278,8 +336,10 @@ fn x64_the_callers_width_of_rax_decides_eight_bytes() {
         64,
     );
     assert!(!lea_sum.ret_full && lea_sum.ret_dword, "{lea_sum:?}");
-    // `mov rcx, rax; call h`: all of `rax` handed on to a call — an `int`
-    // goes by `mov ecx, eax`.
+    // `mov rcx, rax; call h`: all of `rax` handed on to a call, which takes
+    // no register input in SSA — no evidence of eight bytes: Win64 leaves a
+    // 32-bit argument's upper half undefined (review a84fc72a #8: was
+    // `ret_full`, `Int:8 Confirmed` for an `int`).
     let passer = site(
         &build(64, |a| {
             a.sub(rsp, 0x28)?;
@@ -292,7 +352,7 @@ fn x64_the_callers_width_of_rax_decides_eight_bytes() {
         }),
         64,
     );
-    assert!(passer.ret_full && !passer.ret_dword, "{passer:?}");
+    assert!(!passer.ret_full && passer.ret_dword, "{passer:?}");
     let eight = Some((ValueKind::Int, 8, Confidence::Confirmed));
     assert_eq!(sig_with(64, &lea, std::slice::from_ref(&whole), &some_callers()), eight);
     let word = Some((ValueKind::Int, 4, Confidence::Confirmed));
@@ -313,10 +373,12 @@ fn x64_the_callers_width_of_rax_decides_eight_bytes() {
     assert_eq!(sig_with(64, &gettop, std::slice::from_ref(&cmp32), &some_callers()), guess);
     let cmp64 = site(&reader(64, |a| a.cmp(rax, 1000)), 64);
     assert_eq!(sig_with(64, &gettop, &[cmp32.clone(), cmp64], &some_callers()), eight);
-    // Beside a reader handing all of `rax` on, the low dword of another
-    // decides nothing.
+    // A reader handing all of `rax` on confirms no eight bytes beside the
+    // low dword of another, nor alone.
     assert_eq!(passer.ret_lo, HighHalf::Read, "{passer:?}");
-    assert_eq!(sig_with(64, &gettop, &[cmp32, passer], &some_callers()), eight);
+    assert_eq!(sig_with(64, &gettop, &[cmp32, passer.clone()], &some_callers()), guess);
+    assert_eq!(sig_with(64, &gettop, std::slice::from_ref(&passer), &some_callers()), guess);
+    assert_eq!(sig_with(64, &lea, &[passer], &some_callers()), word);
 }
 
 #[test]
@@ -365,7 +427,9 @@ fn x86_a_callee_keeping_edx_returns_no_high_half() {
         a.add(eax, 8)?;
         a.ret()
     });
-    let word = Some((ValueKind::Int, 4, Confidence::Confirmed));
+    // The word — a guess: the reader's `edx` may as well be a high half
+    // passed through in `edx` (`kept_edx`, review a84fc72a #6).
+    let word = Some((ValueKind::Int, 4, Confidence::Hypothesis));
     assert_eq!(sig_with(32, &keeps, &reads, &some_callers()), word);
     // A callee writing `edx`: the reader's `edx` is the high half.
     let writes = build(32, |a| {

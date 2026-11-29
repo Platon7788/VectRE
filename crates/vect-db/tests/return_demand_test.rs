@@ -725,9 +725,11 @@ fn wide_image(exported: bool) -> Vec<u8> {
 #[test]
 fn x86_callers_ignoring_edx_narrow_a_wide_result_only_when_every_call_is_seen() {
     let f1 = ENTRY32 + 0x40;
-    // Every call seen, none reading `edx`: a word.
+    // Every call seen, none reading `edx`: a word — a guess against the own
+    // high half: the callers prove only that the image needs the low word
+    // (X86R: `_aullrem` was `Int:4 Confirmed`).
     let r = synthetic_ret(&wide_image(false), f1).expect("int");
-    assert_eq!((r.kind, r.size, r.confidence), (ValueKind::Int, 4, Confidence::Confirmed));
+    assert_eq!((r.kind, r.size, r.confidence), (ValueKind::Int, 4, Confidence::Hypothesis));
     // Exported (its address taken, as a vtable slot's or a callback's): an
     // unseen caller may read `edx` — the eight bytes stay.
     let r = synthetic_ret(&wide_image(true), f1).expect("int");

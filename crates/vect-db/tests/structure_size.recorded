@@ -1,6 +1,15 @@
 # structure_gate: храповик размера структуры lua (RV-H H2).
 # bin	func	goto	copied	bytes	[класс goto]; func `*` — суммы бинаря по всем сравненным.
 # Пишет VECTRE_STRUCTURE_RECORD=1 cargo test -p vect-db --release --test structure_gate.
+# Net change vs the previous record (x86a, 2026-11-26) — x86r (review of a84fc72a, 2026-11-29): an x86 `edx`
+#   reader proves no width where the callee may leave the caller's own `edx` at every exit (getgclist `Int:4`
+#   Hypothesis), a side tail no longer turns the kept `edx` off, `edx` is handed on only beside the same call's
+#   `eax` at the same `Return`, a carry pairs only with `eax`'s own instruction, the pair walk is budgeted; x64
+#   `ret_full` no longer from `ah`, a φ fed through a 64-bit op, an absorbing op or a copy nothing takes; an own
+#   `edx:eax` the complete callers narrow is the word as a Hypothesis (_aullrem). Totals: lua-x86-O2 copied
+#   9980->9979, bytes 1451431->1451310; no per-function row changed; the other binaries and goto unchanged.
+#   Oracle 2'' diverged 0.
+#
 # Net change vs the previous record (tails are exits of the result, 2026-11-25) — x86a (2026-11-26): wrong
 #   `Confirmed` returns removed. `or r, -1` / `and r, 0` read nothing (signature and the High fold to the
 #   constant): auxresume (x86-O2 2812->2736, x86-Od 2398->2322) prints `-1` after the `void` `lua_xmove`,
@@ -745,7 +754,7 @@ lua-x64-Od.exe	tmove	3	8	6899	BuilderLimit
 lua-x64-Od.exe	trymt	2	0	2026	BuilderLimit
 lua-x64-Od.exe	txtToken	3	0	2291	BuilderLimit
 lua-x64-Od.exe	utf8_decode	1	19	6129	BuilderLimit
-lua-x86-O2.exe	*	217	9980	1451431	
+lua-x86-O2.exe	*	217	9979	1451310	
 lua-x86-O2.exe	addliteral	3	71	24891	BuilderLimit
 lua-x86-O2.exe	adjust_assign	1	80	2049	BuilderLimit
 lua-x86-O2.exe	arith	4	34	2697	BuilderLimit

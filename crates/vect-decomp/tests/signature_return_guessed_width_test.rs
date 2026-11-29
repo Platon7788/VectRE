@@ -197,6 +197,22 @@ fn a_hypothesis_lacking_only_a_reader_keeps_its_sure_width() {
                 Some((ValueKind::Int, ptr, Confidence::Hypothesis)),
                 "{tag}: pending"
             );
+            assert!(s.ret_width_guessed, "{tag}: pending: {s:?}");
+            // The readers unseen: the guess alone decides — on x64 a reader of
+            // the low dword makes eight bytes a guess by itself (review
+            // a84fc72a #11).
+            let s = sig_with(bits, &h, &[(at, &pending)], &[], &complete());
+            assert_eq!(
+                shape(s.ret),
+                Some((ValueKind::Int, ptr, Confidence::Hypothesis)),
+                "{tag}: pending, unseen"
+            );
+            let s = sig_with(bits, &h, &[(at, &g)], &[], &complete());
+            assert_eq!(
+                shape(s.ret),
+                Some((ValueKind::Int, ptr, Confidence::Confirmed)),
+                "{tag}: sure, unseen"
+            );
         }
     }
 }

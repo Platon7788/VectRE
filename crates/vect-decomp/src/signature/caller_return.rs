@@ -28,9 +28,14 @@ pub(super) struct OwnReturn {
     /// ([`super::exit_values::IntLeaves::unfit`]): the own evidence is a
     /// byte return, which the callers reading only the low byte confirm.
     pub(super) byte_fit: bool,
-    /// x86: `edx` at every `Return` is the entry value: a caller reading it
-    /// after the call reads its own value, kept across the call.
+    /// x86: the function keeps `edx` ([`super::kept_edx::EdxAtExits::kept`]):
+    /// a caller reading it after the call reads its own value, kept across
+    /// the call.
     pub(super) hi_kept: bool,
+    /// x86: every exit may leave the caller's own `edx`
+    /// ([`super::kept_edx::EdxAtExits::unsure`]): a caller reading `edx`
+    /// proves no width either way.
+    pub(super) hi_unsure: bool,
 }
 
 /// The return the callers and the own evidence (`own`) decide together.
@@ -50,6 +55,7 @@ pub(super) fn decide(
         void_leaf,
         byte_fit,
         hi_kept,
+        hi_unsure,
     } = own;
     let demand = hints.demand;
     // x86 `edx:eax`: вызывающие сильнее своих признаков и тут. Компилятор
@@ -61,8 +67,21 @@ pub(super) fn decide(
     // below: the visible callers of a vtable slot or a callback ignoring
     // `edx` say nothing of the unseen ones that may read it. A function
     // keeping `edx` (`hi_kept`) returns no high half, whatever its callers
-    // read of their own `edx`.
-    let hi_read = !hi_kept && callers.iter().any(|c| c.ret_hi == HighHalf::Read);
+    // read of their own `edx`. Where it may leave the caller's own `edx`
+    // at every exit (`hi_unsure`: `mov eax, ecx; ret` is a fastcall
+    // `make64(lo, hi)` passing `hi` through as well as an `int` an `/LTCG`
+    // caller keeps `edx` across), a reader of `edx` proves no width either
+    // way: whatever the width, a guess (`hi_doubt`).
+    let edx_readers = callers.iter().any(|c| c.ret_hi == HighHalf::Read);
+    let hi_read = !hi_kept && edx_readers;
+    let hi_doubt = hi_unsure && edx_readers;
+    // The callers narrowing an own `edx:eax` (a product's upper word, a
+    // constant, the high half of a double-word operation at every exit)
+    // prove only that this image needs the low word: C truncates a 64-bit
+    // result its caller knows fits (`hashint`'s `ui % ((sizenode(t)-1)|1)`
+    // reads `eax` of `_aullrem`, which returns `edx:eax`) — the word, a
+    // guess (`wide_narrowed`; was `Int:4 Confirmed`).
+    let mut wide_narrowed = false;
     if abi.ret_hi.is_some() {
         if hi_read {
             int = Some(int.map_or(8, |w| w.max(8)));
@@ -70,6 +89,7 @@ pub(super) fn decide(
             && !callers.is_empty()
             && callers.iter().all(|c| c.ret_hi == HighHalf::Unused)
         {
+            wide_narrowed = int.is_some_and(|w| w > abi.ptr);
             int = int.map(|w| w.min(abi.ptr));
         }
     }
@@ -84,7 +104,8 @@ pub(super) fn decide(
     // [rdx]; sar rax, 4; ret`), and `return cast_int(loadUnsigned(S))` hands
     // on a `size_t`'s `rax` — the own width alone decides, a guess
     // (`dword_only` below). A reader handing `rax` on whole (`mov r8, rax`
-    // for a call) says nothing either way.
+    // for a call: Win64 leaves a 32-bit argument's upper half undefined)
+    // says nothing of eight bytes either: it is no `ret_full`.
     // The readers behind callers handing the result on count as well
     // ([`ReturnHints::read_width`]).
     let lo_readers = || callers.iter().filter(|c| c.ret_lo == HighHalf::Read);
@@ -208,12 +229,12 @@ pub(super) fn decide(
             let wide_guess = abi.bits == 32 && size > abi.ptr && !hi_read;
             // x64: eight bytes only the callers reading the low dword met.
             let dword_guess = dword_only && size > 4;
-            let confidence =
-                if kind == ValueKind::Int && (wide_guess || width_guessed || dword_guess) {
-                    Confidence::Hypothesis
-                } else {
-                    Confidence::Confirmed
-                };
+            let guess = wide_guess || width_guessed || dword_guess || hi_doubt || wide_narrowed;
+            let confidence = if kind == ValueKind::Int && guess {
+                Confidence::Hypothesis
+            } else {
+                Confidence::Confirmed
+            };
             Some(Return { kind, size, confidence })
         }
         (None, Some(size), _) => {

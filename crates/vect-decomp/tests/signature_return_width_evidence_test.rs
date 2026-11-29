@@ -408,8 +408,12 @@ fn a_read_through_a_phi_or_of_edx_is_no_byte_read() {
     });
     let r = ret_with(32, &writes, &[], std::slice::from_ref(&s), &complete());
     assert_eq!(shape(r), Some((ValueKind::Int, 8, Confidence::Confirmed)));
-    // A callee keeping `edx` returns none: the reader reads its own `edx`,
-    // kept across the call, and its byte read decides.
+    // A callee keeping `edx` (`cmp ecx, edx` reads it as a fastcall
+    // argument): the reader may read its own `edx`, kept across the call,
+    // or the high half passed through (`__int64 __fastcall f(int a, int b)
+    // { return ((__int64)b << 32) | (a != b); }` is the same code). The byte
+    // read decides the width, a guess (review a84fc72a #9: was `Int:1
+    // Confirmed`).
     let r = ret_with(32, &not_equal(32), &[], std::slice::from_ref(&s), &complete());
-    assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Confirmed)));
+    assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Hypothesis)));
 }

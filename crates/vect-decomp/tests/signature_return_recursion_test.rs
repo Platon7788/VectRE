@@ -584,6 +584,11 @@ fn a_width_a_member_did_not_confirm_stays_a_guess_in_the_component() {
             assert_eq!(run(Vec::new(), &whole), sure, "{bits} {tag}: outside");
             let guess = Some((ValueKind::Int, ptr, Confidence::Hypothesis));
             assert_eq!(run(vec![at], &cmp), guess, "{bits} {tag}: in the component");
+            // The readers unseen (behind forwarders): the guess alone decides
+            // — on x64 a reader of the low dword makes eight bytes a guess by
+            // itself (review a84fc72a #11).
+            assert_eq!(run(Vec::new(), &[]), sure, "{bits} {tag}: outside, unseen");
+            assert_eq!(run(vec![at], &[]), guess, "{bits} {tag}: in the component, unseen");
         }
     }
 }

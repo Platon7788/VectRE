@@ -93,43 +93,70 @@ pub(crate) fn float_demand<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'d
 /// reading site's width — one taking all of `rax`
 /// ([`CallerSite::ret_full`]) decides `Full`, any other reader seen makes
 /// `Dword`. What the walk does not see (a caller past [`CALLERS_MAX`] or in
-/// an excluded region, the visits past [`DEMAND_VISITS_MAX`]) adds
-/// nothing: `Dword` only keeps eight bytes from being confirmed, and `None`
-/// any width. No signature is read, as for the demand.
+/// an excluded region) adds nothing: `Dword` only keeps eight bytes from
+/// being confirmed, and `None` any width. The walk cut short by
+/// [`DEMAND_VISITS_MAX`] is `Dword` ([`width_walk`]). No signature is read,
+/// as for the demand.
 #[salsa::tracked]
 pub(crate) fn read_width<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> ReadWidth {
     let graph = call_graph(db, img);
     let jumps = jump_callers(db, img);
+    width_walk(
+        f.entry(db),
+        |entry| graph.callers.get(&entry).map_or(&[][..], Vec::as_slice),
+        |entry| jumps.get(&entry).map_or(&[][..], Vec::as_slice),
+        |caller| excluded_region(db, img, caller).is_some(),
+        |caller, entry| {
+            let facts = call_facts(db, img, Function::new(db, caller));
+            sites_for(&facts.sites, entry).map(|s| (s.ret_lo, s.ret_full)).collect()
+        },
+    )
+}
+
+/// [`read_width`] over what the base says: the direct `callers` of a
+/// function, those `jumpers` onto its entry, which caller lies in an
+/// `excluded` region, and a caller's `sites` for a callee (`ret_lo`,
+/// `ret_full`). The walk cut short by [`DEMAND_VISITS_MAX`] is `Dword` (a
+/// `Full` seen decides before): it visits the callers of address-taken
+/// forwarders [`ret_demand`] skips, so it may run out of visits before a
+/// reader `ret_demand` found within them — `None` there let the own eight
+/// bytes be confirmed past a reader of the low dword alone.
+fn width_walk<'g>(
+    f: u64,
+    callers: impl Fn(u64) -> &'g [u64],
+    jumpers: impl Fn(u64) -> &'g [u64],
+    excluded: impl Fn(u64) -> bool,
+    sites: impl Fn(u64, u64) -> Vec<(HighHalf, bool)>,
+) -> ReadWidth {
     let mut width = ReadWidth::None;
     let mut seen: ImageHashSet<u64> = ImageHashSet::default();
-    let mut work: VecDeque<u64> = VecDeque::from([f.entry(db)]);
+    let mut work: VecDeque<u64> = VecDeque::from([f]);
     while let Some(entry) = work.pop_front() {
         if !seen.insert(entry) {
             continue;
         }
         if seen.len() > DEMAND_VISITS_MAX {
-            break;
+            return ReadWidth::Dword;
         }
-        let callers = graph.callers.get(&entry).map_or(&[][..], Vec::as_slice);
-        if callers.len() > CALLERS_MAX {
+        let of = callers(entry);
+        if of.len() > CALLERS_MAX {
             continue;
         }
-        for &caller in callers {
-            if excluded_region(db, img, caller).is_some() {
+        for &caller in of {
+            if excluded(caller) {
                 continue;
             }
-            let facts = call_facts(db, img, Function::new(db, caller));
-            for site in sites_for(&facts.sites, entry) {
-                match site.ret_lo {
-                    HighHalf::Read if site.ret_full => return ReadWidth::Full,
+            for (ret_lo, ret_full) in sites(caller, entry) {
+                match ret_lo {
+                    HighHalf::Read if ret_full => return ReadWidth::Full,
                     HighHalf::Read => width = ReadWidth::Dword,
                     HighHalf::Forwarded => work.push_back(caller),
                     HighHalf::Unused => {}
                 }
             }
         }
-        for &from in jumps.get(&entry).map_or(&[][..], Vec::as_slice) {
-            if excluded_region(db, img, from).is_none() {
+        for &from in jumpers(entry) {
+            if !excluded(from) {
                 work.push_back(from);
             }
         }
@@ -271,6 +298,46 @@ fn address_taken(db: &dyn Db, img: ImageInput, entry: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn a_width_walk_cut_short_is_no_none() {
+        // review a84fc72a #7: `f` <- forwarder `a` (its address taken, so
+        // `ret_demand` skips its callers) with callers `p1..` handing the
+        // result on to nobody, and `f` <- a chain `c1..c40` of forwarders,
+        // the last read by `r` taking the low dword. `ret_demand` reaches
+        // `r` (`Read`); this walk visits `p1..` first and runs out of
+        // visits: `None` let `f`'s own eight bytes be `Confirmed`.
+        let (f, a, r) = (1u64, 2u64, 3u64);
+        let ps: Vec<u64> = (100..100 + DEMAND_VISITS_MAX as u64 + 6).collect();
+        let cs: Vec<u64> = (1000..1040).collect();
+        let mut callers: HashMap<u64, Vec<u64>> = HashMap::new();
+        callers.insert(f, vec![a, cs[0]]);
+        callers.insert(a, ps.clone());
+        for w in cs.windows(2) {
+            callers.insert(w[0], vec![w[1]]);
+        }
+        callers.insert(*cs.last().unwrap(), vec![r]);
+        let walk = |callers: &HashMap<u64, Vec<u64>>, full: bool| {
+            width_walk(
+                f,
+                |e| callers.get(&e).map_or(&[][..], Vec::as_slice),
+                |_| &[][..],
+                |_| false,
+                |caller, _| {
+                    let lo = if caller == r { HighHalf::Read } else { HighHalf::Forwarded };
+                    vec![(lo, full && caller == r)]
+                },
+            )
+        };
+        assert_eq!(walk(&callers, false), ReadWidth::Dword);
+        // Within the visits, the reader decides as it reads.
+        callers.insert(a, Vec::new());
+        assert_eq!(walk(&callers, false), ReadWidth::Dword);
+        assert_eq!(walk(&callers, true), ReadWidth::Full);
+        callers.insert(*cs.last().unwrap(), Vec::new());
+        assert_eq!(walk(&callers, true), ReadWidth::None);
+    }
 
     #[test]
     fn callers_past_the_cap_or_a_jumper_are_no_complete_set() {

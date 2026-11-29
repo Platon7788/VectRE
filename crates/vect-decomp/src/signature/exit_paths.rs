@@ -6,7 +6,8 @@ use super::exit_values::{
     FloatLeaf, IntLeaves, block_value, hi_feeds, high_half_value, loaded, payload_unshared,
     stored_only, use_counts, widen, width_of, zero_written,
 };
-use super::word_pair::pair_high;
+use super::kept_edx::{EdxAtExits, ExitEdx, edx_at_exits};
+use super::word_pair::{LowWord, low_word, pair_high};
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -80,8 +81,14 @@ pub(super) fn infer_return(
     // constant ([`high_half_value`]), or the high half of a double-word
     // operation whose low half is the `eax` at the exit, `lo` ([`pair_high`]:
     // `sbb edx, ebx`, `shr edx, cl` beside `shrd eax, edx, cl`, `mov edx,
-    // [ebp-4]` beside `mov eax, [ebp-8]`).
-    let wrote_hi = |h: ValueId, hi: Varnode, own_calls: &[u64], lo: ValueId| {
+    // [ebp-4]` beside `mov eax, [ebp-8]`). What `lo` is computed from is
+    // walked once for the exit (`lo_word`), not once per `edx` leaf: a `-Od`
+    // switch's K-argument φs made that K² steps.
+    let wrote_hi = |h: ValueId,
+                    hi: Varnode,
+                    own_calls: &[u64],
+                    lo: ValueId,
+                    lo_word: &std::cell::OnceCell<LowWord>| {
         let mut stack = vec![h];
         let mut seen = ImageHashSet::default();
         while let Some(v) = stack.pop() {
@@ -102,7 +109,14 @@ pub(super) fn infer_return(
                     def.location == Location::Slot(hi)
                         && !is_read(v)
                         && (high_half_value(ssa, defs, v, abi.ptr)
-                            || pair_high(ssa, defs, &phi_args, v, lo, abi.ptr))
+                            || pair_high(
+                                ssa,
+                                defs,
+                                &phi_args,
+                                v,
+                                lo_word.get_or_init(|| low_word(ssa, defs, &phi_args, lo)),
+                                abi.ptr,
+                            ))
                 }
             };
             if !for_exit && !matches!(def.origin, Origin::Phi) {
@@ -581,8 +595,9 @@ pub(super) fn infer_return(
             strong_somewhere |= leaves.strong;
             if let Some(hi) = abi.ret_hi {
                 let his = reaching(ssa, calls, entries, block, index, hi);
-                let wrote =
-                    !his.is_empty() && his.iter().all(|&h| wrote_hi(h, hi, &leaves.calls, v));
+                let lo_word = std::cell::OnceCell::new();
+                let wrote = !his.is_empty()
+                    && his.iter().all(|&h| wrote_hi(h, hi, &leaves.calls, v, &lo_word));
                 wide_everywhere &= wrote;
                 wide_seen |= wrote;
             }
@@ -700,18 +715,31 @@ pub(super) fn infer_return(
     // (`test al, 4`) or storing its low byte (`mov [m], al`) reads a byte
     // of a value nobody knows (an indirect call's, a guess) as well.
     let byte_fit = int_fits && int_fit_seen && !int_unfit;
-    // x86: `edx` at every `Return` is the entry value — the function keeps
-    // it, so a caller reading `edx` after the call reads its own value
-    // (`/LTCG`: `push edx; call getgclist; mov esi, eax; ..; mov al,
-    // [edx+5]`), no high half.
-    let hi_kept = abi.ret_hi.is_some_and(|hi| {
-        !exits.points.is_empty()
-            && exits.side.is_empty()
-            && !exits.assumed
-            && exits.points.iter().all(|&(b, i)| {
-                let at = reaching(ssa, calls, entries, b, i, hi);
-                !at.is_empty() && at.iter().all(|&v| is_entry_of(ssa, v, hi))
-            })
+    // x86: whether the function keeps `edx` — a caller reading `edx` after
+    // the call reads its own value then, no high half — and whether it may
+    // leave the caller's own `edx` at every exit, where such a reader proves
+    // nothing ([`super::kept_edx`]). A tail beside the `Return`s is the
+    // target's `edx`: a found target not known to return `edx:eax` may keep
+    // it (`/LTCG` `int f(o) { if (o->k) return g(o); return o->n; }` was
+    // `Int:8 Confirmed` by a caller reading its own `edx`).
+    let edx = abi.ret_hi.map_or(EdxAtExits::default(), |hi| {
+        let found = |at: u64| callees.iter().any(|&(a, _)| a == at);
+        let exit = |b: usize, i: usize| {
+            let op = &ssa.blocks[b].ops[i];
+            match op.code {
+                OpCode::Return => ExitEdx::Here,
+                OpCode::BranchInd => ExitEdx::Foreign,
+                _ if bottom(op.addr) => ExitEdx::Ignore,
+                _ => match tail_callee_ret(ssa, callees, &exits.balanced_tails, b, i) {
+                    Some(TailRet::Never) => ExitEdx::Ignore,
+                    Some(TailRet::Returns(r, ..)) if wide(r) => ExitEdx::Wide,
+                    _ if found(op.addr) => ExitEdx::MayKeep,
+                    _ => ExitEdx::Here,
+                },
+            }
+        };
+        let call_may_keep = |at: u64| found(at) && !wide_call(at) && !bottom(at);
+        edx_at_exits(ssa, calls, entries, &phi_args, exits, hi, exit, call_may_keep)
     });
     let ret = super::caller_return::decide(
         abi,
@@ -726,7 +754,8 @@ pub(super) fn infer_return(
             int_everywhere,
             void_leaf: void_leaf || void_tail,
             byte_fit,
-            hi_kept,
+            hi_kept: edx.kept,
+            hi_unsure: edx.unsure,
         },
     );
     // Whether the own evidence fits a byte, whatever the callers decided

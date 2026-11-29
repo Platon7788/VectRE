@@ -337,9 +337,12 @@ fn callers_ignoring_edx_narrow_a_wide_result_only_when_they_are_every_call() {
     // `edx` — the eight bytes stay.
     let r = ret_with(32, &wide, &[], callers, &read());
     assert_eq!(shape(r), Some((ValueKind::Int, 8, Confidence::Hypothesis)), "unseen");
-    // Every call seen, none reading `edx`: a word.
+    // Every call seen, none reading `edx`: a word — a guess against the
+    // product's upper word: the callers prove only that this image needs
+    // the low word, not that `f` returns one (X86R: `_aullrem`, `Int:4
+    // Confirmed` by `hashint` reading `eax` alone).
     let r = ret_with(32, &wide, &[], callers, &complete());
-    assert_eq!(shape(r), Some((ValueKind::Int, 4, Confidence::Confirmed)), "complete");
+    assert_eq!(shape(r), Some((ValueKind::Int, 4, Confidence::Hypothesis)), "complete");
 }
 
 // ── A byte only by evidence ──────────────────────────────────────────────

@@ -1,5 +1,6 @@
 //! Точка вызова глазами вызывающего и достигающие версии слотов.
 
+use super::exit_leaves::{exit_lo, exit_pairs};
 use super::*;
 
 // ── Точка вызова глазами вызывающего ─────────────────────────────────────
@@ -627,160 +628,36 @@ pub(super) fn call_ops(ssa: &SsaFunc) -> ImageHashMap<u64, (usize, usize)> {
 /// `return hash_search(t, j);` reaches the shared epilogue through the φ
 /// beside `xor edx, edx` of the other `return`s; read as no exit, every
 /// caller "ignored" `edx` and narrowed a `lua_Unsigned` to `Int:4
-/// Confirmed`), — или ни то ни другое.
+/// Confirmed`), — или ни то ни другое. Handed on only together with the
+/// same call's `eax` at the same `Return` ([`super::exit_leaves::ExitPairs`]): the last `edx`
+/// write on a path is no result where the exit returns another `eax`
+/// (`if (c) g(); return 0;` merges `g`'s `edx` with the entry's at the
+/// `Return`, a loop calling `g` at its head's φ).
 fn high_half(ctx: &SiteCtx, ssa: &SsaFunc, abi: &Abi, at: u64, hi: Varnode) -> HighHalf {
-    let results: Vec<ValueId> = ctx
-        .calls
-        .get(&at)
-        .into_iter()
-        .flatten()
-        .copied()
-        .filter(|&v| ssa.values[v.index()].location == Location::Slot(hi))
-        .collect();
+    let of_slot = |slot: Varnode| -> SmallVec<[ValueId; 1]> {
+        ctx.calls
+            .get(&at)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&v| ssa.values[v.index()].location == Location::Slot(slot))
+            .collect()
+    };
+    let results = of_slot(hi);
     let read = &ctx.hi_read.get_or_init(|| low_reads(ssa, abi.ptr)).read;
     if results.iter().any(|&v| read.get(v.index()).copied().unwrap_or(false)) {
         return HighHalf::Read;
     }
-    let exits = ctx
-        .exit_hi
-        .get_or_init(|| exit_versions(ctx, ssa, hi, |op| op.code == OpCode::Return, false));
-    if results.iter().any(|v| exits.contains(v)) {
+    let pairs = ctx.exit_pairs.get_or_init(|| exit_pairs(ctx, ssa, hi, abi.ret_int));
+    let lo = of_slot(abi.ret_int);
+    let handed_on =
+        pairs.hi.iter().zip(&pairs.lo).any(|(h, l)| {
+            results.iter().any(|v| h.contains(v)) && lo.iter().any(|v| l.contains(v))
+        });
+    if handed_on {
         return HighHalf::Forwarded;
     }
     HighHalf::Unused
-}
-
-/// The `eax`/`rax` versions reaching the function's `Return`s and their
-/// leaves behind φs ([`low_half`]).
-pub(crate) struct ExitLo {
-    versions: ImageHashSet<ValueId>,
-}
-
-fn exit_lo<'a>(ctx: &'a SiteCtx, ssa: &SsaFunc, lo: Varnode) -> &'a ExitLo {
-    ctx.exit_lo.get_or_init(|| ExitLo {
-        versions: exit_versions(ctx, ssa, lo, |op| op.code == OpCode::Return, true),
-    })
-}
-
-/// The versions of `reg` reaching the ops `is_exit` picks, and their leaves
-/// behind φs and, `through_kept` (`eax`/`rax`), behind the calls keeping it
-/// or not proven to clobber it (they pass the value before them).
-fn exit_versions(
-    ctx: &SiteCtx,
-    ssa: &SsaFunc,
-    reg: Varnode,
-    is_exit: impl Fn(&SsaOp) -> bool,
-    through_kept: bool,
-) -> ImageHashSet<ValueId> {
-    let phi_args = super::neighbours::phi_args(ssa);
-    let mut work: Vec<ValueId> = Vec::new();
-    for (bi, b) in ssa.blocks.iter().enumerate() {
-        for (oi, op) in b.ops.iter().enumerate() {
-            if is_exit(op) {
-                work.extend(reaching(ssa, &ctx.calls, &ctx.entries, bi, oi, reg));
-            }
-        }
-    }
-    let mut versions = ImageHashSet::default();
-    while let Some(v) = work.pop() {
-        if !versions.insert(v) {
-            continue;
-        }
-        match ssa.values[v.index()].origin {
-            Origin::Phi => {
-                work.extend(phi_args.get(&v).into_iter().flat_map(|a| a.iter().map(|&(_, x)| x)));
-            }
-            // A call keeping `eax` (or not proven to clobber it) passes
-            // the value before it.
-            Origin::Call { at }
-                if through_kept
-                    && (ctx.kept_ret.binary_search(&at).is_ok()
-                        || ctx.unproven_ret.binary_search(&at).is_ok()) =>
-            {
-                if let Some(&(bi, oi)) = ctx.call_ops.get(&at) {
-                    work.extend(reaching(ssa, &ctx.calls, &ctx.entries, bi, oi, reg));
-                }
-            }
-            Origin::Op | Origin::Call { .. } | Origin::Entry => {}
-        }
-    }
-    versions
-}
-
-/// The calls whose `eax`/`rax` result is a leaf at one of the function's
-/// `Return`s (behind φs) while `eax` before them is not the entry value —
-/// the only calls whose keeping `eax` ([`ReturnHints::kept`]) can change
-/// what reaches an exit: `mov eax, 1` or `return f(x)` before the /GS
-/// cookie check. By address, ascending. The base asks the callees'
-/// summaries about these alone (a chain `call next; ret` asks none).
-pub fn kept_candidates(ssa: &SsaFunc, abi: &Abi) -> Vec<u64> {
-    let ctx = SiteCtx::new(ssa);
-    let lo = abi.ret_int;
-    let mut out: Vec<u64> = exit_lo(&ctx, ssa, lo)
-        .versions
-        .iter()
-        .filter_map(|&v| match ssa.values[v.index()].origin {
-            Origin::Call { at } => Some(at),
-            _ => None,
-        })
-        .filter(|at| {
-            ctx.call_ops.get(at).is_some_and(|&(bi, oi)| {
-                reaching(ssa, &ctx.calls, &ctx.entries, bi, oi, lo)
-                    .iter()
-                    .any(|&v| !matches!(ssa.values[v.index()].origin, Origin::Entry))
-            })
-        })
-        .collect();
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
-/// The calls whose `eax`/`rax` result is a leaf at one of the function's
-/// exits (behind φs, and behind the calls `kept` and `unproven` that pass
-/// the value before them, [`ReturnHints::kept`]), and on x64 those whose
-/// `xmm0` result is — the only calls whose callee's `void` or declared
-/// result can say anything about this function's return
-/// ([`ReturnHints::void_grounded`], [`ReturnHints::declared`]). The exits
-/// are those the return is inferred at: the `Return`s and the direct tail
-/// jumps (`tails`, the frame's: `call [__imp_X]; jmp epilogue`), beside
-/// the `Return`s too. An indirect tail's `eax` is no leaf (its target's
-/// result is, by the jump's own declaration). By address, ascending.
-pub fn exit_call_leaves(
-    ssa: &SsaFunc,
-    abi: &Abi,
-    kept: &[u64],
-    unproven: &[u64],
-    tails: &[u64],
-) -> Vec<u64> {
-    let mut ctx = SiteCtx::new(ssa);
-    ctx.kept_ret = kept.to_vec();
-    ctx.unproven_ret = unproven.to_vec();
-    let is_exit = |op: &SsaOp| match op.code {
-        OpCode::Return => true,
-        OpCode::Branch | OpCode::CBranch => tails.contains(&op.addr),
-        _ => false,
-    };
-    let mut versions = exit_versions(&ctx, ssa, abi.ret_int, is_exit, true);
-    if let Some(xmm) = abi.ret_float.filter(|_| abi.bits == 64) {
-        versions.extend(exit_versions(&ctx, ssa, xmm, is_exit, false));
-    }
-    let mut out: Vec<u64> = versions
-        .iter()
-        .filter_map(|&v| match ssa.values[v.index()].origin {
-            Origin::Call { at } => Some(at),
-            _ => None,
-        })
-        .collect();
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
-/// Whether `v` (an `eax` version) reaches one of the function's `Return`s,
-/// directly or through φs.
-pub(crate) fn reaches_exit(ctx: &SiteCtx, ssa: &SsaFunc, lo: Varnode, v: ValueId) -> bool {
-    exit_lo(ctx, ssa, lo).versions.contains(&v)
 }
 
 /// What the caller does with the `eax`/`rax` of the call at `at`

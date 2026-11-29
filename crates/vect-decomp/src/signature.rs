@@ -190,10 +190,12 @@ mod compose;
 mod dead_inputs;
 mod demand;
 mod entry_uses;
+mod exit_leaves;
 mod exit_paths;
 mod exit_points;
 mod exit_values;
 mod float_site;
+mod kept_edx;
 mod out_params;
 mod params;
 mod reads;
@@ -207,6 +209,8 @@ mod x87;
 pub use compose::{Callee, Summary, compose};
 pub use demand::{Demand, ReadWidth, ReturnHints, in_fixpoint};
 use entry_uses::{entry_slots, entry_uses, reads_above_the_register, slot_at, slot_of};
+pub(crate) use exit_leaves::reaches_exit;
+pub use exit_leaves::{exit_call_leaves, kept_candidates};
 use exit_paths::infer_return;
 use exit_points::{exits, noreturn, preserved};
 pub use float_site::xmm_pass_candidates;
@@ -214,12 +218,9 @@ pub use out_params::OutParam;
 use params::{Evidence, MAX_PARAMS, arg_index, fill};
 pub(crate) use reads::value_read;
 use reads::{LowReads, low_bytes_read, low_reads};
-pub use sites::{
-    SiteHints, caller_site, caller_sites, caller_sites_kept, exit_call_leaves, kept_candidates,
-    reaching_versions,
-};
+pub use sites::{SiteHints, caller_site, caller_sites, caller_sites_kept, reaching_versions};
 use sites::{call_ops, entry_values, reaching};
-pub(crate) use sites::{caller_site_in, passed_on, reaches_exit, reaching_in};
+pub(crate) use sites::{caller_site_in, passed_on, reaching_in};
 pub use summary::{
     CallPass, Kept, KeptHow, LocalSummary, PASSES_MAX, Proof, RegDeps, SITES_MAX, SummaryCall,
     WriteBy, Written, local_summary, summary_registers,
@@ -429,20 +430,22 @@ pub struct CallerSite {
     /// through a φ counts as wide.
     pub ret_byte: bool,
     /// x64: some operation reading the call's `rax` takes more than its low
-    /// dword (`add rsi, rax`, `test rax, rax`, `mov r8, rax`, an address;
-    /// not `lea ecx, [rax+1]`), directly or
+    /// dword (`add rsi, rax`, `test rax, rax`, an address; not `lea ecx,
+    /// [rax+1]`, `test ah, 1`, nor `mov r8, rax` for a call — a copy nothing
+    /// takes, the callee's `r8d` as likely), directly or
     /// through a φ read so — the caller's compiler knew the callee writes all
     /// of `rax`: an `int` result's upper half is undefined, and a 32-bit
     /// write is a zero-extended 8-byte one (`lu_mem traversetable(..)`
     /// returning `lea eax, ..`). Meaningful only where
     /// [`ret_lo`](Self::ret_lo) is [`HighHalf::Read`]; x86 — always `false`.
     pub ret_full: bool,
-    /// x64: every operation reading the call's `rax` takes its low dword
-    /// alone (`test eax, eax`, `mov ecx, eax`, `lea ecx, [rax+1]`; none is
-    /// [`ret_full`](Self::ret_full)): a reader of a 32-bit result — no
+    /// x64: no operation reading the call's `rax` is known to take more than
+    /// its low dword (`test eax, eax`, `mov ecx, eax`, `lea ecx, [rax+1]`,
+    /// `mov r8, rax` for a call; none is [`ret_full`](Self::ret_full)): no
     /// evidence of eight bytes, even where the caller also hands `rax` on to
-    /// its own exit (it only keeps a width from being confirmed). Meaningful only where [`ret_lo`](Self::ret_lo) is
-    /// [`HighHalf::Read`]; x86 — always `false`.
+    /// its own exit (it only keeps a width from being confirmed). Meaningful
+    /// only where [`ret_lo`](Self::ret_lo) is [`HighHalf::Read`]; x86 —
+    /// always `false`.
     pub ret_dword: bool,
 }
 
@@ -482,12 +485,12 @@ pub(crate) struct SiteCtx {
     pub(crate) escape_floor: std::cell::OnceCell<i64>,
     /// Записи слотов по блокам — при первом вопросе (`sites::reaching_in`).
     pub(crate) writes: std::cell::OnceCell<sites::Writes>,
-    /// x86: версии `edx`, доходящие до `Return`, — при первом вопросе
-    /// ([`HighHalf::Forwarded`]).
-    exit_hi: std::cell::OnceCell<ImageHashSet<ValueId>>,
+    /// x86: the `edx` and `eax` leaves reaching each `Return` — at the
+    /// first question ([`HighHalf::Forwarded`]).
+    exit_pairs: std::cell::OnceCell<exit_leaves::ExitPairs>,
     /// Версии `eax`/`rax` у выходов и их листья за φ — при первом вопросе
     /// ([`CallerSite::ret_lo`]).
-    exit_lo: std::cell::OnceCell<sites::ExitLo>,
+    exit_lo: std::cell::OnceCell<exit_leaves::ExitLo>,
     /// x64: `xmm0` versions at the exits and into calls — at the first
     /// question ([`CallerSite::ret_xmm`]).
     xmm_flow: std::cell::OnceCell<float_site::XmmFlow>,
@@ -523,7 +526,7 @@ impl SiteCtx {
             callee_at: std::cell::OnceCell::new(),
             escape_floor: std::cell::OnceCell::new(),
             writes: std::cell::OnceCell::new(),
-            exit_hi: std::cell::OnceCell::new(),
+            exit_pairs: std::cell::OnceCell::new(),
             exit_lo: std::cell::OnceCell::new(),
             xmm_flow: std::cell::OnceCell::new(),
             kept_ret: Vec::new(),
