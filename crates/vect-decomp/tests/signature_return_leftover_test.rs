@@ -167,8 +167,10 @@ fn x86_a_wide_guessed_callee_forwards_its_word_by_a_tail_as_by_a_call() {
     // took `g`'s eight bytes as the guess, every caller ignoring `edx`
     // narrowed `f` to the word, and the guess no longer matched — `Int:4
     // Confirmed` on a width only `g`'s indirect call guessed (`call g; ret`:
-    // `Hypothesis`). With a caller reading `edx`, `g`'s own `cdq` and the
-    // reader confirm the eight bytes either way.
+    // `Hypothesis`). A caller reading `edx` proves no high half either: `g`'s
+    // eight bytes are a `Hypothesis`, and `f` may leave the reader's own
+    // `edx` kept across the call (review 3c504270 #1; was `Int:8
+    // Confirmed`).
     let g = wide_guessed();
     let no_edx = [site(&reader(32, |a| a.cmp(eax, 1000)), 32)];
     let reads_edx = [site(&reader(32, |a| a.test(edx, edx)), 32)];
@@ -184,7 +186,7 @@ fn x86_a_wide_guessed_callee_forwards_its_word_by_a_tail_as_by_a_call() {
         let s = sig_with(32, &f, &[(at, &g)], &reads_edx, &complete());
         assert_eq!(
             shape(s.ret),
-            Some((ValueKind::Int, 8, Confidence::Confirmed)),
+            Some((ValueKind::Int, 8, Confidence::Hypothesis)),
             "tail {tail}: edx read: {s:?}"
         );
     }

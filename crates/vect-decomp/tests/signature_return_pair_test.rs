@@ -339,7 +339,8 @@ fn x64_the_callers_width_of_rax_decides_eight_bytes() {
     // `mov rcx, rax; call h`: all of `rax` handed on to a call, which takes
     // no register input in SSA — no evidence of eight bytes: Win64 leaves a
     // 32-bit argument's upper half undefined (review a84fc72a #8: was
-    // `ret_full`, `Int:8 Confirmed` for an `int`).
+    // `ret_full`, `Int:8 Confirmed` for an `int`); nor of four: a 64-bit
+    // argument takes all of it (review 3c504270 #2: was `ret_dword`).
     let passer = site(
         &build(64, |a| {
             a.sub(rsp, 0x28)?;
@@ -352,7 +353,7 @@ fn x64_the_callers_width_of_rax_decides_eight_bytes() {
         }),
         64,
     );
-    assert!(!passer.ret_full && passer.ret_dword, "{passer:?}");
+    assert!(!passer.ret_full && !passer.ret_dword, "{passer:?}");
     let eight = Some((ValueKind::Int, 8, Confidence::Confirmed));
     assert_eq!(sig_with(64, &lea, std::slice::from_ref(&whole), &some_callers()), eight);
     let word = Some((ValueKind::Int, 4, Confidence::Confirmed));
@@ -378,7 +379,42 @@ fn x64_the_callers_width_of_rax_decides_eight_bytes() {
     assert_eq!(passer.ret_lo, HighHalf::Read, "{passer:?}");
     assert_eq!(sig_with(64, &gettop, &[cmp32, passer.clone()], &some_callers()), guess);
     assert_eq!(sig_with(64, &gettop, std::slice::from_ref(&passer), &some_callers()), guess);
-    assert_eq!(sig_with(64, &lea, &[passer], &some_callers()), word);
+    // The `lu_mem` `lea eax, ..` read only so: no width proven (review
+    // 3c504270 #2: was `Int:4 Confirmed`).
+    let unproven = Some((ValueKind::Int, 4, Confidence::Hypothesis));
+    assert_eq!(sig_with(64, &lea, std::slice::from_ref(&passer), &some_callers()), unproven);
+    // Beside a reader of the low dword: still a reader nobody sees the take
+    // of — no four bytes proven either.
+    let cmp32 = site(&reader(64, |a| a.cmp(eax, 1000)), 64);
+    assert_eq!(sig_with(64, &lea, &[cmp32.clone(), passer], &some_callers()), unproven);
+    // `size_t g(o) { return f(o) + 8; }`: `call f; add rax, 8; ret` — the
+    // caller's own 64-bit result, all of `rax` read (was `ret_dword`, `Int:4
+    // Confirmed` for the `lea eax` callee).
+    let adds = site(
+        &build(64, |a| {
+            a.sub(rsp, 0x28)?;
+            a.call(G)?;
+            a.add(rax, 8)?;
+            a.add(rsp, 0x28)?;
+            a.ret()
+        }),
+        64,
+    );
+    assert!(adds.ret_full && !adds.ret_dword, "{adds:?}");
+    assert_eq!(sig_with(64, &lea, std::slice::from_ref(&adds), &some_callers()), eight);
+    // `return f(o) + 8;` of an `int`: `add eax, 8` — the low dword.
+    let adds32 = site(
+        &build(64, |a| {
+            a.sub(rsp, 0x28)?;
+            a.call(G)?;
+            a.add(eax, 8)?;
+            a.add(rsp, 0x28)?;
+            a.ret()
+        }),
+        64,
+    );
+    assert!(!adds32.ret_full && adds32.ret_dword, "{adds32:?}");
+    assert_eq!(sig_with(64, &lea, &[adds32, cmp32], &some_callers()), word);
 }
 
 #[test]

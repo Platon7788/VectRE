@@ -42,6 +42,14 @@ pub enum ReadWidth {
     /// Every reader seen takes the low dword alone
     /// ([`CallerSite::ret_dword`]).
     Dword,
+    /// Some reader may take more than seen: one whose take no operation
+    /// shows (neither [`CallerSite::ret_full`] nor
+    /// [`CallerSite::ret_dword`]: the call's `rax` copied into the next
+    /// call's argument register), or readers the walk did not see (cut
+    /// short, past the caller cap, in an excluded region, behind a
+    /// forwarder whose address is taken). No width is proven by the
+    /// readers.
+    Unproven,
     /// Some reader takes all of `rax` ([`CallerSite::ret_full`]).
     Full,
 }

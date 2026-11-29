@@ -240,7 +240,8 @@ plain!(StackPurge, 3, "stack_purge", "purge", 8, Now, false, vect_analysis::Stac
 // x86a: Local 46 — то же правило возврата (см. `Sig` 51), и запись, которая
 // ничего не читает (`or eax, -1`, `and eax, 0`), — не чтение регистра.
 // x86r: Local 47 — то же правило возврата (см. `Sig` 52).
-plain!(Local, 5, "local_facts", "local", 47, Now, false, LocalFacts);
+// x86s: Local 48 — то же правило возврата (см. `Sig` 53).
+plain!(Local, 5, "local_facts", "local", 48, Now, false, LocalFacts);
 // saved-not-args: Calls 17, Sig 20 — слот `Saved` (входное значение
 // сохраняемого регистра) не исходящий аргумент точки вызова, даже если его
 // не сняли (функция кончается невозвратным вызовом).
@@ -309,7 +310,12 @@ plain!(Local, 5, "local_facts", "local", 47, Now, false, LocalFacts);
 // берёт (`mov r8, rax` для вызова, мёртвая копия), — не свидетель;
 // поглощающая операция ничего не передаёт. `edx` отдан дальше, только если
 // у того же `Return` и `eax` того же вызова.
-plain!(Calls, 6, "call_facts", "calls", 35, Now, false, CallFacts);
+// x86s: Calls 36 (обзор 3c504270 #2) — `CallerSite::ret_dword` только у
+// читающего, чьё взятие видно операцией: значение, которое никто не берёт
+// (копия в аргументный регистр следующего вызова, мёртвая копия), — ни
+// `ret_full`, ни `ret_dword`; свой 64-битный результат вызывающего у его
+// `Return` (`add rax, 8; ret`) — чтение всего `rax`.
+plain!(Calls, 6, "call_facts", "calls", 36, Now, false, CallFacts);
 // exit-shapes: Sig 39 — не сильное своё целое: половина `mul`/`div`, чью
 // другую половину (`edx`) читают, значение инструкции, пишущей и в память
 // (`xchg`/`xadd`/`cmpxchg [m]`); `x ± c` теряет силу, только если флаги
@@ -427,7 +433,16 @@ plain!(Calls, 6, "call_facts", "calls", 35, Now, false, CallFacts);
 // (`_aullrem`, которого `hashint` читает только `eax`).
 // x64: обход читающих за отдающими, оборванный пределом, — `Dword` (см.
 // `Calls` 35).
-plain!(Sig, 7, "signature", "sig", 52, Later, false, Partial<Signature>);
+// x86s: Sig 53 (обзор 3c504270) — `Confirmed` только на доказанном: факт
+// вызываемого или цели хвоста — только его `Confirmed` (ширина листа, байт,
+// старшая половина `edx:eax`); `Hypothesis` и дно неподвижной точки могут
+// оставить вызывающему его `edx`; `edx`, восстановленный из своего слота
+// (`push edx; ..; pop edx`), — входной; x64 — ширина без читающего, чьё
+// взятие видно, и за обходом, оборванным или не видящим всех вызывающих
+// (`ReadWidth::Unproven`), — гипотеза; новое поле `Signature::ret_proof`
+// (на чём стоит `Confirmed`); ширина `float` хвоста по гипотезе цели —
+// гипотеза.
+plain!(Sig, 7, "signature", "sig", 53, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -796,7 +811,8 @@ impl Product for Decompile {
     /// 97 — x86a: High сворачивает `x | -1` и `x & 0` в константу (регистр
     /// не читается); правила возврата `Sig` 51, `Calls` 34, `Local` 46.
     /// 98 — x86r: правила возврата `Sig` 52, `Calls` 35, `Local` 47.
-    const VERSION: u32 = 98;
+    /// 99 — x86s: правила возврата `Sig` 53, `Calls` 36, `Local` 48.
+    const VERSION: u32 = 99;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

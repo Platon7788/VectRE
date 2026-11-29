@@ -2,17 +2,20 @@
 
 use super::byte_fit::byte_fit;
 use super::caller_return::OwnReturn;
+use super::exit_points::restores_low;
 use super::exit_values::{
     FloatLeaf, IntLeaves, block_value, hi_feeds, high_half_value, loaded, payload_unshared,
     stored_only, use_counts, widen, width_of, zero_written,
 };
-use super::kept_edx::{EdxAtExits, ExitEdx, edx_at_exits};
+use super::kept_edx::{CallEdx, EdxAtExits, ExitEdx, edx_at_exits};
+use super::tail_ret::{TailRet, guessed_width, tail_callee_ret};
 use super::word_pair::{LowWord, low_word, pair_high};
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn infer_return(
     ssa: &SsaFunc,
+    frame: &Frame,
     abi: &Abi,
     defs: &[Option<(usize, usize)>],
     calls: &ImageHashMap<u64, Vec<ValueId>>,
@@ -53,6 +56,11 @@ pub(super) fn infer_return(
     // Неизвестная цель — не свидетель, и член своей компоненты на дне
     // неподвижной точки тоже: его ширина — та, что ещё считается.
     let wide = |r: Option<Return>| r.is_some_and(|r| r.kind == ValueKind::Int && r.size > abi.ptr);
+    // Proof of a high half no caller keeps ([`super::kept_edx`]): only a
+    // confirmed `edx:eax` — a `Hypothesis` eight bytes may rest on the same
+    // doubt of a caller's own `edx` one level down.
+    let wide_sure =
+        |r: Option<Return>| wide(r) && r.is_some_and(|r| r.confidence == Confidence::Confirmed);
     let wide_call = |at: u64| {
         !bottom(at)
             && (callees.iter().any(|&(a, sig)| a == at && wide(sig.ret)) || wide(declared(at)))
@@ -153,6 +161,9 @@ pub(super) fn infer_return(
             .or_else(|| declared(at).map(|r| (Some(r), false, false, true)))
     };
     let call_at = if hints.kept.is_empty() { Default::default() } else { call_ops(ssa) };
+    // What a `Confirmed` return rests on ([`super::proof`]): every callee's
+    // or tail target's fact counted as proof, with whether it is proven.
+    let facts: std::cell::RefCell<Vec<RetFact>> = std::cell::RefCell::new(Vec::new());
     // x86: the values an own `edx` at an exit is computed from, where that
     // `edx` nothing reads ([`hi_feeds`]): a `mul` whose high half feeds it
     // (`mul ecx; add edx, esi; ret` of an inline 64-bit product) returns
@@ -226,23 +237,38 @@ pub(super) fn infer_return(
                         // is): the declaration's width is the result's only
                         // where it is handed on unread (`return
                         // _gmtime64(t);`).
-                        let guessed = if import {
-                            is_read(x)
-                        } else {
-                            guessed_width(r, abi.ptr, width_guessed, recursive(at))
-                        };
+                        let guessed =
+                            if import { is_read(x) } else { guessed_width(r) || width_guessed };
                         if guessed {
                             widen(&mut out.guess, w);
                         } else {
                             widen(&mut out.width, w);
+                            if !import {
+                                facts.borrow_mut().push(RetFact::callee(
+                                    at,
+                                    ProofRole::Width,
+                                    Some(r),
+                                ));
+                            }
                         }
+                        let sure = r.confidence == Confidence::Confirmed;
                         // A confirmed wider return is no evidence against a
                         // byte where the callee's own value fits one: its
                         // width came from a caller handing it on.
-                        out.unfit |= r.confidence == Confidence::Confirmed && w > 1 && !fit;
-                        // Positive evidence of a byte only by the callee's
-                        // own value or a byte it is confirmed to return.
-                        out.fits &= fit || (w <= 1 && r.confidence == Confidence::Confirmed);
+                        out.unfit |= sure && w > 1 && !fit;
+                        // Positive evidence of a byte only by the own value
+                        // of a callee confirmed to return an integer, or a
+                        // byte it is confirmed to return: a `Hypothesis`
+                        // proves no byte either.
+                        let byte = (fit || w <= 1) && sure;
+                        out.fits &= byte;
+                        if byte && !import {
+                            facts.borrow_mut().push(RetFact::callee(
+                                at,
+                                ProofRole::ByteFit,
+                                Some(r),
+                            ));
+                        }
                     }
                     // A callee keeping `eax` (the /GS cookie check after
                     // `mov eax, 1`): the leaf is the value before the call.
@@ -420,6 +446,8 @@ pub(super) fn infer_return(
     // bottom ([`IntLeaves::bottom`]).
     let mut int_bottom = false;
     let mut float: Option<u16> = None;
+    // A float width only a tail target's `Hypothesis` gives.
+    let mut float_guess: Option<u16> = None;
     let mut never = 0usize;
     // Every leaf at the exits is an integer (`own_int`: a strong own one or
     // an integer callee's result handed on); some leaf is a strong one.
@@ -497,13 +525,30 @@ pub(super) fn infer_return(
                         // a tail on a width only the target's indirect call
                         // guessed, `Hypothesis` by `call g; ret`.
                         let w = r.size.min(abi.ptr);
-                        if guessed_width(r, abi.ptr, width_guessed, recursive(op.addr)) {
+                        let from_target = !indirect;
+                        if (from_target && guessed_width(r)) || width_guessed {
                             widen(&mut int_guess, w);
                         } else {
                             widen(&mut int, w);
+                            if from_target {
+                                facts.borrow_mut().push(RetFact::callee(
+                                    op.addr,
+                                    ProofRole::Width,
+                                    Some(r),
+                                ));
+                            }
                         }
-                        int_unfit |= r.confidence == Confidence::Confirmed && r.size > 1 && !fit;
-                        int_fits &= fit || (r.size <= 1 && r.confidence == Confidence::Confirmed);
+                        let sure = r.confidence == Confidence::Confirmed;
+                        int_unfit |= sure && r.size > 1 && !fit;
+                        let byte = (fit || r.size <= 1) && sure;
+                        int_fits &= byte;
+                        if byte && from_target {
+                            facts.borrow_mut().push(RetFact::callee(
+                                op.addr,
+                                ProofRole::ByteFit,
+                                Some(r),
+                            ));
+                        }
                         int_fit_seen = true;
                         wide_seen |= r.size > abi.ptr;
                     }
@@ -511,8 +556,14 @@ pub(super) fn infer_return(
                     // exit (and, as at a call leaf, no grounded `void`) — a
                     // skipped leaf, as a call leaf of such a callee: a lone
                     // zero elsewhere decides no width.
+                    // Its width as a guess where the target did not
+                    // confirm it.
                     Some(r) => {
-                        widen(&mut float, r.size);
+                        if !indirect && guessed_width(r) {
+                            widen(&mut float_guess, r.size);
+                        } else {
+                            widen(&mut float, r.size);
+                        }
                         int_skipped = true;
                         int_fits = false;
                     }
@@ -694,6 +745,12 @@ pub(super) fn infer_return(
     if !float_bare && let Some(w) = float_read {
         widen(&mut float, w);
     }
+    let float_sure = float;
+    if let Some(g) = float_guess {
+        widen(&mut float, g);
+    }
+    let float_guessed =
+        float_guess.is_some_and(|g| float == Some(g) && float_sure.is_none_or(|s| g > s));
 
     // Every exit is a tail into a function that never returns: this one
     // never returns either, and has no result for a caller to read (a
@@ -722,26 +779,41 @@ pub(super) fn infer_return(
     // target's `edx`: a found target not known to return `edx:eax` may keep
     // it (`/LTCG` `int f(o) { if (o->k) return g(o); return o->n; }` was
     // `Int:8 Confirmed` by a caller reading its own `edx`).
+    // A target or callee at the fixpoint's bottom may keep `edx` (no
+    // evidence either way), and so may one whose `edx:eax` is no more than
+    // a `Hypothesis`.
     let edx = abi.ret_hi.map_or(EdxAtExits::default(), |hi| {
-        let found = |at: u64| callees.iter().any(|&(a, _)| a == at);
+        let found = |at: u64| callees.iter().find(|&&(a, _)| a == at).map(|&(_, sig)| sig);
         let exit = |b: usize, i: usize| {
             let op = &ssa.blocks[b].ops[i];
             match op.code {
                 OpCode::Return => ExitEdx::Here,
                 OpCode::BranchInd => ExitEdx::Foreign,
-                _ if bottom(op.addr) => ExitEdx::Ignore,
+                _ if bottom(op.addr) => ExitEdx::MayKeep,
                 _ => match tail_callee_ret(ssa, callees, &exits.balanced_tails, b, i) {
                     Some(TailRet::Never) => ExitEdx::Ignore,
-                    Some(TailRet::Returns(r, ..)) if wide(r) => ExitEdx::Wide,
-                    _ if found(op.addr) => ExitEdx::MayKeep,
+                    Some(TailRet::Returns(r, ..)) if wide_sure(r) => {
+                        ExitEdx::Wide(RetFact::callee(op.addr, ProofRole::EdxNotOwn, r))
+                    }
+                    _ if found(op.addr).is_some() => ExitEdx::MayKeep,
                     _ => ExitEdx::Here,
                 },
             }
         };
-        let call_may_keep = |at: u64| found(at) && !wide_call(at) && !bottom(at);
-        edx_at_exits(ssa, calls, entries, &phi_args, exits, hi, exit, call_may_keep)
+        let call = |at: u64| match found(at) {
+            _ if bottom(at) => CallEdx::MayKeep,
+            Some(sig) if wide_sure(sig.ret) => {
+                CallEdx::NotOwn(RetFact::callee(at, ProofRole::EdxNotOwn, sig.ret))
+            }
+            Some(_) => CallEdx::MayKeep,
+            // An import, an indirect call: the compiler cannot know it keeps
+            // `edx` (a declared `edx:eax` returns it).
+            None => CallEdx::NotOwn(RetFact::own(at, ProofRole::EdxNotOwn, true)),
+        };
+        let restored = |v: ValueId| restores_low(ssa, frame, defs, v, hi, abi.ptr);
+        edx_at_exits(ssa, defs, calls, entries, &phi_args, exits, hi, exit, call, restored)
     });
-    let ret = super::caller_return::decide(
+    let (ret, readers) = super::caller_return::decide(
         abi,
         callers,
         hints,
@@ -756,6 +828,7 @@ pub(super) fn infer_return(
             byte_fit,
             hi_kept: edx.kept,
             hi_unsure: edx.unsure,
+            float_guessed,
         },
     );
     // Whether the own evidence fits a byte, whatever the callers decided
@@ -765,7 +838,23 @@ pub(super) fn infer_return(
     let fits = byte_fit && ret.is_some_and(|r| r.kind == ValueKind::Int && r.size <= abi.ptr);
     let width_guessed = word_guessed
         && ret.is_some_and(|r| r.kind == ValueKind::Int && r.confidence != Confidence::Confirmed);
-    InferredReturn { ret, byte_fit: fits, pending, width_guessed }
+    // The facts a `Confirmed` return rests on: the callees' and tail
+    // targets', the readers', and on x86 for `edx:eax` the exits leaving no
+    // `edx` of the caller's.
+    let proof = match ret {
+        Some(r) if r.confidence == Confidence::Confirmed => {
+            let mut proof = facts.into_inner();
+            proof.extend(readers);
+            if abi.ret_hi.is_some() && r.kind == ValueKind::Int && r.size > abi.ptr {
+                proof.extend(edx.not_own);
+            }
+            proof.sort_unstable();
+            proof.dedup();
+            proof
+        }
+        _ => Vec::new(),
+    };
+    InferredReturn { ret, byte_fit: fits, pending, width_guessed, proof }
 }
 
 /// What [`infer_return`] says of the return: the [`Signature`] fields of
@@ -779,71 +868,12 @@ pub(super) struct InferredReturn {
     pub(super) pending: bool,
     /// [`Signature::ret_width_guessed`].
     pub(super) width_guessed: bool,
-}
-
-/// Whether an integer callee's result `r`, by a call or a tail, gives this
-/// function only a guessed width ([`IntLeaves::guess`]): a width the callee
-/// did not confirm and only guessed (`width_guessed`,
-/// [`Signature::ret_width_guessed`]: an indirect call's full register
-/// forwarded — `return g(s)` of such a `g`, and every level above), or one
-/// narrower than a register. Into the own component (`recursive`), any
-/// width it did not confirm: the component's width is the one the fixpoint
-/// computes, and a guess handed round the cycle confirms nothing (an
-/// indirect base case's full register came back `Confirmed`). Outside it, a
-/// `Hypothesis` full register that only lacks a reading caller stays a sure
-/// width: the callee's first reader would confirm it as it is.
-fn guessed_width(r: Return, ptr: u16, width_guessed: bool, recursive: bool) -> bool {
-    r.confidence != Confidence::Confirmed && (width_guessed || r.size < ptr || recursive)
+    /// [`Signature::ret_proof`].
+    pub(super) proof: Vec<RetFact>,
 }
 
 /// Входное ли это значение того же слота — то есть «регистр не тронут».
 pub(super) fn is_entry_of(ssa: &SsaFunc, v: ValueId, slot: Varnode) -> bool {
     let def = ssa.values[v.index()];
     def.origin == Origin::Entry && def.location == Location::Slot(slot)
-}
-
-/// Что хвостовой выход говорит о возврате ([`tail_callee_ret`]).
-enum TailRet {
-    /// Цель не возвращается: выход не возврат и о нём не говорит.
-    Never,
-    /// Возврат цели (`None` — цель ничего не возвращает), то, укладываются
-    /// ли её собственные признаки в байт ([`Signature::ret_byte_fit`]), и
-    /// угадана ли её ширина ([`Signature::ret_width_guessed`]).
-    Returns(Option<Return>, bool, bool),
-}
-
-/// Выход `(block, index)` — хвостовой переход с SP входа (`balanced` —
-/// адреса таких, по возрастанию) в функцию с известной сигнатурой: её
-/// возврат. `return g(..)` возвращает ровно то, что `g`; `eax` у перехода —
-/// значение до `g`, которое `g` затрёт или (`void`) оставит мусором, — не
-/// свидетельство ни о чём. The target's result is mirrored whatever its
-/// confidence (`lua_getfield` → `auxgetstr` `Int:4`, `arith_add` → `arith`
-/// `Int:4` instead of `Int:8` from the leftover in `rax`): mirroring only a
-/// guessed `void` and falling back to `eax` at the jump otherwise lost more
-/// right results on lua (`arith_*`, `iter_aux*`) than it fixed (`f_call` →
-/// `luaD_callnoyield`, whose wrong `Int` is `ccall`'s). Со смещённым SP цель
-/// возвращается не в вызывающего этой функции так, как вернулась бы эта.
-/// `None` — не такой выход или сигнатура цели — незнание
-/// (`Confidence::Unknown`): решает вывод по `eax` у перехода.
-fn tail_callee_ret(
-    ssa: &SsaFunc,
-    callees: &[(u64, &Signature)],
-    balanced: &[u64],
-    block: usize,
-    index: usize,
-) -> Option<TailRet> {
-    let op = ssa.blocks.get(block)?.ops.get(index)?;
-    if !matches!(op.code, OpCode::Branch | OpCode::CBranch)
-        || balanced.binary_search(&op.addr).is_err()
-    {
-        return None;
-    }
-    let &(_, sig) = callees.iter().find(|&&(at, _)| at == op.addr)?;
-    if sig.noreturn {
-        return Some(TailRet::Never);
-    }
-    if sig.confidence == Confidence::Unknown {
-        return None;
-    }
-    Some(TailRet::Returns(sig.ret, sig.ret_byte_fit, sig.ret_width_guessed))
 }

@@ -222,6 +222,7 @@ fn declared(
         ret_byte_fit: false,
         ret_pending: false,
         ret_width_guessed: false,
+        ret_proof: Vec::new(),
         confidence: Confidence::Confirmed,
     }
 }

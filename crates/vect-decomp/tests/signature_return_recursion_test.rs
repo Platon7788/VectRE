@@ -580,14 +580,18 @@ fn a_width_a_member_did_not_confirm_stays_a_guess_in_the_component() {
                 let hints = ReturnHints { recursive, ..complete() };
                 shape(sig_with(bits, g, &[(at, &f_sig)], readers, &hints).ret)
             };
-            let sure = Some((ValueKind::Int, ptr, Confidence::Confirmed));
-            assert_eq!(run(Vec::new(), &whole), sure, "{bits} {tag}: outside");
+            // Outside the component a `Hypothesis` proves no width either
+            // (review 3c504270): on x64 a reader of all of `rax` proves the
+            // eight bytes by itself.
             let guess = Some((ValueKind::Int, ptr, Confidence::Hypothesis));
+            let read = Some((ValueKind::Int, ptr, Confidence::Confirmed));
+            let outside = if bits == 64 { read } else { guess };
+            assert_eq!(run(Vec::new(), &whole), outside, "{bits} {tag}: outside");
             assert_eq!(run(vec![at], &cmp), guess, "{bits} {tag}: in the component");
             // The readers unseen (behind forwarders): the guess alone decides
             // — on x64 a reader of the low dword makes eight bytes a guess by
             // itself (review a84fc72a #11).
-            assert_eq!(run(Vec::new(), &[]), sure, "{bits} {tag}: outside, unseen");
+            assert_eq!(run(Vec::new(), &[]), guess, "{bits} {tag}: outside, unseen");
             assert_eq!(run(vec![at], &[]), guess, "{bits} {tag}: in the component, unseen");
         }
     }

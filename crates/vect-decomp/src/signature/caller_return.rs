@@ -36,15 +36,19 @@ pub(super) struct OwnReturn {
     /// ([`super::kept_edx::EdxAtExits::unsure`]): a caller reading `edx`
     /// proves no width either way.
     pub(super) hi_unsure: bool,
+    /// The float's width is one only a tail target's `Hypothesis` gave.
+    pub(super) float_guessed: bool,
 }
 
-/// The return the callers and the own evidence (`own`) decide together.
+/// The return the callers and the own evidence (`own`) decide together,
+/// and on x64 the readers it takes as evidence of the width
+/// ([`ProofRole::ReaderWidth`], [`ProofRole::ReaderFull`]).
 pub(super) fn decide(
     abi: &Abi,
     callers: &[CallerSite],
     hints: &ReturnHints,
     own: OwnReturn,
-) -> Option<Return> {
+) -> (Option<Return>, Vec<RetFact>) {
     let OwnReturn {
         mut int,
         mut float,
@@ -56,6 +60,7 @@ pub(super) fn decide(
         byte_fit,
         hi_kept,
         hi_unsure,
+        float_guessed,
     } = own;
     let demand = hints.demand;
     // x86 `edx:eax`: вызывающие сильнее своих признаков и тут. Компилятор
@@ -119,6 +124,32 @@ pub(super) fn decide(
     // readers add all of `rax` (was `Int:4 Confirmed`).
     let some_reader = lo_readers().next().is_some() || hints.read_width != ReadWidth::None;
     let dword_only = abi.bits == 64 && !full_read && some_reader;
+    // x64: a reader no operation is seen to take a width of — the call's
+    // `rax` copied into the next call's argument register (an SSA call
+    // takes no register input), a walk cut short — is no evidence of four
+    // bytes either: the hidden consumer may take all of `rax`. Without a
+    // reader proven to read the low dword, and with every reader proven
+    // so, no width is confirmed (`width_unproven`): `call G; mov rcx, rax;
+    // call H` of a 32-bit `lea eax, ..` was `Int:4 Confirmed`.
+    let unseen = lo_readers().any(|c| !c.ret_full && !c.ret_dword)
+        || hints.read_width == ReadWidth::Unproven;
+    let dword_seen = lo_readers().any(|c| c.ret_dword) || hints.read_width == ReadWidth::Dword;
+    let width_unproven = abi.bits == 64 && !full_read && (unseen || !dword_seen);
+    let mut readers: Vec<RetFact> = Vec::new();
+    if abi.bits == 64 {
+        for c in lo_readers() {
+            readers.push(if c.ret_full {
+                RetFact::own(c.at, ProofRole::ReaderFull, true)
+            } else {
+                RetFact::own(c.at, ProofRole::ReaderWidth, c.ret_dword)
+            });
+        }
+        match hints.read_width {
+            ReadWidth::None => {}
+            ReadWidth::Full => readers.push(RetFact::own(0, ProofRole::ReaderFull, true)),
+            w => readers.push(RetFact::own(0, ProofRole::ReaderWidth, w == ReadWidth::Dword)),
+        }
+    }
 
     // Вызывающий, который читает результат, сильнее собственных признаков:
     // он видел, что значение кому-то нужно.
@@ -218,7 +249,7 @@ pub(super) fn decide(
         ValueKind::Int => int.unwrap_or(abi.ptr),
         ValueKind::Float => float.unwrap_or(8),
     };
-    match (from_callers, int, float) {
+    let ret = match (from_callers, int, float) {
         (Some(kind), _, _) => {
             let size = width(kind);
             // A wide x86 return is confirmed only by a caller that reads EDX;
@@ -229,12 +260,17 @@ pub(super) fn decide(
             let wide_guess = abi.bits == 32 && size > abi.ptr && !hi_read;
             // x64: eight bytes only the callers reading the low dword met.
             let dword_guess = dword_only && size > 4;
-            let guess = wide_guess || width_guessed || dword_guess || hi_doubt || wide_narrowed;
-            let confidence = if kind == ValueKind::Int && guess {
-                Confidence::Hypothesis
-            } else {
-                Confidence::Confirmed
+            let guess = wide_guess
+                || width_guessed
+                || dword_guess
+                || width_unproven
+                || hi_doubt
+                || wide_narrowed;
+            let unproven = match kind {
+                ValueKind::Int => guess,
+                ValueKind::Float => float_guessed,
             };
+            let confidence = if unproven { Confidence::Hypothesis } else { Confidence::Confirmed };
             Some(Return { kind, size, confidence })
         }
         (None, Some(size), _) => {
@@ -244,5 +280,6 @@ pub(super) fn decide(
             Some(Return { kind: ValueKind::Float, size, confidence: Confidence::Hypothesis })
         }
         (None, None, None) => None,
-    }
+    };
+    (ret, readers)
 }

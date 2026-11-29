@@ -198,10 +198,12 @@ mod float_site;
 mod kept_edx;
 mod out_params;
 mod params;
+mod proof;
 mod reads;
 mod sites;
 mod summary;
 mod summary_passes;
+mod tail_ret;
 mod varargs;
 mod word_pair;
 mod x87;
@@ -216,8 +218,9 @@ use exit_points::{exits, noreturn, preserved};
 pub use float_site::xmm_pass_candidates;
 pub use out_params::OutParam;
 use params::{Evidence, MAX_PARAMS, arg_index, fill};
+pub use proof::{ProofRole, RetFact, ret_proof_violations};
 pub(crate) use reads::value_read;
-use reads::{LowReads, low_bytes_read, low_reads};
+use reads::{LowReads, Span, low_bytes_read, low_reads};
 pub use sites::{SiteHints, caller_site, caller_sites, caller_sites_kept, reaching_versions};
 use sites::{call_ops, entry_values, reaching};
 pub(crate) use sites::{caller_site_in, passed_on, reaching_in};
@@ -329,6 +332,12 @@ pub struct Signature {
     /// its width is as sure as a confirmed one's.
     #[serde(default)]
     pub ret_width_guessed: bool,
+    /// What a `Confirmed` return rests on ([`RetFact`]): the facts of callees,
+    /// tail targets, callers and own exits counted as its proof, each with
+    /// whether it is proven ([`ret_proof_violations`]). Empty for any other
+    /// return.
+    #[serde(default)]
+    pub ret_proof: Vec<RetFact>,
     /// Минимум по соглашению, параметрам и возврату; `Unknown` у
     /// [`Signature::bottom`].
     pub confidence: Confidence,
@@ -356,6 +365,7 @@ impl Signature {
             ret_byte_fit: false,
             ret_pending: false,
             ret_width_guessed: false,
+            ret_proof: Vec::new(),
             confidence: Confidence::Unknown,
         }
     }

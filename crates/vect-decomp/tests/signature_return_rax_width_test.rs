@@ -52,6 +52,12 @@ fn dword(s: &CallerSite) {
     assert!(!s.ret_full && s.ret_dword, "{s:?}");
 }
 
+/// Read, and no evidence of any width: what takes the value is not seen.
+fn unseen(s: &CallerSite) {
+    assert_eq!(s.ret_lo, HighHalf::Read, "{s:?}");
+    assert!(!s.ret_full && !s.ret_dword, "{s:?}");
+}
+
 /// `int f(int *p) { return *p; }`: `mov eax, [rcx]; ret`.
 fn word_callee() -> SsaFunc {
     build(64, |a| {
@@ -147,17 +153,19 @@ fn x64_a_copy_nothing_takes_is_no_evidence_of_eight_bytes() {
     // review a84fc72a #8: `mov r8, rax; .. call h` hands all of `rax` on to
     // a call, which takes no register input in SSA; Win64 leaves a 32-bit
     // argument's upper half undefined. No `ret_full`: an own 64-bit `int`
-    // stays a guess, an own word the word (was `Int:8 Confirmed` either way).
+    // stays a guess (was `Int:8 Confirmed`). Nor `ret_dword`: a 64-bit
+    // argument takes all of it, so an own word is no more than a guess
+    // either (review 3c504270 #2: was `Int:4 Confirmed`).
     let passer = caller(|a| {
         a.mov(r8, rax)?;
         a.mov(edx, 1)?;
         a.mov(rcx, rbx)?;
         a.call(G + 0x100)
     });
-    dword(&passer);
+    unseen(&passer);
     let guess = Some((ValueKind::Int, 8, Confidence::Hypothesis));
     assert_eq!(sig_with(&wide_callee(), std::slice::from_ref(&passer)), guess);
-    let word = Some((ValueKind::Int, 4, Confidence::Confirmed));
+    let word = Some((ValueKind::Int, 4, Confidence::Hypothesis));
     assert_eq!(sig_with(&word_callee(), std::slice::from_ref(&passer)), word);
     // A 64-bit operation whose value nothing takes (`lea r8, [rax+8]`) no
     // more.
@@ -165,7 +173,13 @@ fn x64_a_copy_nothing_takes_is_no_evidence_of_eight_bytes() {
         a.lea(r8, qword_ptr(rax + 8))?;
         a.call(G + 0x100)
     });
-    dword(&dead);
+    unseen(&dead);
+    // A reader of the low dword beside it: four bytes still not proven.
+    let low = caller(|a| a.mov(dword_ptr(rbx), eax));
+    dword(&low);
+    assert_eq!(sig_with(&word_callee(), &[passer.clone(), low.clone()]), word);
+    let sure = Some((ValueKind::Int, 4, Confidence::Confirmed));
+    assert_eq!(sig_with(&word_callee(), std::slice::from_ref(&low)), sure);
     // A reader of all of `rax` confirms the eight bytes.
     let whole = caller(|a| a.mov(qword_ptr(rbx), rax));
     assert!(whole.ret_full, "{whole:?}");

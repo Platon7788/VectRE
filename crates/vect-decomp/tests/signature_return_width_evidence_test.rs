@@ -7,8 +7,8 @@ mod common;
 use common::{ORIGIN32, budget, build};
 use iced_x86::code_asm::*;
 use vect_decomp::{
-    Abi, CallerSite, Confidence, Demand, HighHalf, Return, ReturnHints, Signature, ValueKind,
-    analyze_frame, caller_site, infer_signature_with,
+    Abi, CallerSite, Confidence, Demand, HighHalf, ReadWidth, Return, ReturnHints, Signature,
+    ValueKind, analyze_frame, caller_site, infer_signature_with,
 };
 use vect_ir::{OpCode, SsaFunc};
 
@@ -58,8 +58,10 @@ fn ret_with(
     infer_signature_with(ssa, &frame, &abi, callees, callers, hints, budget()).value.ret
 }
 
+/// The result needed, a reader of the low dword seen behind the callers
+/// (x64: no reader seen proves no width).
 fn read() -> ReturnHints {
-    ReturnHints { demand: Demand::Read, ..Default::default() }
+    ReturnHints { demand: Demand::Read, read_width: ReadWidth::Dword, ..Default::default() }
 }
 
 /// [`read`], with the callers given every call of the function.
@@ -270,10 +272,15 @@ fn a_call_not_proven_to_keep_eax_gives_a_guessed_full_register() {
     let hints = ReturnHints { unproven: vec![at], ..read() };
     let r = ret_with(64, &dword, &[(at, &void)], &[], &hints);
     assert_eq!(shape(r), Some((ValueKind::Int, 8, Confidence::Hypothesis)));
-    // Beside an own pointer, the own leaf gives the width.
+    // Beside an own pointer, the own leaf gives the width: confirmed by a
+    // reader of all of `rax`, a guess the readers of the low dword alone
+    // met.
     let qword = beside_call(|a| a.mov(rax, qword_ptr(rdx)));
     let at = calls(&qword)[0];
     let hints = ReturnHints { unproven: vec![at], ..read() };
+    let r = ret_with(64, &qword, &[(at, &void)], &[], &hints);
+    assert_eq!(shape(r), Some((ValueKind::Int, 8, Confidence::Hypothesis)));
+    let hints = ReturnHints { read_width: ReadWidth::Full, ..hints };
     let r = ret_with(64, &qword, &[(at, &void)], &[], &hints);
     assert_eq!(shape(r), Some((ValueKind::Int, 8, Confidence::Confirmed)));
 }
@@ -336,10 +343,15 @@ fn a_byte_the_callers_read_confirms_no_guess() {
     assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Hypothesis)));
     let r = ret_with(64, &ssa, &[(at, &guess)], callers, &complete());
     assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Hypothesis)));
-    // A guessed byte whose own value fits one: the callers confirm it.
+    // A guessed byte whose own value fits one: a `Hypothesis` proves no byte
+    // either (review 3c504270; was `Confirmed`) — a confirmed one does.
     let mut fitting = guess.clone();
     fitting.ret_byte_fit = true;
     let r = ret_with(64, &ssa, &[(at, &fitting)], callers, &complete());
+    assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Hypothesis)));
+    let mut sure = sig(64, int(4, Confidence::Confirmed), Confidence::Confirmed);
+    sure.ret_byte_fit = true;
+    let r = ret_with(64, &ssa, &[(at, &sure)], callers, &complete());
     assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Confirmed)));
     // A callee not known: no evidence of a byte either — the register, of
     // a width nobody knows: a guess, as a call not proven to keep `rax`.
@@ -356,7 +368,7 @@ fn a_byte_the_callers_read_confirms_no_guess() {
     let r = ret_with(64, &tail, &[(at, &guess)], callers, &complete());
     assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Hypothesis)), "tail guess");
     let r = ret_with(64, &tail, &[(at, &fitting)], callers, &complete());
-    assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Confirmed)), "tail fitting");
+    assert_eq!(shape(r), Some((ValueKind::Int, 1, Confidence::Hypothesis)), "tail fitting");
     let r = ret_with(64, &tail, &[(at, &sure)], callers, &complete());
     assert_eq!(shape(r), Some((ValueKind::Int, 4, Confidence::Confirmed)), "tail sure");
 }

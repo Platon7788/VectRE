@@ -188,7 +188,10 @@ pub(crate) fn caller_site_in(
     // a reader of a `double` from `luaD_call`, `luaC_step`, ...
     let used =
         |slot: Option<Varnode>| {
-            let low = &ctx.hi_read.get_or_init(|| low_reads(ssa, abi.ptr)).read;
+            let low = &ctx
+                .hi_read
+                .get_or_init(|| low_reads(ssa, abi.ptr, (abi.bits == 64).then_some(abi.ret_int)))
+                .read;
             slot.is_some_and(|slot| {
                 calls.get(&at).into_iter().flatten().any(|&v| {
                     ssa.values[v.index()].location == Location::Slot(slot) && low[v.index()]
@@ -202,7 +205,10 @@ pub(crate) fn caller_site_in(
     // ([`low_bytes_read`], as for `edx`). Otherwise the integer rules stand.
     let x87_double = abi.bits == 32 && {
         let demanded = ctx.demanded.get_or_init(|| super::x87::demanded(ssa));
-        let low = &ctx.hi_read.get_or_init(|| low_reads(ssa, abi.ptr)).read;
+        let low = &ctx
+            .hi_read
+            .get_or_init(|| low_reads(ssa, abi.ptr, (abi.bits == 64).then_some(abi.ret_int)))
+            .read;
         let results = || calls.get(&at).into_iter().flatten();
         results().any(|&v| {
             abi.ret_float.is_some_and(|f| ssa.values[v.index()].location == Location::Slot(f))
@@ -224,23 +230,34 @@ pub(crate) fn caller_site_in(
     // the call is read only through its low byte, and none also reaches
     // the caller's own exit (handed on whole there).
     let ret_byte = int_used && {
-        let low = ctx.hi_read.get_or_init(|| low_reads(ssa, abi.ptr));
+        let low = ctx
+            .hi_read
+            .get_or_init(|| low_reads(ssa, abi.ptr, (abi.bits == 64).then_some(abi.ret_int)));
         calls.get(&at).into_iter().flatten().all(|&v| {
             ssa.values[v.index()].location != Location::Slot(abi.ret_int)
                 || (!low.wide[v.index()] && !reaches_exit(ctx, ssa, abi.ret_int, v))
         })
     };
-    // x64: read beyond the low dword ([`CallerSite::ret_full`]).
-    let ret_full = int_used && abi.bits == 64 && {
-        let low = ctx.hi_read.get_or_init(|| low_reads(ssa, abi.ptr));
-        calls.get(&at).into_iter().flatten().any(|&v| {
-            ssa.values[v.index()].location == Location::Slot(abi.ret_int) && low.full[v.index()]
-        })
+    // x64: what the reads take of `rax` ([`Span`]): beyond the low dword
+    // ([`CallerSite::ret_full`]), the low dword alone, or nothing seen.
+    let span = if int_used && abi.bits == 64 {
+        let low = ctx.hi_read.get_or_init(|| low_reads(ssa, abi.ptr, Some(abi.ret_int)));
+        calls
+            .get(&at)
+            .into_iter()
+            .flatten()
+            .filter(|&&v| ssa.values[v.index()].location == Location::Slot(abi.ret_int))
+            .map(|&v| low.span[v.index()])
+            .max()
+    } else {
+        None
     };
+    let ret_full = span == Some(Span::Full);
     // x64: read by the low dword alone ([`CallerSite::ret_dword`]). Also
     // handed to the caller's exit, it is still no evidence of eight bytes:
-    // the rule only keeps a width from being confirmed.
-    let ret_dword = int_used && !ret_full && abi.bits == 64;
+    // the rule only keeps a width from being confirmed. A reader whose take
+    // is not seen ([`Span::Open`]) is neither.
+    let ret_dword = span == Some(Span::Low);
     let xmm_read = abi.bits == 64 && used(abi.ret_float);
     let ret_used = if x87_double {
         Some(ValueKind::Float)
@@ -644,7 +661,10 @@ fn high_half(ctx: &SiteCtx, ssa: &SsaFunc, abi: &Abi, at: u64, hi: Varnode) -> H
             .collect()
     };
     let results = of_slot(hi);
-    let read = &ctx.hi_read.get_or_init(|| low_reads(ssa, abi.ptr)).read;
+    let read = &ctx
+        .hi_read
+        .get_or_init(|| low_reads(ssa, abi.ptr, (abi.bits == 64).then_some(abi.ret_int)))
+        .read;
     if results.iter().any(|&v| read.get(v.index()).copied().unwrap_or(false)) {
         return HighHalf::Read;
     }
@@ -688,7 +708,10 @@ fn low_half(ctx: &SiteCtx, ssa: &SsaFunc, abi: &Abi, at: u64) -> HighHalf {
         .copied()
         .filter(|&v| ssa.values[v.index()].location == Location::Slot(lo))
         .collect();
-    let read = &ctx.hi_read.get_or_init(|| low_reads(ssa, abi.ptr)).read;
+    let read = &ctx
+        .hi_read
+        .get_or_init(|| low_reads(ssa, abi.ptr, (abi.bits == 64).then_some(abi.ret_int)))
+        .read;
     if results.iter().any(|&v| read.get(v.index()).copied().unwrap_or(false)) {
         return HighHalf::Read;
     }

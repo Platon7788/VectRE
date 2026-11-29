@@ -674,3 +674,25 @@ fn transient_matches_memo() {
     }
     assert!(checked > 0, "corpus/build is empty — run `cargo xtask corpus`");
 }
+
+/// Review 3c504270: a `Confirmed` return rests on proven facts alone — on
+/// every function of the lua corpus (x86 and x64, `-O2` and `-Od`) its
+/// proof record holds the rule, and every callee's or tail target's fact
+/// it counts as proven is a `Confirmed` return of that target
+/// ([`common::ret_proof`]).
+#[test]
+fn a_confirmed_return_rests_on_proven_facts_on_the_lua_corpus() {
+    for stem in ["lua-x86-O2", "lua-x86-Od", "lua-x64-O2", "lua-x64-Od"] {
+        let exe = corpus_dir().join("build").join(format!("{stem}.exe"));
+        let file = std::fs::read(&exe).unwrap();
+        let (db, img) = vect_db::open(&file).unwrap();
+        let bits = img.parsed(&db).bits() as u8;
+        let t = common::ret_proof::check_image(&db, img, bits);
+        println!(
+            "{stem}: {} functions, {} Confirmed returns, {} callee facts cross-checked",
+            t.functions, t.confirmed, t.callee_facts
+        );
+        assert!(t.confirmed > 0, "{stem}: no Confirmed return");
+        assert!(t.violations.is_empty(), "{stem}: {:#?}", t.violations);
+    }
+}

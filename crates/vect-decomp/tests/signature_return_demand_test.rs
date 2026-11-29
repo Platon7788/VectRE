@@ -6,8 +6,8 @@ mod common;
 use common::{ORIGIN, ORIGIN32, budget, build};
 use iced_x86::code_asm::*;
 use vect_decomp::{
-    Abi, Confidence, Convention, Demand, HighHalf, Return, ReturnHints, Signature, SiteHints,
-    ValueKind, analyze_frame, caller_site, caller_sites_kept, infer_signature_with,
+    Abi, Confidence, Convention, Demand, HighHalf, ReadWidth, Return, ReturnHints, Signature,
+    SiteHints, ValueKind, analyze_frame, caller_site, caller_sites_kept, infer_signature_with,
 };
 use vect_ir::{OpCode, SsaFunc};
 
@@ -166,9 +166,14 @@ fn a_grounded_void_callee_clobber_beside_a_leftover_makes_an_unknown_demand_void
         // An integer callee there: an integer.
         let int_g = sig(bits, int(4, Confidence::Hypothesis));
         assert_eq!(with(&grounded, &int_g).map(|r| r.kind), Some(ValueKind::Int), "{bits}");
-        // A reading caller still confirms it.
-        let read =
-            ReturnHints { demand: Demand::Read, void_grounded: vec![at], ..Default::default() };
+        // A reading caller still confirms it (on x64 one seen to read the
+        // low dword: no reader seen proves no width).
+        let read = ReturnHints {
+            demand: Demand::Read,
+            read_width: ReadWidth::Dword,
+            void_grounded: vec![at],
+            ..Default::default()
+        };
         let r = with(&read, &void).expect("read");
         assert_eq!((r.kind, r.confidence), (ValueKind::Int, Confidence::Confirmed), "{bits}");
     }

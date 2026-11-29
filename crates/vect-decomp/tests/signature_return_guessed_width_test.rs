@@ -159,12 +159,13 @@ fn a_guessed_width_stays_a_guess_to_every_caller_handing_it_on() {
 }
 
 #[test]
-fn a_hypothesis_lacking_only_a_reader_keeps_its_sure_width() {
+fn a_hypothesis_callee_proves_no_width() {
     // `g`'s own `Int:ptr` nobody reads (a local signature, the callee of a
-    // forwarder whose readers it does not see): no guessed width, so a
-    // forwarding `h` with a reader confirms the register — as `g`'s own
-    // first reader would (x64: one reading all of `rax`; the low dword
-    // alone confirms no eight bytes). A pending member outside its
+    // forwarder whose readers it does not see): a `Hypothesis` proves
+    // nothing (review 3c504270, the invariant), so a forwarding `h` with a
+    // reader confirms the kind and not `g`'s width — on x64 only a reader
+    // taking all of `rax` proves eight bytes by itself (was `Confirmed` on
+    // x86 too: "as `g`'s first reader would"). A pending member outside its
     // component (the bottom handed on) is a guess.
     for bits in [64, 32] {
         let ptr = Abi::for_bits(bits).ptr;
@@ -182,12 +183,9 @@ fn a_hypothesis_lacking_only_a_reader_keeps_its_sure_width() {
             let tag = format!("{bits} tail {tail}");
             let (h, at) = forwarder(bits, tail);
             let sure = sig_with(bits, &h, &[(at, &g)], &whole, &complete());
-            assert_eq!(
-                shape(sure.ret),
-                Some((ValueKind::Int, ptr, Confidence::Confirmed)),
-                "{tag}"
-            );
-            assert!(!sure.ret_width_guessed, "{tag}: {sure:?}");
+            let by_reader = if bits == 64 { Confidence::Confirmed } else { Confidence::Hypothesis };
+            assert_eq!(shape(sure.ret), Some((ValueKind::Int, ptr, by_reader)), "{tag}");
+            assert_eq!(sure.ret_width_guessed, bits == 32, "{tag}: {sure:?}");
             let mut pending = g.clone();
             pending.ret_pending = true;
             pending.ret_width_guessed = true;
@@ -210,8 +208,8 @@ fn a_hypothesis_lacking_only_a_reader_keeps_its_sure_width() {
             let s = sig_with(bits, &h, &[(at, &g)], &[], &complete());
             assert_eq!(
                 shape(s.ret),
-                Some((ValueKind::Int, ptr, Confidence::Confirmed)),
-                "{tag}: sure, unseen"
+                Some((ValueKind::Int, ptr, Confidence::Hypothesis)),
+                "{tag}: hypothesis, unseen"
             );
         }
     }

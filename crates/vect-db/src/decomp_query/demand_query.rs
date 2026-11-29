@@ -91,12 +91,13 @@ pub(crate) fn float_demand<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'d
 /// ([`ReadWidth`]): the walk of [`ret_demand`] up through the callers
 /// handing the result on (`return f(x)`, a tail onto the entry), by every
 /// reading site's width — one taking all of `rax`
-/// ([`CallerSite::ret_full`]) decides `Full`, any other reader seen makes
-/// `Dword`. What the walk does not see (a caller past [`CALLERS_MAX`] or in
-/// an excluded region) adds nothing: `Dword` only keeps eight bytes from
-/// being confirmed, and `None` any width. The walk cut short by
-/// [`DEMAND_VISITS_MAX`] is `Dword` ([`width_walk`]). No signature is read,
-/// as for the demand.
+/// ([`CallerSite::ret_full`]) decides `Full`, a reader of the low dword
+/// alone ([`CallerSite::ret_dword`]) makes `Dword`, one whose take no
+/// operation shows `Unproven`. What the walk does not see (a caller past
+/// [`CALLERS_MAX`] or in an excluded region, a forwarder whose address is
+/// taken, the visits past [`DEMAND_VISITS_MAX`]) may read all of `rax`:
+/// `Unproven` ([`width_walk`]) — a missing reader proves no width. No
+/// signature is read, as for the demand.
 #[salsa::tracked]
 pub(crate) fn read_width<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> ReadWidth {
     let graph = call_graph(db, img);
@@ -108,25 +109,29 @@ pub(crate) fn read_width<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>
         |caller| excluded_region(db, img, caller).is_some(),
         |caller, entry| {
             let facts = call_facts(db, img, Function::new(db, caller));
-            sites_for(&facts.sites, entry).map(|s| (s.ret_lo, s.ret_full)).collect()
+            sites_for(&facts.sites, entry).map(|s| (s.ret_lo, s.ret_full, s.ret_dword)).collect()
         },
+        |entry| address_taken(db, img, entry),
     )
 }
 
 /// [`read_width`] over what the base says: the direct `callers` of a
 /// function, those `jumpers` onto its entry, which caller lies in an
-/// `excluded` region, and a caller's `sites` for a callee (`ret_lo`,
-/// `ret_full`). The walk cut short by [`DEMAND_VISITS_MAX`] is `Dword` (a
+/// `excluded` region, a caller's `sites` for a callee (`ret_lo`, `ret_full`,
+/// `ret_dword`), and which forwarder's address is `taken` (its callers not
+/// all seen). The walk cut short by [`DEMAND_VISITS_MAX`] is `Unproven` (a
 /// `Full` seen decides before): it visits the callers of address-taken
 /// forwarders [`ret_demand`] skips, so it may run out of visits before a
 /// reader `ret_demand` found within them — `None` there let the own eight
-/// bytes be confirmed past a reader of the low dword alone.
+/// bytes be confirmed past a reader of the low dword alone, and `Dword`
+/// four bytes past a reader of all of `rax` not visited.
 fn width_walk<'g>(
     f: u64,
     callers: impl Fn(u64) -> &'g [u64],
     jumpers: impl Fn(u64) -> &'g [u64],
     excluded: impl Fn(u64) -> bool,
-    sites: impl Fn(u64, u64) -> Vec<(HighHalf, bool)>,
+    sites: impl Fn(u64, u64) -> Vec<(HighHalf, bool, bool)>,
+    taken: impl Fn(u64) -> bool,
 ) -> ReadWidth {
     let mut width = ReadWidth::None;
     let mut seen: ImageHashSet<u64> = ImageHashSet::default();
@@ -136,27 +141,35 @@ fn width_walk<'g>(
             continue;
         }
         if seen.len() > DEMAND_VISITS_MAX {
-            return ReadWidth::Dword;
+            return ReadWidth::Unproven;
+        }
+        if taken(entry) {
+            width = width.max(ReadWidth::Unproven);
         }
         let of = callers(entry);
         if of.len() > CALLERS_MAX {
+            width = width.max(ReadWidth::Unproven);
             continue;
         }
         for &caller in of {
             if excluded(caller) {
+                width = width.max(ReadWidth::Unproven);
                 continue;
             }
-            for (ret_lo, ret_full) in sites(caller, entry) {
+            for (ret_lo, ret_full, ret_dword) in sites(caller, entry) {
                 match ret_lo {
                     HighHalf::Read if ret_full => return ReadWidth::Full,
-                    HighHalf::Read => width = ReadWidth::Dword,
+                    HighHalf::Read if ret_dword => width = width.max(ReadWidth::Dword),
+                    HighHalf::Read => width = width.max(ReadWidth::Unproven),
                     HighHalf::Forwarded => work.push_back(caller),
                     HighHalf::Unused => {}
                 }
             }
         }
         for &from in jumpers(entry) {
-            if !excluded(from) {
+            if excluded(from) {
+                width = width.max(ReadWidth::Unproven);
+            } else {
                 work.push_back(from);
             }
         }
@@ -318,7 +331,10 @@ mod tests {
             callers.insert(w[0], vec![w[1]]);
         }
         callers.insert(*cs.last().unwrap(), vec![r]);
-        let walk = |callers: &HashMap<u64, Vec<u64>>, full: bool| {
+        // `reads`: what `r` takes — all of `rax` (`Full`), the low dword
+        // (`Dword`) or nothing seen (`Unproven`); `taken`: `a`'s address
+        // is taken.
+        let walk = |callers: &HashMap<u64, Vec<u64>>, reads: ReadWidth, taken: bool| {
             width_walk(
                 f,
                 |e| callers.get(&e).map_or(&[][..], Vec::as_slice),
@@ -326,17 +342,26 @@ mod tests {
                 |_| false,
                 |caller, _| {
                     let lo = if caller == r { HighHalf::Read } else { HighHalf::Forwarded };
-                    vec![(lo, full && caller == r)]
+                    let at_r = caller == r;
+                    vec![(lo, at_r && reads == ReadWidth::Full, at_r && reads == ReadWidth::Dword)]
                 },
+                |e| taken && e == a,
             )
         };
-        assert_eq!(walk(&callers, false), ReadWidth::Dword);
+        // Cut short, the walk proves no width (was `Dword`: four bytes past
+        // a reader of all of `rax` not visited).
+        assert_eq!(walk(&callers, ReadWidth::Dword, true), ReadWidth::Unproven);
         // Within the visits, the reader decides as it reads.
         callers.insert(a, Vec::new());
-        assert_eq!(walk(&callers, false), ReadWidth::Dword);
-        assert_eq!(walk(&callers, true), ReadWidth::Full);
+        assert_eq!(walk(&callers, ReadWidth::Dword, false), ReadWidth::Dword);
+        assert_eq!(walk(&callers, ReadWidth::Full, false), ReadWidth::Full);
+        // A reader whose take no operation shows, or a forwarder whose
+        // address is taken (callers not seen): no width proven.
+        assert_eq!(walk(&callers, ReadWidth::Unproven, false), ReadWidth::Unproven);
+        assert_eq!(walk(&callers, ReadWidth::Dword, true), ReadWidth::Unproven);
+        assert_eq!(walk(&callers, ReadWidth::Full, true), ReadWidth::Full);
         callers.insert(*cs.last().unwrap(), Vec::new());
-        assert_eq!(walk(&callers, true), ReadWidth::None);
+        assert_eq!(walk(&callers, ReadWidth::Full, false), ReadWidth::None);
     }
 
     #[test]

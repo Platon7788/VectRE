@@ -9,7 +9,7 @@ mod common;
 use common::{budget, build};
 use iced_x86::code_asm::*;
 use vect_decomp::{
-    Abi, Confidence, Demand, Return, ReturnHints, Signature, ValueKind, analyze_frame,
+    Abi, Confidence, Demand, ReadWidth, Return, ReturnHints, Signature, ValueKind, analyze_frame,
     infer_signature_with,
 };
 use vect_ir::{OpCode, SsaFunc};
@@ -47,8 +47,11 @@ fn ret_with(
     infer_signature_with(ssa, &frame, &abi, callees, &[], hints, budget()).value.ret
 }
 
+/// The demand; a reader of the low dword seen behind it where it is `Read`
+/// (x64: no reader seen proves no width).
 fn demand(demand: Demand) -> ReturnHints {
-    ReturnHints { demand, ..Default::default() }
+    let read_width = if demand == Demand::Read { ReadWidth::Dword } else { ReadWidth::None };
+    ReturnHints { demand, read_width, ..Default::default() }
 }
 
 fn shape(r: Option<Return>) -> Option<(ValueKind, u16, Confidence)> {

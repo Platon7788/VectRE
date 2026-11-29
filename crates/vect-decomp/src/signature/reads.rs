@@ -18,7 +18,25 @@ type Consumers = SmallVec<[Option<(OpCode, Location)>; 2]>;
 /// регистра нет) и `SubPiece`, чей результат идёт только в `Piece` того же
 /// слота.
 pub(super) fn low_bytes_read(ssa: &SsaFunc, ptr: u16) -> Vec<bool> {
-    low_reads(ssa, ptr).read
+    low_reads(ssa, ptr, None).read
+}
+
+/// How much of a value its readers are seen to take ([`LowReads::span`]),
+/// by the order of evidence: one reader seen to take all of it decides,
+/// one whose take nobody sees leaves it open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Span {
+    /// Every reader seen takes the low dword alone (or reads nothing of
+    /// the width: a shift count, an operation absorbing it).
+    Low,
+    /// Some reader hands it to a value no operation consumes — the next
+    /// call's argument register (an SSA call takes no register input), a
+    /// dead copy, the caller's own exit through a φ or as a call's result:
+    /// what takes it is not seen.
+    Open,
+    /// Some reader takes more than the low dword: `add rsi, rax`, an
+    /// address, a store of all of `rax`, the caller's own 64-bit result.
+    Full,
 }
 
 /// Which values an operation reads ([`low_bytes_read`]), and which of them
@@ -31,11 +49,11 @@ pub(super) struct LowReads {
     /// al` read a byte; `test eax, eax` four), or a φ that is read (what
     /// its reader takes is not followed).
     pub(super) wide: Vec<bool>,
-    /// Some read takes more than the low four bytes ([`full_reads`]: x64
-    /// `add rsi, rax`, `test rax, rax`, an address; `test eax, eax`, `mov
-    /// ecx, eax`, `lea ecx, [rax+1]` and `test ah, 1` take at most four, `mov
-    /// r8, rax` for a call none known).
-    pub(super) full: Vec<bool>,
+    /// What the reads take beyond the low four bytes ([`full_reads`]: x64
+    /// `add rsi, rax`, `test rax, rax`, an address, `add rax, 8; ret` all of
+    /// it; `test eax, eax`, `mov ecx, eax`, `lea ecx, [rax+1]` and `test ah,
+    /// 1` at most four; `mov r8, rax` for a call — nothing seen).
+    pub(super) span: Vec<Span>,
 }
 
 /// An operation whose result does not depend on its value operand: `or r,
@@ -60,8 +78,10 @@ fn absorbs(ssa: &SsaFunc, op: &SsaOp) -> bool {
     }
 }
 
-/// [`low_bytes_read`] together with [`LowReads::wide`].
-pub(super) fn low_reads(ssa: &SsaFunc, ptr: u16) -> LowReads {
+/// [`low_bytes_read`] together with [`LowReads::wide`] and, where `ret` names
+/// the integer return slot, [`LowReads::span`] with the caller's own result
+/// at its `Return`s as a reader (without it the operations alone).
+pub(super) fn low_reads(ssa: &SsaFunc, ptr: u16, ret: Option<Varnode>) -> LowReads {
     let n = ssa.values.len();
     let mut consumers: Vec<Consumers> = vec![SmallVec::new(); n];
     // A scalar SSE operation that ignores its destination lane (`cvtsi2sd`,
@@ -230,34 +250,73 @@ pub(super) fn low_reads(ssa: &SsaFunc, ptr: u16) -> LowReads {
             && matches!(op.inputs.get(1), Some(&Operand::Const { value, .. })
                 if op.output.is_some_and(|o| value + u64::from(ssa.values[o.index()].size) <= 4))
     };
-    let full = full_reads(ssa, &phis, skip, in_dword, ignores_dest);
-    LowReads { read, wide, full }
+    let returned = ret.map_or_else(Vec::new, |r| returned_ops(ssa, &phis, r));
+    let span = full_reads(ssa, &phis, skip, in_dword, ignores_dest, &returned);
+    LowReads { read, wide, span }
 }
 
-/// [`LowReads::full`]: an operation reading a value beyond its low dword —
+/// The operations' values of slot `ret` reaching the function's `Return`s,
+/// behind φs: the caller's own result, computed as wide as the operation is
+/// (`add rax, 8; ret` returns all of `rax`). A call's result or the entry
+/// value there is handed on, not computed: what it is, the caller's own
+/// readers decide.
+fn returned_ops(
+    ssa: &SsaFunc,
+    phis: &ImageHashMap<ValueId, &[(BlockId, ValueId)]>,
+    ret: Varnode,
+) -> Vec<ValueId> {
+    let (calls, entries) = (ssa.call_results(), entry_values(ssa));
+    let mut work: Vec<ValueId> = Vec::new();
+    for (bi, b) in ssa.blocks.iter().enumerate() {
+        for (oi, op) in b.ops.iter().enumerate() {
+            if op.code == OpCode::Return {
+                work.extend(reaching(ssa, &calls, &entries, bi, oi, ret));
+            }
+        }
+    }
+    let (mut out, mut seen) = (Vec::new(), ImageHashSet::default());
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        match ssa.values[v.index()].origin {
+            Origin::Phi => {
+                work.extend(phis.get(&v).into_iter().flat_map(|a| a.iter().map(|&(_, x)| x)));
+            }
+            Origin::Op => out.push(v),
+            Origin::Call { .. } | Origin::Entry => {}
+        }
+    }
+    out
+}
+
+/// [`LowReads::span`]: an operation reading a value beyond its low dword —
 /// any but a cut lying in the low dword (`dword`: `test eax, eax`, `mov
 /// ecx, eax`, `test ah, 1`), the instruction's own width: `add rsi, rax`, a
-/// store or an address of all of `rax`. An address computed in 64 bits only
-/// for a 32-bit result is no such read: `lea ecx, [rax+1]` is
-/// `SubPiece(IntAdd(rax, 1), 0):4`, `lea ebp, [rdi+rax]` the same behind
-/// `IntMult(rax, 1)` — operations whose low four bytes depend on their
-/// inputs' alone (a copy, `add`, `sub`, `imul`, the bitwise ones, `shl`)
-/// and whose values only such cuts take, directly, through more of them or
-/// through φs read so (a φ is as wide as its readers take it: `lea rbx,
-/// [rax+1]` into a φ read by `mov [rsi], ebx` is four bytes, as `rax` into
-/// it is). A value nothing takes is read by nothing beyond its low dword:
-/// `mov r8, rax` for a call's argument (an SSA call takes no register
-/// input) says nothing of the width — Win64 leaves a 32-bit argument's
-/// upper half undefined — nor does a dead copy. `skip`: operations that
-/// read nothing ([`low_reads`]), neither passing nor reading; `ignores_dest`:
-/// those whose first input is no read.
+/// store or an address of all of `rax` — and a value the caller returns
+/// (`returned`: `add rax, 8; ret`) take all of it ([`Span::Full`]). An
+/// address computed in 64 bits only for a 32-bit result is no such read:
+/// `lea ecx, [rax+1]` is `SubPiece(IntAdd(rax, 1), 0):4`, `lea ebp,
+/// [rdi+rax]` the same behind `IntMult(rax, 1)` — operations whose low four
+/// bytes depend on their inputs' alone (a copy, `add`, `sub`, `imul`, the
+/// bitwise ones, `shl`) hand on what their own value's readers take, and so
+/// does a φ (`lea rbx, [rax+1]` into a φ read by `mov [rsi], ebx` is four
+/// bytes, as `rax` into it is). A value nothing takes is read by nobody
+/// seen ([`Span::Open`]): `mov r8, rax` for a call's argument (an SSA call
+/// takes no register input) says nothing of the width — Win64 leaves a
+/// 32-bit argument's upper half undefined, a 64-bit one is read whole — nor
+/// does a dead copy. Counted as the low dword, it confirmed four bytes a
+/// hidden consumer may take all of. `skip`: operations that read nothing
+/// ([`low_reads`]), neither passing nor reading; `ignores_dest`: those
+/// whose first input is no read.
 fn full_reads(
     ssa: &SsaFunc,
     phis: &ImageHashMap<ValueId, &[(BlockId, ValueId)]>,
     skip: impl Fn(&SsaOp) -> bool,
     dword: impl Fn(&SsaOp) -> bool,
     ignores_dest: impl Fn(&SsaOp) -> bool,
-) -> Vec<bool> {
+    returned: &[ValueId],
+) -> Vec<Span> {
     let n = ssa.values.len();
     // An operation absorbing its operand (`or rax, -1`) passes nothing on.
     let passes = |op: &SsaOp| {
@@ -283,47 +342,61 @@ fn full_reads(
         (i == 0 && ignores_dest(op))
             || (i == 1 && matches!(op.code, OpCode::IntLeft | OpCode::IntRight | OpCode::IntSRight))
     };
-    // Per value: (uses by operations and φs, uses taking at most the low
-    // dword: a cut in it, an operation passing the low bytes on, a φ, an
-    // operation reading nothing).
-    let mut uses = vec![(0u32, 0u32); n];
+    let mut span = vec![Span::Low; n];
+    let mut used = vec![false; n];
     for op in ssa.blocks.iter().flat_map(|b| &b.ops) {
-        let low = skip(op) || dword(op) || passes(op);
+        let reads = !(skip(op) || dword(op) || passes(op));
         for (i, input) in op.inputs.iter().enumerate() {
             if let Operand::Value(v) = *input {
-                uses[v.index()].0 += 1;
-                uses[v.index()].1 += u32::from(low || no_read(op, i));
+                used[v.index()] = true;
+                if reads && !no_read(op, i) {
+                    span[v.index()] = Span::Full;
+                }
             }
         }
     }
     for args in phis.values() {
         for &(_, a) in *args {
-            uses[a.index()].0 += 1;
-            uses[a.index()].1 += 1;
+            used[a.index()] = true;
         }
     }
-    // Values only low cuts take, directly or through passing operations and
-    // φs: the candidates, less those a passing operation or a φ hands to a
-    // value that is no such one, until none changes.
-    let mut low: Vec<bool> = uses.iter().map(|&(all, l)| all == l).collect();
+    for (s, &u) in span.iter_mut().zip(&used) {
+        if !u {
+            *s = (*s).max(Span::Open);
+        }
+    }
+    for &v in returned {
+        span[v.index()] = Span::Full;
+    }
+    // What a passing operation's or a φ's value is taken as, its inputs
+    // are, until none changes.
+    let raise = |span: &mut [Span], v: ValueId, to: Span| {
+        let s = &mut span[v.index()];
+        let up = *s < to;
+        *s = (*s).max(to);
+        up
+    };
     loop {
         let mut changed = false;
         for op in ssa.blocks.iter().flat_map(|b| &b.ops) {
-            if passes(op) && op.output.is_some_and(|o| !low[o.index()]) {
-                for (i, input) in op.inputs.iter().enumerate() {
-                    if let Operand::Value(v) = *input
-                        && !no_read(op, i)
-                        && std::mem::replace(&mut low[v.index()], false)
-                    {
-                        changed = true;
-                    }
+            let Some(out) = op.output.filter(|_| passes(op)) else { continue };
+            let to = span[out.index()];
+            if to == Span::Low {
+                continue;
+            }
+            for (i, input) in op.inputs.iter().enumerate() {
+                if let Operand::Value(v) = *input
+                    && !no_read(op, i)
+                {
+                    changed |= raise(&mut span, v, to);
                 }
             }
         }
         for (out, args) in phis {
-            if !low[out.index()] {
+            let to = span[out.index()];
+            if to != Span::Low {
                 for &(_, a) in *args {
-                    changed |= std::mem::replace(&mut low[a.index()], false);
+                    changed |= raise(&mut span, a, to);
                 }
             }
         }
@@ -331,29 +404,7 @@ fn full_reads(
             break;
         }
     }
-    let mut full = vec![false; n];
-    let mut work: Vec<ValueId> = Vec::new();
-    for op in ssa.blocks.iter().flat_map(|b| &b.ops) {
-        if skip(op) || dword(op) || (passes(op) && op.output.is_some_and(|o| low[o.index()])) {
-            continue;
-        }
-        for (i, input) in op.inputs.iter().enumerate() {
-            if let Operand::Value(id) = *input
-                && !no_read(op, i)
-                && !std::mem::replace(&mut full[id.index()], true)
-            {
-                work.push(id);
-            }
-        }
-    }
-    while let Some(v) = work.pop() {
-        for &(_, arg) in phis.get(&v).copied().unwrap_or_default() {
-            if !std::mem::replace(&mut full[arg.index()], true) {
-                work.push(arg);
-            }
-        }
-    }
-    full
+    span
 }
 
 /// Читает ли значение операция — сама или через цепочку φ, чей результат

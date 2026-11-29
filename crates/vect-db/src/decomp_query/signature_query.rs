@@ -2,8 +2,9 @@
 
 use vect_decomp::frame::Frame;
 use vect_decomp::signature::{
-    CallerSite, ReturnHints, Signature, SiteHints, ValueKind, caller_sites_kept, exit_call_leaves,
-    infer_signature_with, kept_candidates, xmm_pass_candidates,
+    CallerSite, Confidence, ProofRole, RetFact, ReturnHints, Signature, SiteHints, ValueKind,
+    caller_sites_kept, exit_call_leaves, infer_signature_with, kept_candidates,
+    xmm_pass_candidates,
 };
 use vect_decomp::{Budget, Diagnostic, DiagnosticKind, Partial, Profile};
 use vect_ir::{OpCode, Operand, SsaFunc};
@@ -248,11 +249,14 @@ pub(crate) fn signature_compute<'db>(
         Ok(ssa) => ssa,
         Err(e) => return super::ssa_refused(Signature::bottom(&abi), entry, &t.low, e),
     };
-    if let Some(sig) = thunk_signature(db, img, ssa) {
+    if let Some(mut sig) = thunk_signature(db, img, ssa) {
+        let declared = RetFact::own(entry, ProofRole::Declared, true);
+        sig.ret_proof = sig.ret.map(|_| declared).into_iter().collect();
         return Partial::complete(sig);
     }
     if let Some(i) = jump_thunk_signature(ssa, &callees) {
-        return thunk_of(callees[i].1, partial_callee[i], entry);
+        let (at, g) = callees[i];
+        return thunk_of(g, at, partial_callee[i], entry);
     }
     let fr = t.frame(db, img, f);
     // Whether the integer return is needed, over the callers' graph
@@ -311,6 +315,7 @@ pub(crate) fn signature_compute<'db>(
         p.value.ret_byte_fit = false;
         p.value.ret_pending = false;
         p.value.ret_width_guessed = false;
+        p.value.ret_proof.clear();
     }
     let mut budget = |message: String| {
         p.done = false;
@@ -784,13 +789,23 @@ pub(super) fn jump_thunk_signature(ssa: &SsaFunc, callees: &[(u64, &Signature)])
 /// than its target.
 fn thunk_of(
     sig: &Signature,
+    at: u64,
     partial: Option<&Partial<Signature>>,
     entry: u64,
 ) -> Partial<Signature> {
-    let Some(g) = partial else { return Partial::complete(sig.clone()) };
+    // What its return rests on: the target's (`at`, the jump), not the
+    // target's own facts.
+    let mut sig = sig.clone();
+    sig.ret_proof = match sig.ret {
+        Some(r) if r.confidence == Confidence::Confirmed => {
+            vec![RetFact::callee(at, ProofRole::Thunk, Some(r))]
+        }
+        _ => Vec::new(),
+    };
+    let Some(g) = partial else { return Partial::complete(sig) };
     let why = g.diagnostics.first();
     Partial::partial(
-        sig.clone(),
+        sig,
         Diagnostic {
             kind: why.map_or(DiagnosticKind::BudgetExhausted, |d| d.kind.clone()),
             addr: entry,
@@ -814,7 +829,9 @@ mod tests {
     use std::borrow::Cow;
 
     use vect_analysis::{CodeSource, build_ssa, lift_function, recover_cfg, run_passes};
-    use vect_decomp::signature::{Confidence, Param, ParamLoc, Return, Signature, ValueKind};
+    use vect_decomp::signature::{
+        Confidence, Param, ParamLoc, ProofRole, RetFact, Return, Signature, ValueKind,
+    };
     use vect_decomp::{Abi, Diagnostic, DiagnosticKind, Partial};
     use vect_lift::x86::X86Lifter;
 
@@ -884,7 +901,10 @@ mod tests {
     #[test]
     fn a_thunk_is_as_incomplete_and_as_uncertain_as_its_target() {
         let mut g = stdcall_two();
-        assert_eq!(super::thunk_of(&g, None, BASE), Partial::complete(g.clone()));
+        // The thunk's return rests on its target's at the jump.
+        let mut thunk = g.clone();
+        thunk.ret_proof = vec![RetFact::callee(BASE, ProofRole::Thunk, g.ret)];
+        assert_eq!(super::thunk_of(&g, BASE, None, BASE), Partial::complete(thunk));
         g.confidence = Confidence::Hypothesis;
         let partial = Partial::partial(
             g.clone(),
@@ -894,7 +914,7 @@ mod tests {
                 message: "budget".into(),
             },
         );
-        let got = super::thunk_of(&g, Some(&partial), BASE);
+        let got = super::thunk_of(&g, BASE, Some(&partial), BASE);
         assert!(!got.done);
         assert_eq!(got.value.confidence, Confidence::Hypothesis);
         assert_eq!(got.diagnostics[0].kind, DiagnosticKind::BudgetExhausted);

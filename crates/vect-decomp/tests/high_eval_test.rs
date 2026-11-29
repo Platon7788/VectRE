@@ -230,6 +230,7 @@ fn a_param_is_not_refreshed_from_the_machine_after_a_call() {
         ret_byte_fit: false,
         ret_pending: false,
         ret_width_guessed: false,
+        ret_proof: Vec::new(),
         confidence: Confidence::Confirmed,
     };
     let p = build_high(&ssa, &Frame::empty(), &abi, &sig, &[], budget());
