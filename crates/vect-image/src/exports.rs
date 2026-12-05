@@ -25,12 +25,12 @@ pub(crate) fn exports_of_dump_module(
         Err(e) => {
             let read = Read {
                 items: Vec::new(),
-                refused: Some(format!("export directory of {name} at {base:#x}: {e:#}")),
+                refused: vec![format!("export directory of {name} at {base:#x}: {e:#}")],
             };
             return (read, Vec::new());
         }
     };
     let items = raw.iter().filter_map(|e| ExportedSymbol::of_rdex(base, e)).collect();
     let notes = export_note_lines(&notes, &format!("export directory of {name} at {base:#x}"));
-    (Read { items, refused: None }, notes)
+    (Read { items, refused: Vec::new() }, notes)
 }

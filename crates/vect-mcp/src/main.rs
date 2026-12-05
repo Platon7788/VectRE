@@ -79,6 +79,12 @@ struct Cli {
     /// пересчитывается при возврате). Под давлением памяти сужается до 16.
     #[arg(long, value_name = "FUNCTIONS", default_value_t = vect_db::INTERACTIVE_WORKING_SET)]
     working_set: std::num::NonZeroUsize,
+    /// Искать на этом компьютере файлы модулей дампа `DUMP`, чьих страниц в нём
+    /// нет (можно повторять): по путям, записанным в дампе, и в
+    /// `_NT_SYMBOL_PATH`. Решает тот, кто запускает сервер: у агента такого
+    /// выбора нет. У моста к GUI — меню вкладки дампа.
+    #[arg(long, value_name = "DUMP")]
+    module_files: Vec<std::path::PathBuf>,
 }
 
 /// Стек каждого потока рантайма — рабочих и блокирующих (`spawn_blocking`).
@@ -94,6 +100,7 @@ struct Cli {
 const THREAD_STACK: usize = vect_db::ANALYSIS_STACK;
 
 fn main() -> anyhow::Result<()> {
+    vect_perf::own_libraries_only();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(THREAD_STACK)
@@ -132,6 +139,10 @@ async fn serve() -> anyhow::Result<()> {
 async fn serve_with(cli: Cli) -> anyhow::Result<()> {
     if let Some(done) = keys_and_check(&cli).await {
         return done;
+    }
+    for dump in &cli.module_files {
+        vect_image::allow_module_files(dump)
+            .with_context(|| format!("--module-files {}", dump.display()))?;
     }
     // Один токен на остановку: транспорт SDK (дочерний, в `router`),
     // переписи обычных инструментов (смотрят между функциями) и задачи

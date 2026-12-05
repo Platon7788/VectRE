@@ -58,10 +58,10 @@ fn run(sections: &[MappedSection], entry: u64, seed: &State) -> Result<Observed,
     engine.reg_write(RemuReg::RSP, rsp);
     engine.memory.write(rsp, &RET_ADDR.to_le_bytes()).map_err(|e| e.to_string())?;
     map_bytes(&mut engine, PROVIDER, &provider_page(seed, rsp))?;
-    engine.emu_start(entry, RET_ADDR, 0, FUEL).map_err(|e| e.to_string())?;
-    if engine.reg_read(RemuReg::RIP) != RET_ADDR {
-        return Err("witness exhausted fuel".into());
-    }
+    let stop = engine
+        .emu_start_with_reason(entry, RET_ADDR, 0, FUEL, &mut NoHooks)
+        .map_err(|e| e.to_string())?;
+    returned_at(&engine, stop, entry).map_err(|e| format!("witness {e}"))?;
     if engine.reg_read(RemuReg::RSP) != rsp + 8 {
         return Err("witness returned with an unbalanced stack".into());
     }

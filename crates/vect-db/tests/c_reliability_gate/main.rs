@@ -1,6 +1,8 @@
 //! Original machine code versus compiled emitted C on permanent audit witnesses.
 //! Synthetic PE bytes are self-contained; both /Od and /O2 must agree.
+mod calls;
 mod division_trap;
+mod guard_calls;
 mod indexed_frame;
 mod operations;
 #[path = "../oracle3/mod.rs"]
@@ -9,11 +11,16 @@ mod param_names;
 #[path = "../helpers/pe_fixture.rs"]
 mod pe_fixture;
 mod scalar_fp;
+mod table_dispatch;
 mod wide_return;
+mod x87;
 mod zero_high_division;
 
 use iced_x86::code_asm::*;
-use oracle3::{compile_opt, emit_c_fn_name, find_msvc, load_coff, run_coff, run_pe_function};
+use oracle3::coff::link;
+use oracle3::{
+    CoffImage, compile_opt, emit_c_fn_name, find_msvc, load_coff, run_coff, run_pe_function,
+};
 use vect_db::queries::Function;
 use vect_db::{decompile, open, signature};
 use vect_decomp::{DiagnosticKind, ValueKind};
@@ -57,11 +64,8 @@ fn x86_al_ah_updates_preserve_all_other_eax_bytes() {
             let expected = (input & 0xFFFF0000) | 0x55AA;
             let original = run_pe_function(&pe, ENTRY32, 32, &seed).unwrap();
             assert_eq!(original.0 as u32, expected, "original {input:#x}");
-            // The emitted portable C uses cdecl parameters; map the actual
-            // original input locations rather than guessing positional GPRs.
-            let compiled =
-                oracle3::physical::run_coff_signature(&coff, entry, 32, &seed, &sig.value)
-                    .unwrap_or_else(|e| panic!("{opt} {input:#x}: {e}\n{c}"));
+            let compiled = oracle3::run_coff(&coff, entry, 32, &seed)
+                .unwrap_or_else(|e| panic!("{opt} {input:#x}: {e}\n{c}"));
             assert_eq!(compiled.0 as u32, expected, "{opt} {input:#x}\n{c}");
             assert_eq!(compiled.1, original.1, "{opt} {input:#x}: DATA changed");
         }
@@ -82,9 +86,12 @@ fn machine(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u
     pe_fixture::x64().with_text(assembler.assemble(ENTRY).unwrap()).build()
 }
 
-fn source(pe: &[u8], entries: &[u64]) -> String {
+/// The printed C of each function. Every text is compiled alone, as a reader
+/// compiles it: in one file the callee's definition would declare it for the
+/// caller.
+fn sources(pe: &[u8], entries: &[u64]) -> Vec<String> {
     let (db, img) = open(pe).unwrap();
-    let mut text = String::new();
+    let mut texts = Vec::new();
     for &entry in entries {
         let f = Function::new(&db, entry);
         let s = signature(&db, img, f);
@@ -92,18 +99,25 @@ fn source(pe: &[u8], entries: &[u64]) -> String {
         let c = decompile(&db, img, f);
         assert!(c.done, "C {entry:#x}: {:?}\n{}", c.diagnostics, c.value.text);
         assert!(!c.value.text.contains("__vect_unknown_"), "{}", c.value.text);
-        text.push_str(&c.value.text);
-        text.push('\n');
+        texts.push(c.value.text.clone());
     }
-    text
+    texts
+}
+
+/// Each text an object of its own, linked together.
+fn build(texts: &[String], bits: u32, opt: &str) -> CoffImage {
+    let compile =
+        |c: &String| compile_opt(c, bits, opt).unwrap_or_else(|e| panic!("{opt}: {e}\n{c}"));
+    let objects: Vec<Vec<u8>> = texts.iter().map(compile).collect();
+    let objects: Vec<&[u8]> = objects.iter().map(Vec::as_slice).collect();
+    link(&objects, &|_| None).unwrap_or_else(|e| panic!("{opt}: {e}"))
 }
 
 fn compare(pe: &[u8], entries: &[u64], seeds: &[State], expected: impl Fn(&State) -> u32) {
-    let c = source(pe, entries);
+    let texts = sources(pe, entries);
+    let c = texts.join("\n");
     for opt in ["/Od", "/O2"] {
-        let coff =
-            load_coff(&compile_opt(&c, 64, opt).unwrap_or_else(|e| panic!("{opt}: {e}\n{c}")))
-                .unwrap();
+        let coff = build(&texts, 64, opt);
         let entry = coff.symbol(&emit_c_fn_name(ENTRY)).unwrap();
         for (index, seed) in seeds.iter().enumerate() {
             let original = run_pe_function(pe, ENTRY, 64, seed).unwrap();
@@ -242,7 +256,7 @@ fn predecessor_fifth_argument_reaches_an_actual_compiled_callee() {
     callee.ret().unwrap();
     text.extend(callee.assemble(CALLEE).unwrap());
     let pe = pe_fixture::x64().with_text(text).build();
-    // Both emitted bodies are linked into the same COFF. A constant-return
+    // Both emitted bodies are compiled and linked. A constant-return
     // stub would conceal the wrong argument and is deliberately forbidden.
     compare(&pe, &[CALLEE, ENTRY], &states(), |_| 7);
 }
@@ -259,7 +273,8 @@ fn floating_return_preserves_xmm0_bits_instead_of_rax() {
     let (db, img) = open(&pe).unwrap();
     let sig = signature(&db, img, Function::new(&db, ENTRY));
     assert!(sig.value.ret.is_some_and(|r| r.kind == ValueKind::Float && r.size == 8));
-    let c = source(&pe, &[ENTRY]);
+    let texts = sources(&pe, &[ENTRY]);
+    let c = &texts[0];
     let bits = [
         0,
         (-0.0f64).to_bits(),
@@ -269,8 +284,7 @@ fn floating_return_preserves_xmm0_bits_instead_of_rax() {
         0x7FF8000000001234,
     ];
     for opt in ["/Od", "/O2"] {
-        let coff =
-            load_coff(&compile_opt(&c, 64, opt).unwrap_or_else(|e| panic!("{e}\n{c}"))).unwrap();
+        let coff = build(&texts, 64, opt);
         let entry = coff.symbol(&emit_c_fn_name(ENTRY)).unwrap();
         for input in bits {
             let mut seed = states()[0].clone();
@@ -380,13 +394,12 @@ fn a_vector_copy_prints_as_two_8_byte_copies() {
 fn unsupported_fp_and_cpuid_have_explicit_unknown_boundaries() {
     for name in ["fp", "cpuid", "vector"] {
         let pe = machine(|a| match name {
-            // `sqrtsd`: C's `sqrt` is a library call at /Od, and the emitted
-            // C links no runtime (scalar arithmetic and conversions print:
-            // `scalar_fp`).
+            // An approximation whose digits the processor chooses (scalar
+            // arithmetic and conversions print: `scalar_fp`).
             "fp" => {
-                a.movq(xmm1, rcx)?;
-                a.sqrtsd(xmm0, xmm1)?;
-                a.movq(rax, xmm0)?;
+                a.movd(xmm1, ecx)?;
+                a.rcpss(xmm0, xmm1)?;
+                a.movd(eax, xmm0)?;
                 a.ret()
             }
             "cpuid" => {

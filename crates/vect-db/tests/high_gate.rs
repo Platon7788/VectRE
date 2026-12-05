@@ -11,7 +11,9 @@
 mod common;
 use common::corpus::*;
 
-use vect_analysis::oracle2::{FUEL, in_dead_frame, observable_overlay, seed_machine};
+use vect_analysis::oracle2::{
+    FUEL, in_dead_frame, observable_overlay, seed_machine_with_intrinsics as seed_machine,
+};
 use vect_db::queries::{Function, functions, image_map, vir_low, vir_ssa};
 use vect_db::{Comparison, ImageInput, SsaVerdict, frame, high, signature, ssa_verdict};
 use vect_decomp::{

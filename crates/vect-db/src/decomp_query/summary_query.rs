@@ -2,12 +2,12 @@
 //! вызовов над локальными сводками.
 
 use vect_decomp::signature::{Callee, Summary, compose};
-use vect_decomp::{Budget, Diagnostic, DiagnosticKind, Partial, Profile};
+use vect_decomp::{Diagnostic, DiagnosticKind, Partial};
 use vect_ir::ImageHashMap;
 
 use super::abi_of;
+use super::cycle_cap::{cap_cycle, cycle_capped, mark_capped};
 use super::local::local_summary;
-use super::signature_query::cap_cycle;
 use crate::call_budget::{DEPTH_BAND, SCC_MAX, call_sccs, depth_band};
 use crate::plausibility::excluded_region;
 use crate::queries::{Function, functions};
@@ -66,11 +66,14 @@ pub fn summary<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Parti
     let me = call_sccs(db, img).scc_of(entry);
     let (mut in_big_scc, mut other_band, mut excluded) = (0usize, 0usize, 0usize);
     let mut known: ImageHashMap<u64, &'db Summary> = ImageHashMap::default();
+    let mut capped = false;
     for call in &local.value.calls {
         let Some(target) = call.target else { continue };
         match callee_verdict(db, img, entry, target) {
             Verdict::Known => {
-                known.insert(call.at, &summary(db, img, Function::new(db, target)).value);
+                let s = summary(db, img, Function::new(db, target));
+                capped |= cycle_capped(s);
+                known.insert(call.at, &s.value);
             }
             Verdict::NotFound => {}
             Verdict::Excluded => excluded += 1,
@@ -99,6 +102,10 @@ pub fn summary<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Parti
              (по {DEPTH_BAND}) — по ABI",
             m.depth
         ));
+    }
+    // Composed from a callee the iteration cap left optimistic: so is this.
+    if capped {
+        mark_capped(&mut p, entry);
     }
     if excluded > 0 {
         p.done = false;
@@ -160,7 +167,7 @@ fn summary_initial<'db>(
     Partial::complete(compose(&local.value, &abi_of(db, img), |_| Callee::Optimistic))
 }
 
-/// Шаг неподвижной точки: [`cap_cycle`] с потолком из профиля по умолчанию.
+/// Шаг неподвижной точки: [`cap_cycle`] с потолком базы ([`Db::fixpoint_cap`]).
 fn summary_cycle<'db>(
     db: &'db dyn Db,
     cycle: &salsa::Cycle,
@@ -169,6 +176,5 @@ fn summary_cycle<'db>(
     _img: ImageInput,
     f: Function<'db>,
 ) -> Partial<Summary> {
-    let cap = Budget::deterministic(Profile::Default).iterations;
-    cap_cycle(last, value, cycle.iteration(), cap, f.entry(db))
+    cap_cycle(last, value, cycle.iteration(), db.fixpoint_cap(), f.entry(db))
 }

@@ -3,10 +3,14 @@
 //!
 //! Печатает: найден ли GUI и включён ли его хост MCP, куда подключится
 //! `vectre-mcp --stdio` (к GUI или отдельным сервером), годен ли ключ,
-//! `tools/list` (число инструментов и размер в байтах) и пробный `images`.
-//! Код возврата — 0, если сервер, к которому придёт клиент, ответил на всё.
-//! Без GUI проверяется отдельный сервер этого же бинаря — в процессе, на
-//! свободном порту loopback.
+//! `tools/list` (число инструментов и размер в байтах) и пробные
+//! `server_info` и `images`. Всё это — **обоими путями** протокола
+//! ([`Route`], владелец 2026-12-02): 2026-07-28 без сессий (версия и
+//! возможности клиента в каждом запросе) — так ходят современные клиенты, и
+//! старое рукопожатие `initialize`. Код возврата — 0, если сервер, к
+//! которому придёт клиент, ответил на всё обоими путями; иначе итог
+//! называет отказавший путь. Без GUI проверяется отдельный сервер этого же
+//! бинаря — в процессе, на свободном порту loopback.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -17,14 +21,49 @@ use serde_json::{Value, json};
 
 use crate::discovery::{self, GuiHost};
 
-/// Клиент MCP по сырому HTTP (рукопожатие старого протокола, как у
-/// большинства клиентов): то, что видит агент, без SDK.
+/// Ревизия протокола без сессий, которой говорит путь [`Route::Stateless`].
+pub const STATELESS_PROTOCOL: &str = "2026-07-28";
+
+/// Ревизия старого рукопожатия `initialize` ([`Route::Legacy`]).
+pub const LEGACY_PROTOCOL: &str = "2025-06-18";
+
+/// Путь протокола, которым клиент приходит к серверу.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// 2026-07-28: рукопожатия и сессии нет; `MCP-Protocol-Version` в
+    /// заголовке и `_meta` каждого запроса — версия, возможности и имя
+    /// клиента (SEP-2575).
+    Stateless,
+    /// До 2026-07-28: `initialize` + `notifications/initialized`, сессия
+    /// `Mcp-Session-Id`.
+    Legacy,
+}
+
+impl Route {
+    /// Оба пути, в порядке проверки.
+    pub const ALL: [Self; 2] = [Self::Stateless, Self::Legacy];
+
+    /// Имя пути в выводе `--check`.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stateless => "2026-07-28 stateless",
+            Self::Legacy => "legacy initialize",
+        }
+    }
+}
+
+/// Клиент MCP по сырому HTTP: то, что видит агент, без SDK. Путь — по
+/// конструктору: [`Self::new`] + [`Self::initialize`] — старое
+/// рукопожатие, [`Self::stateless`] — 2026-07-28 без сессий.
 pub struct RawClient {
     http: reqwest::Client,
     url: String,
     token: Option<String>,
     session: Option<String>,
     protocol: Option<String>,
+    /// `_meta` каждого запроса (путь без сессий); `None` — старый путь.
+    meta: Option<Value>,
     next_id: u64,
 }
 
@@ -48,8 +87,25 @@ impl RawClient {
             token: token.map(str::to_owned),
             session: None,
             protocol: None,
+            meta: None,
             next_id: 0,
         }
+    }
+
+    /// Клиент без сессий (2026-07-28): рукопожатия нет, версия протокола —
+    /// в заголовке `MCP-Protocol-Version` каждого запроса и вместе с
+    /// возможностями и именем клиента `name` — в его `_meta` (SEP-2575);
+    /// метод и имя вызываемого — в `Mcp-Method`/`Mcp-Name` (SEP-2243).
+    #[must_use]
+    pub fn stateless(url: &str, token: Option<&str>, name: &str) -> Self {
+        let mut c = Self::new(url, token);
+        c.protocol = Some(STATELESS_PROTOCOL.to_owned());
+        c.meta = Some(json!({
+            "io.modelcontextprotocol/protocolVersion": STATELESS_PROTOCOL,
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": { "name": name, "version": "1" },
+        }));
+        c
     }
 
     /// Сессия, выданная рукопожатием.
@@ -106,7 +162,7 @@ impl RawClient {
         let init = json!({
             "jsonrpc": "2.0", "id": self.next_id, "method": "initialize",
             "params": {
-                "protocolVersion": "2025-06-18",
+                "protocolVersion": LEGACY_PROTOCOL,
                 "capabilities": {},
                 "clientInfo": { "name": name, "version": "1" }
             }
@@ -134,9 +190,26 @@ impl RawClient {
         extra: &[(&str, &str)],
     ) -> Result<Reply, String> {
         self.next_id += 1;
+        let mut params = params;
+        if let (Some(meta), Some(fields)) = (&self.meta, params.as_object_mut()) {
+            fields.insert("_meta".to_owned(), meta.clone());
+        }
+        // 2026-07-28 (SEP-2243): метод — и в заголовке `Mcp-Method`; у
+        // `tools/call` и `prompts/get` имя — в `Mcp-Name` (имена
+        // инструментов — ASCII, Base64-обёртка не нужна).
+        let name = params.get("name").and_then(Value::as_str).map(str::to_owned);
+        let mut headers: Vec<(&str, &str)> = extra.to_vec();
+        if self.meta.is_some() {
+            headers.push(("Mcp-Method", method));
+            if matches!(method, "tools/call" | "prompts/get")
+                && let Some(name) = name.as_deref()
+            {
+                headers.push(("Mcp-Name", name));
+            }
+        }
         let req =
             json!({ "jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params });
-        self.post(&req, extra).await
+        self.post(&req, &headers).await
     }
 
     /// `tools/call`.
@@ -165,15 +238,37 @@ pub struct Checked {
     pub ok: bool,
 }
 
-/// Проверить сервер по `url` с токеном `token`: рукопожатие, `tools/list`,
-/// `server_info`, `images`.
-pub async fn probe(url: &str, token: Option<&str>, out: &mut String) -> bool {
-    let mut c = RawClient::new(url, token);
-    if let Err(e) = c.initialize("vectre-check", &[]).await {
-        let _ = writeln!(out, "  FAIL connect: {e}");
-        return false;
+/// Проверить сервер по `url` с токеном `token` обоими путями ([`Route::ALL`]):
+/// `tools/list`, `server_info`, `images`. Строки вывода — под именем пути;
+/// ответ — пути, которые отказали (пусто — всё прошло).
+pub async fn probe(url: &str, token: Option<&str>, out: &mut String) -> Vec<Route> {
+    let mut failed = Vec::new();
+    for route in Route::ALL {
+        let _ = writeln!(out, "  path {}:", route.label());
+        if !probe_route(route, url, token, out).await {
+            let _ = writeln!(out, "  FAIL path {}", route.label());
+            failed.push(route);
+        }
     }
-    let _ = writeln!(out, "  ok   initialize (session {})", c.session().unwrap_or("-"));
+    failed
+}
+
+/// Один путь [`probe`]: соединиться (`initialize` или ничего), затем те же
+/// три вопроса. Путь без сессий — без сессии и на деле: сервер, выдавший
+/// `Mcp-Session-Id`, отвечает по старому протоколу.
+pub async fn probe_route(route: Route, url: &str, token: Option<&str>, out: &mut String) -> bool {
+    let mut c = match route {
+        Route::Stateless => RawClient::stateless(url, token, "vectre-check"),
+        Route::Legacy => {
+            let mut c = RawClient::new(url, token);
+            if let Err(e) = c.initialize("vectre-check", &[]).await {
+                let _ = writeln!(out, "  FAIL connect: {e}");
+                return false;
+            }
+            let _ = writeln!(out, "  ok   initialize (session {})", c.session().unwrap_or("-"));
+            c
+        }
+    };
     let mut ok = true;
     match c.call("tools/list", json!({}), &[]).await {
         Ok(r) => {
@@ -196,7 +291,9 @@ pub async fn probe(url: &str, token: Option<&str>, out: &mut String) -> bool {
     for tool in ["server_info", "images"] {
         match c.tool(tool, json!({})).await {
             Ok(r) => {
-                let result = r.body.as_ref().map(|b| &b["result"]);
+                let result = r.body.as_ref().map(|b| &b["result"]).filter(|r| r.is_object());
+                // Отказ инструмента — тоже `result`, но с `isError`.
+                let failed = result.is_none_or(|r| r["isError"] == true);
                 let text = result
                     .and_then(|r| r["content"][0]["text"].as_str())
                     .unwrap_or_default()
@@ -204,7 +301,7 @@ pub async fn probe(url: &str, token: Option<&str>, out: &mut String) -> bool {
                     .next()
                     .unwrap_or_default()
                     .to_owned();
-                if result.is_some_and(|r| r.is_object()) {
+                if !failed {
                     let _ = writeln!(out, "  ok   {tool}: {text}");
                 } else {
                     ok = false;
@@ -217,8 +314,34 @@ pub async fn probe(url: &str, token: Option<&str>, out: &mut String) -> bool {
             }
         }
     }
+    if route == Route::Stateless {
+        match c.session() {
+            Some(id) => {
+                ok = false;
+                let _ =
+                    writeln!(out, "  FAIL the server issued a session ({id}) without a handshake");
+            }
+            None if ok => {
+                let _ = writeln!(
+                    out,
+                    "  ok   no handshake, no session (protocol {STATELESS_PROTOCOL} per request)"
+                );
+            }
+            None => {}
+        }
+    }
     c.close().await;
     ok
+}
+
+/// Итог: `CHECK OK` или `CHECK FAILED` с именами отказавших путей.
+#[must_use]
+pub fn verdict(failed: &[Route]) -> String {
+    if failed.is_empty() {
+        return "CHECK OK".to_owned();
+    }
+    let names: Vec<&str> = failed.iter().map(|r| r.label()).collect();
+    format!("CHECK FAILED (path: {})", names.join(", "))
 }
 
 /// `--check`: GUI по файлу `discovery_path`; без GUI — отдельный сервер
@@ -251,7 +374,7 @@ pub async fn run(discovery_path: Option<&Path>) -> Checked {
         }
         None => out.push_str("GUI discovery file: none (no app dir)\n"),
     }
-    let ok = match &gui {
+    let failed = match &gui {
         Some(g) if g.url().is_some() => {
             let url = g.url().unwrap_or_default();
             let _ = writeln!(
@@ -288,25 +411,25 @@ pub async fn run(discovery_path: Option<&Path>) -> Checked {
             if names.is_empty() { "none".to_owned() } else { names.join(", ") }
         );
     }
-    let _ = writeln!(out, "{}", if ok { "CHECK OK" } else { "CHECK FAILED" });
-    Checked { text: out, ok }
+    let _ = writeln!(out, "{}", verdict(&failed));
+    Checked { text: out, ok: failed.is_empty() }
 }
 
 /// Отдельный сервер этого бинаря в процессе, на свободном порту, без
 /// двери (только loopback, только на время проверки).
-async fn self_probe(out: &mut String) -> bool {
+async fn self_probe(out: &mut String) -> Vec<Route> {
     let ws = Arc::new(crate::Workspace::new());
     let server = crate::VectServer::new(ws);
     let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
         out.push_str("  FAIL cannot bind a loopback port\n");
-        return false;
+        return Route::ALL.to_vec();
     };
-    let Ok(addr) = listener.local_addr() else { return false };
+    let Ok(addr) = listener.local_addr() else { return Route::ALL.to_vec() };
     let app = crate::router(server, crate::HttpConfig { port: addr.port(), ..Default::default() });
     let serving = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    let ok = probe(&format!("http://{addr}/mcp"), None, out).await;
+    let failed = probe(&format!("http://{addr}/mcp"), None, out).await;
     serving.abort();
-    ok
+    failed
 }

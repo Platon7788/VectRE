@@ -93,6 +93,44 @@ pub(super) fn from_callees(
     Ok(())
 }
 
+/// x86: the registers whose entry values reach `this` of a callee that is a
+/// `__thiscall` for sure ([`Flow::entry_reaches`] in its two forms) — the
+/// function takes them as surely as one it reads itself, whatever
+/// convention its own reads would choose: a function handing its untouched
+/// `ecx` to a `__thiscall` callee as `this` is a `__thiscall` itself. Only
+/// such a callee: a register another callee only reads (`__chkstk` using
+/// `ecx` as scratch) is no parameter it hands on.
+pub(super) fn callee_regs(
+    ssa: &SsaFunc,
+    callees: &[(u64, &Signature)],
+    call_ops: &ImageHashMap<u64, (usize, usize)>,
+    flow: &Flow,
+) -> ImageHashSet<Varnode> {
+    let mut out = ImageHashSet::default();
+    for &(at, sig) in callees {
+        if sig.convention != Convention::Thiscall
+            || sig.convention_confidence != Confidence::Confirmed
+        {
+            continue;
+        }
+        let Some(&(block, index)) = call_ops.get(&at) else { continue };
+        for p in sig.params.iter().filter(|p| p.confidence == Confidence::Confirmed) {
+            let ParamLoc::Reg(r) = p.loc else { continue };
+            let versions = reaching(ssa, flow.calls, flow.entries, block, index, r);
+            if versions.is_empty() {
+                if flow.reach.at(ssa, block, index, r).is_some() {
+                    out.insert(r);
+                }
+                continue;
+            }
+            for v in versions {
+                out.extend(entry_slots_through(&flow.phis, flow.entry_slot, v));
+            }
+        }
+    }
+    out
+}
+
 /// Evidence from each tail jump's stack parameters. At a tail jump with the
 /// SP at its entry value (`Rel::Known(0)`) the target reads its stack
 /// parameters at this function's own incoming offsets: a parameter there is
@@ -149,11 +187,21 @@ pub(super) fn add(
     evidence: &mut Evidence,
 ) {
     let unread = unread_registers(ssa, frame, abi, callees, used, va, flow);
+    let words = super::unread_stack::unread_stack_words(ssa, frame, abi, va);
     // x86: регистры вызывающего — свидетельство только у fastcall/thiscall
     // (и только свои регистры соглашения), стековые позиции идут после них.
     let regs = if abi.bits == 32 { abi.reg_args(convention).len() } else { 0 };
+    // A stack word the function provably never reads ([`super::unread_stack`]).
+    let unread_word = |position: usize| {
+        words
+            .as_ref()
+            .is_some_and(|unread| abi.stack_arg_offset(convention, position).is_some_and(unread))
+    };
     for c in callers {
         for &(index, kind) in c.placed.iter().filter(|&&p| !unread.contains(&p)) {
+            if unread_word(index + regs) {
+                continue;
+            }
             evidence.add(index + regs, kind, Confidence::Hypothesis);
         }
         for &(index, kind) in c.placed_regs.iter().filter(|&&(i, _)| i < regs) {

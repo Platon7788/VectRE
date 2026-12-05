@@ -47,6 +47,7 @@ use std::path::{Path, PathBuf};
 use egui::Pos2;
 use egui_vtable::TableState;
 use egui_vtree::{NodeId, TreeArena, TreeState};
+use vect_perf::chosen_paths::ChosenPaths;
 
 pub(crate) use confirm_dialog::show_confirm;
 pub(crate) use exec::{Claim, HUB_TAG, is_hub_tag};
@@ -196,6 +197,8 @@ pub struct ProjectModalState {
     peeks_gen: u64,
     plan: Plan,
     registry: FreeRegistry,
+    /// Пути, которые выбрал сам пользователь.
+    chosen: ChosenPaths,
     prober: Prober,
     /// Известные проекты этого кадра (текущий, недавние, каталог).
     projects: Vec<PathBuf>,
@@ -269,6 +272,7 @@ impl ProjectModalState {
             peeks_gen: 0,
             plan: Plan::default(),
             registry: FreeRegistry::load(path),
+            chosen: ChosenPaths::default(),
             prober: Prober::default(),
             projects: Vec::new(),
             filter: String::new(),
@@ -305,7 +309,10 @@ impl ProjectModalState {
     /// Реестр рядом с `VectRE.app` (в тестах — без диска).
     #[must_use]
     pub fn for_app() -> Self {
-        Self::with_registry(if cfg!(test) { None } else { FreeRegistry::default_path() })
+        if cfg!(test) {
+            return Self::default();
+        }
+        Self { chosen: ChosenPaths::of_user(), ..Self::with_registry(FreeRegistry::default_path()) }
     }
 
     /// Список образов проектов изменился — перечитать при показе.
@@ -392,6 +399,17 @@ impl ProjectModalState {
     /// Файлы, брошенные из проводника, пока хаб открыт.
     pub fn drop_files(&mut self, paths: Vec<PathBuf>) {
         self.os_drops.extend(paths);
+    }
+
+    /// Пользователь выбрал этот путь (диалог, перетаскивание, ответ на вопрос).
+    pub fn choose(&mut self, path: &Path) {
+        self.chosen.remember(path);
+    }
+
+    /// Пользователь на этой машине уже выбирал этот путь.
+    #[must_use]
+    pub fn is_chosen(&self, path: &Path) -> bool {
+        self.chosen.contains(path)
     }
 
     /// Семпл открыт без проекта — он свободный.

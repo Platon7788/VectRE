@@ -723,3 +723,23 @@ async fn gui_view_commands_check_the_image_and_the_tab() {
     );
     assert_eq!(e, "no such image: img1 (closed in the GUI)");
 }
+
+/// GUI отказал — файл разбирается ещё раз ради текста отказа: по проверенному
+/// пути, а не по тексту агента. Их различает регистр букв.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_refusal_the_checked_path_is_read_not_the_agents_text() {
+    let dir = std::env::temp_dir().join(format!("vect-mcp-refused-{}", std::process::id()));
+    let folder = dir.join("dump");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("dump_manifest.json"), b"not json").unwrap();
+    let real = vect_project::canonical_path(&folder).unwrap().display().to_string();
+    let asked = format!("{}DUMP", real.strip_suffix("dump").unwrap());
+    let (live, _, _) = gui_host().await;
+    let refused = try_call(&live, "open", json!({ "path": asked })).await;
+    let refused = match refused {
+        Ok(r) => text(&r),
+        Err(e) => e.to_string(),
+    };
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(refused.contains(&asked) && refused.contains(&real), "{refused}");
+}

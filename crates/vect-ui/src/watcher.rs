@@ -18,12 +18,14 @@
 //! FS: тайминги notify нестабильны, а нам важен именно debounce-
 //! контракт: «один fire на burst с интервалом < `DEBOUNCE`».
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use vect_mcp::folder_watch::{folder_watcher, same_name};
 
 /// Сколько тишины считать «MCP закончил писать». 500 мс — достаточно
 /// для fsync + rename на всех платформах, не медлит с реакцией: типовой
@@ -75,29 +77,30 @@ impl ProjectWatcher {
         let target = path.clone();
         let (raw_tx, raw_rx) = mpsc::channel::<()>();
 
-        // notify → raw_tx. Фильтруем events: (а) путь тот же, (б) kind
+        // notify → raw_tx. Фильтруем events: (а) имя то же (к диску за ним не
+        // ходим: рядом мог появиться и чужой файл-ссылка), (б) kind
         // относится к записи (Modify / Create / Remove — rename рвёт
         // старый inode, новый создаётся под тем же именем). Access
         // (read-only touch) не триггерит reload.
-        let event_target = target.clone();
-        let mut watcher =
-            notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-                let Ok(event) = res else {
-                    return;
-                };
-                if !matches!(
-                    event.kind,
-                    EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
-                ) {
-                    return;
-                }
-                if !event.paths.iter().any(|p| paths_equal(p, &event_target)) {
-                    return;
-                }
-                // Ошибка `SendError` — debouncer уже сдох (Watcher
-                // дропнут); нам нечего с этим делать в notify-callback'е.
-                let _ = raw_tx.send(());
-            })?;
+        let names = names_of(&target);
+        let mut watcher = folder_watcher(move |res: notify::Result<notify::Event>| {
+            let Ok(event) = res else {
+                return;
+            };
+            if !matches!(
+                event.kind,
+                EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+            ) {
+                return;
+            }
+            let ours = |name: &OsStr| names.iter().any(|n| same_name(n, name));
+            if !event.paths.iter().filter_map(|p| p.file_name()).any(ours) {
+                return;
+            }
+            // Ошибка `SendError` — debouncer уже сдох (Watcher
+            // дропнут); нам нечего с этим делать в notify-callback'е.
+            let _ = raw_tx.send(());
+        })?;
 
         // Слушаем **каталог**, не файл — atomic-rename меняет inode
         // (см. док модуля).
@@ -167,20 +170,14 @@ fn debounce_next_capped(rx: &mpsc::Receiver<()>, debounce: Duration, max_delay: 
     }
 }
 
-/// Path-equality с попыткой канонизации: notify на Windows часто
-/// отдаёт `\\?\`-префиксные пути, а `App` держит короткие. Если
-/// canonicalize не удаётся (файл только что удалён atomic-rename'ом) —
-/// сравниваем как есть.
-fn paths_equal(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    let ca = std::fs::canonicalize(a).ok();
-    let cb = std::fs::canonicalize(b).ok();
-    match (ca, cb) {
-        (Some(x), Some(y)) => x == y,
-        _ => a == b,
-    }
+/// Имена, под которыми о файле сообщает его каталог: данное и настоящее
+/// (`PROJEC~1.VEC` — то же, что `project.vectre`).
+fn names_of(path: &Path) -> Vec<OsString> {
+    let real = std::fs::canonicalize(path).ok();
+    [Some(path), real.as_deref()]
+        .into_iter()
+        .filter_map(|p| p?.file_name().map(OsStr::to_os_string))
+        .collect()
 }
 
 #[cfg(test)]
@@ -303,5 +300,36 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         let n = count.load(Ordering::Relaxed);
         assert!((1..=3).contains(&n), "fires collapsed by debounce, got {n}");
+    }
+
+    /// Рядом с открытым проектом появилась ссылка: событие о ней — не о проекте,
+    /// и куда она ведёт, никто не спрашивает.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_that_appears_beside_the_project_is_not_followed() {
+        let dir = vect_perf::app_dir::for_tests();
+        let (project, link) = (dir.join("p.vectre"), dir.join("link"));
+        std::fs::write(&project, b"init").unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let fired = Arc::clone(&count);
+        let debounce = Duration::from_millis(30);
+        let watcher = ProjectWatcher::start_with_debounce(project.clone(), debounce, move || {
+            fired.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        if crate::odd_link::odd_link(&project, &link) {
+            std::fs::rename(&link, dir.join("renamed")).unwrap();
+            thread::sleep(Duration::from_millis(500));
+            assert_eq!(count.load(Ordering::Relaxed), 0, "the link was followed to the project");
+        }
+        std::fs::write(&project, b"changed").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while count.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "a write into the project is seen");
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

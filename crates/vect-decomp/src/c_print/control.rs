@@ -8,6 +8,9 @@ pub(super) fn emit_return(
     indent: u32,
     val: Option<ExprId>,
 ) {
+    if return_assigned(p, high, id) {
+        return;
+    }
     p.indent(indent);
     let line = p.line;
     let col_start = p.col;
@@ -16,22 +19,31 @@ pub(super) fn emit_return(
     let block = p.ret_blocks.get(&id).copied().or(p.cur_leaf);
     if let Some(v) = block.and_then(|b| p.returns.get(&b)).copied() {
         p.write(" ");
-        let float_bits = match p.ret_ty.as_deref() {
-            Some("float") => Some("__vect_bits_f32("),
-            Some("double") => Some("__vect_bits_f64("),
+        let returned = match p.ret_ty.as_deref() {
+            Some("float") => Some(4),
+            Some("double") => Some(8),
             _ => None,
         };
-        if let Some(helper) = float_bits {
-            p.write(helper);
-        }
         // A returned stack address: its assignment is not printed, the
         // value is `&слот` ([`FrameUse::find`] counts it taken).
-        if let Some(k) = var_stack_offset(high, v, &p.abi, 0) {
-            emit_stack_address(p, k);
-        } else {
-            p.write(&var_c_name(&high.vars[v.index()]));
+        let name = var_c_name(&high.vars[v.index()]);
+        let stack = var_stack_offset(high, v, &p.abi, 0);
+        let float = p.floats.get(&name).copied().filter(|_| stack.is_none());
+        let helper = returned.filter(|w| float != Some(*w));
+        if let Some(width) = helper {
+            p.write(&format!("__vect_bits_f{}(", width * 8));
         }
-        if float_bits.is_some() {
+        if let Some(k) = stack {
+            emit_stack_address(p, k);
+        } else if returned.is_some() && helper.is_none() {
+            p.write(&name);
+        } else {
+            let param = declared_param(p, high, v);
+            if !emit_struct_param(p, &name, param) && !fp::emit_name_bits(p, &name) {
+                p.write(&name);
+            }
+        }
+        if helper.is_some() {
             p.write(")");
         }
     } else if p.ret_ty.is_none() {
@@ -48,17 +60,10 @@ pub(super) fn emit_return(
         });
     } else if let Some(e) = val {
         p.write(" ");
-        let float_bits = match p.ret_ty.as_deref() {
-            Some("float") => Some("__vect_bits_f32("),
-            Some("double") => Some("__vect_bits_f64("),
-            _ => None,
-        };
-        if let Some(helper) = float_bits {
-            p.write(helper);
-        }
-        emit_top(p, high, e);
-        if float_bits.is_some() {
-            p.write(")");
+        match p.ret_ty.as_deref() {
+            Some("float") => fp::emit_arg(p, high, e, 4),
+            Some("double") => fp::emit_arg(p, high, e, 8),
+            _ => emit_top(p, high, e),
         }
     }
     p.write(";");
@@ -66,13 +71,40 @@ pub(super) fn emit_return(
     p.write("\n");
 }
 
+/// A `void` function ends without `return;`, unless a label needs a statement.
+pub(super) fn drop_last_return(p: &mut Printer) {
+    const RETURN: &str = "    return;\n";
+    let Some(before) = p.text.strip_suffix(RETURN).filter(|_| !p.truncated) else { return };
+    if !(before.ends_with(";\n") || before.ends_with("    }\n")) {
+        return;
+    }
+    p.text.truncate(before.len());
+    p.line -= 1;
+    let line = p.line;
+    p.spans.retain(|s| s.line < line);
+}
+
+/// `v = x;` just before `return v;` is `return x;` when `v` has the type the
+/// function returns.
+fn return_assigned(p: &mut Printer, high: &HighFunc, id: RegionId) -> bool {
+    let block = p.ret_blocks.get(&id).copied().or(p.cur_leaf);
+    let returned = block.and_then(|b| p.returns.get(&b)).copied();
+    let (Some(v), Some((dst, start, end))) = (returned, p.last_assign.take()) else { return false };
+    if v != dst || end != p.text.len() || var_stack_offset(high, v, &p.abi, 0).is_some() {
+        return false;
+    }
+    let var = &high.vars[v.index()];
+    let name = var_c_name(var);
+    let ty = fp::type_of(p, &name).map_or_else(|| c_type(var.hint, &p.abi), str::to_owned);
+    if p.ret_ty.as_ref() != Some(&ty) || matches!(var.origin, VarOrigin::Param { .. }) {
+        return false;
+    }
+    p.replace_at(start, &format!("{name} = "), "return ")
+}
+
 pub(super) fn emit_jump(p: &mut Printer, high: &HighFunc, indent: u32, target: ExprId) {
     // A tail call printed its own `return f(args);` ([`CallTarget::Tail`]).
-    if p.cur_leaf.and_then(|b| high.block(b)).is_some_and(|b| {
-        b.stmts.iter().any(|s| {
-            matches!(s, Stmt::Call { target: CallTarget::Tail(_) | CallTarget::TailInd(_), .. })
-        })
-    }) {
+    if p.cur_leaf.and_then(|b| high.block(b)).is_some_and(ends_in_tail_call) {
         return;
     }
     // Косвенный переход без собранного `switch` — не `return` своего
@@ -88,6 +120,10 @@ pub(super) fn emit_jump(p: &mut Printer, high: &HighFunc, indent: u32, target: E
             addr,
             message: if p.tail_jumps.contains(&target) {
                 "печать C: хвостовой вызов — ABI/аргументы цели не восстановлены".into()
+            } else if let Some(to) = tail_target(high, target) {
+                // T1: a constant outside every block of the function is a
+                // tail jump; what C lacks is the target's parameters.
+                format!("C emission: tail jump to {to:#x}: its parameters are unknown")
             } else {
                 "печать C: машинная цель перехода не сопоставлена с меткой C".into()
             },
@@ -98,21 +134,13 @@ pub(super) fn emit_jump(p: &mut Printer, high: &HighFunc, indent: u32, target: E
     let col_start = p.col;
     if p.tail_jumps.contains(&target) {
         p.write("/* tail ABI arguments unresolved */ ");
-        let ret_ty = p.ret_ty.clone();
-        if ret_ty.is_some() {
+        if p.ret_ty.is_some() {
             p.write("return ");
         }
-        match p.import_name(high, target) {
-            Some((slot, name)) => p.write_symbol(name, Symbol::Import(slot)),
-            None => {
-                let ty = ret_ty.as_deref().unwrap_or("void");
-                p.write(&format!("(({ty} (*)())("));
-                emit_expr(p, high, target);
-                p.write("))");
-            }
-        }
-        p.write("();");
-        if ret_ty.is_none() {
+        let target = CallTarget::TailInd(target);
+        callees::emit(p, high, callees::Call { target: &target, args: &[], ret: None, addr });
+        p.write(";");
+        if p.ret_ty.is_none() {
             p.write(" return;");
         }
     } else {
@@ -122,6 +150,11 @@ pub(super) fn emit_jump(p: &mut Printer, high: &HighFunc, indent: u32, target: E
     }
     p.push_span(line, col_start, Vec::new(), Some(target));
     p.write("\n");
+}
+
+/// The block makes the tail call its jump stands for.
+pub(super) fn ends_in_tail_call(block: &HighBlock) -> bool {
+    block.stmts.iter().any(|s| matches!(s, Stmt::Call { target, .. } if target.is_tail()))
 }
 
 pub(super) fn declare_unknown_return(
@@ -203,4 +236,11 @@ pub(super) fn needs_transfer(high: &HighFunc, st: &Structured, tails: &HashSet<E
         }
         _ => false,
     })
+}
+
+/// The constant `target` of a jump when no block of `high` holds it: the
+/// jump leaves the function (a tail jump).
+fn tail_target(high: &HighFunc, target: ExprId) -> Option<u64> {
+    let ExprKind::Const { value, .. } = *high.expr(target) else { return None };
+    (!high.blocks.iter().any(|b| b.start <= value && value < b.end)).then_some(value)
 }

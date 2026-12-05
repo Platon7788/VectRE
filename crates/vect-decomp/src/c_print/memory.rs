@@ -171,7 +171,6 @@ pub(super) fn declare_helpers(p: &mut Printer, sig: &Signature) {
     if p.frame.memory.areas.is_empty() {
         return;
     }
-    p.write("#include <string.h>\n");
     let mut sizes: BTreeSet<u16> = p
         .frame
         .memory
@@ -187,13 +186,19 @@ pub(super) fn declare_helpers(p: &mut Printer, sig: &Signature) {
             sizes.insert(param.size);
         }
     }
-    for size in sizes.iter().copied().filter(|s| matches!(s, 1 | 2 | 4 | 8)) {
-        let ty = int_name(false, size);
+    callees::declare_library(p, "memcpy");
+    if sizes.contains(&16) {
+        callees::declare_library(p, "memset");
+    }
+    let integers = [1, 2, 4, 8].map(|n| (n, String::new(), int_name(false, n)));
+    let floats = [(4, "float"), (8, "double")].map(|(n, ty)| (n, "f".to_owned(), ty));
+    for (size, f, ty) in integers.into_iter().chain(floats).filter(|(n, ..)| sizes.contains(n)) {
+        let guard = f.to_uppercase();
         p.write(&format!(
-            "#ifndef __VECT_FRAME_ACCESS_{size}\n#define __VECT_FRAME_ACCESS_{size}\n\
-             static {ty} __vect_frame_load{size}(const uint8_t *b, uintptr_t o) {{\n    \
+            "#ifndef __VECT_FRAME_ACCESS_{guard}{size}\n#define __VECT_FRAME_ACCESS_{guard}{size}\n\
+             static {ty} __vect_frame_load{f}{size}(const uint8_t *b, uintptr_t o) {{\n    \
              {ty} v; memcpy(&v, b + o, {size}); return v;\n}}\n\
-             static void __vect_frame_store{size}(uint8_t *b, uintptr_t o, {ty} v) {{\n    \
+             static void __vect_frame_store{f}{size}(uint8_t *b, uintptr_t o, {ty} v) {{\n    \
              memcpy(b + o, &v, {size});\n}}\n#endif\n"
         ));
     }
@@ -273,7 +278,12 @@ pub(super) fn initializers(p: &mut Printer, sig: &Signature) {
             && let Some((area, displacement)) = p.frame.memory.at(offset, size)
         {
             let name = area.name();
-            p.write(&format!("    __vect_frame_store{size}({name}, {displacement}, {value});\n"));
+            p.write(&format!("    __vect_frame_store{size}({name}, {displacement}, "));
+            let param = stack_param_at(offset, sig).map(|q| q.index).filter(|_| offset != 0);
+            if !emit_struct_param(p, &value, param) && !fp::emit_name_bits(p, &value) {
+                p.write(&value);
+            }
+            p.write(");\n");
         }
     }
 }
@@ -291,6 +301,14 @@ pub(super) fn emit_load(p: &mut Printer, offset: i64, size: u16) -> bool {
     } else {
         p.write(&format!("__vect_frame_load{size}({name}, {displacement})"));
     }
+    true
+}
+
+/// [`emit_load`] of a floating value.
+pub(super) fn emit_float_load(p: &mut Printer, offset: i64, size: u16) -> bool {
+    let Some((area, displacement)) = p.frame.memory.at(offset, size) else { return false };
+    let name = area.name();
+    p.write(&format!("__vect_frame_loadf{size}({name}, {displacement})"));
     true
 }
 
@@ -325,6 +343,10 @@ pub(super) fn emit_store(
         });
         p.write(&format!("__vect_unknown_frame_store{size}({name}, {displacement}, "));
         emit_expr(p, high, val);
+        p.write(")");
+    } else if fp::is_value(p, high, val, size) {
+        p.write(&format!("__vect_frame_storef{size}({name}, {displacement}, "));
+        fp::emit_moved(p, high, val, size);
         p.write(")");
     } else {
         p.write(&format!("__vect_frame_store{size}({name}, {displacement}, "));

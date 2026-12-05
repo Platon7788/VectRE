@@ -233,7 +233,7 @@ fn for_step_and_comments() {
     for (v1; (v1 < a0); v2) {
         v2 = (v1 + 1);
     }
-    /* tail ABI arguments unresolved */ return ((uint32_t (*)())(v1))();
+    /* tail ABI arguments unresolved */ return ((uint32_t (*)(void))v1)();
 }
 ";
     assert!(names(t).is_empty());
@@ -443,4 +443,17 @@ fn a_float_parameter_assigned_after_its_entry_bits_is_reported() {
         "    uint64_t v3;\n    uint64_t a2 = __vect_f64_to_bits(a2_f);\n    a2 = v3;\n",
     );
     assert!(parameter_writes(&local).unwrap().is_empty());
+}
+
+/// A frame of 30 KB whose address thousands of calls are given
+/// (`Engine.dll` 0x20705690: 39 s).
+#[test]
+fn a_call_defines_a_large_array_at_once() {
+    let call = "    f((uint32_t)&__vect_frame_s_m30000[8] /* may be written by callee */);\n";
+    let array = "    uint8_t __vect_frame_s_m30000[30000]; /* frame top: 0 */\n";
+    let load = "    h(__vect_frame_load4(__vect_frame_s_m30000, 6));\n";
+    let text = format!("void g() {{\n{array}{}{load}}}\n", call.repeat(8000));
+    let started = std::time::Instant::now();
+    assert_eq!(names(&text), ["__vect_frame_s_m30000[6]", "__vect_frame_s_m30000[7]"]);
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
 }

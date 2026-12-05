@@ -55,8 +55,8 @@ ignore = true
 # записи без совпадения (unmatched skip), и её надо убрать.
 multiple-versions = "deny"
 skip = [
-    # winit 0.30.13 (egui-winit 0.36): windows-sys 0.52; smol_str 0.2.
-    { crate = "windows-sys@0.52.0", reason = "winit 0.30.13 (egui-winit 0.36)" },
+    # winit 0.30.13 (egui-winit 0.38, egui-host): windows-sys 0.52; smol_str 0.2.
+    { crate = "windows-sys@0.52.0", reason = "winit 0.30.13 (egui-winit 0.38)" },
     { crate = "smol_str@0.2.2", reason = "winit 0.30.13" },
     # rustc-hash 1 ← naga 30; hashbrown 0.16 ← gpu-allocator 0.28 (wgpu-hal);
     # hashbrown 0.15 + foldhash 0.1 + thiserror 1 ← egg 0.11 (vect-decomp).
@@ -68,8 +68,8 @@ skip = [
     { crate = "thiserror-impl@1.0.69", reason = "thiserror 1 (egg 0.11)" },
     # bitflags 1 ← symphonia 0.5 (звук).
     { crate = "bitflags@1.3.2", reason = "symphonia 0.5" },
-    # miniz_oxide 0.8 ← png 0.18 (glifo ← vello_cpu ← epaint 0.37).
-    { crate = "miniz_oxide@0.8.9", reason = "png 0.18 via epaint 0.37" },
+    # miniz_oxide 0.8 ← png 0.18 (glifo ← vello_cpu ← epaint 0.38).
+    { crate = "miniz_oxide@0.8.9", reason = "png 0.18 via epaint 0.38" },
     # object 0.40 ← addr2line 0.27 (useful-lib prof-symbols → egui-prof);
     # rdex и наш граф на 0.41.
     { crate = "object@0.40.0", reason = "addr2line 0.27 (prof-symbols)" },
@@ -80,10 +80,10 @@ skip = [
     # pdb2 0.10 ← pdb-addr2line 0.12.1 (последняя) ← prof-symbols;
     # vect-symbols на 0.11. https://github.com/mstange/pdb-addr2line
     { crate = "pdb2@0.10.2", reason = "pdb-addr2line 0.12.1 (prof-symbols), https://github.com/mstange/pdb-addr2line" },
-    # parking_lot 0.12 ← epaint 0.37 и wgpu 30 (последние); salsa 0.28.6 на 0.13.
-    { crate = "parking_lot@0.12.5", reason = "epaint 0.37, wgpu 30" },
-    { crate = "parking_lot_core@0.9.12", reason = "parking_lot 0.12 (epaint 0.37, wgpu 30)" },
-    { crate = "lock_api@0.4.14", reason = "parking_lot 0.12 (epaint 0.37, wgpu 30)" },
+    # parking_lot 0.12 ← epaint 0.38 и wgpu 30 (последние); salsa 0.28.7 на 0.13.
+    { crate = "parking_lot@0.12.5", reason = "epaint 0.38, wgpu 30" },
+    { crate = "parking_lot_core@0.9.12", reason = "parking_lot 0.12 (epaint 0.38, wgpu 30)" },
+    { crate = "lock_api@0.4.14", reason = "parking_lot 0.12 (epaint 0.38, wgpu 30)" },
     # scroll 0.12 ← pdb2 0.10.2 (vect-symbols); minidump на 0.13.
     { crate = "scroll@0.12.0", reason = "pdb2 0.10.2" },
     # syn 2 — большая часть proc-macro апстрима; syn 3 — rmcp/async-trait.

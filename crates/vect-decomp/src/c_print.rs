@@ -27,13 +27,16 @@ use vect_types::{Field, Prototype, Type, TypeId, TypeStore};
 use crate::abi::Abi;
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::high::{
-    AliasClass, CallTarget, ExprId, ExprKind, HighFunc, Stmt, TypeHint, Var, VarId, VarOrigin,
+    AliasClass, CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, Var, VarId,
+    VarOrigin,
 };
 use crate::out_of_ssa;
 use crate::signature::{Signature, ValueKind};
 use crate::structure::{Region, RegionId, Structured, SwitchArm};
 
+mod callees;
 mod control;
+mod convention;
 mod ctype;
 mod data_names;
 mod emit;
@@ -41,7 +44,10 @@ use ctype::{CTy, Shape, UNKNOWN};
 use emit::*;
 mod dead;
 mod defined;
+mod dispatch;
 mod environment;
+mod exception;
+pub use exception::{CBookkeeping, CBookkeepingAccess, CCatch, CExceptionNotes, CTryBlock};
 mod expr;
 mod fp;
 use expr::*;
@@ -55,6 +61,7 @@ mod identities;
 mod import_targets;
 mod lanes;
 mod liveness;
+mod loops;
 mod memory;
 mod param_copies;
 mod param_proof;
@@ -67,11 +74,15 @@ mod switch;
 mod traps;
 mod type_layout;
 mod types;
+mod unused;
 mod wide_return;
 mod zero16;
 use switch::emit_switch;
 pub use types::types_for_func;
-use types::{bind_params, emit_struct_defs, struct_ptr_ty, try_emit_typed_mem};
+use types::{
+    Access, bind_params, declared_param, emit_struct_defs, emit_struct_param, struct_ptr_ty,
+    try_emit_typed_mem,
+};
 
 /// Покрытие фрагмента напечатанного C: строка и колонки в байтах UTF-8.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -166,7 +177,7 @@ pub const MAX_C_BYTES: usize = 4 << 20;
 /// `imports` — адрес ячейки IAT → имя импорта (DEC-4): косвенный вызов,
 /// цель которого — чтение указательной ширины по константному адресу из
 /// этой карты (прямо или через переменную с единственным определением),
-/// печатается именем, `CreateFileW(…)`, а не `((void (*)())(v8))(…)`.
+/// печатается именем, `CreateFileW(…)`, а не `((void (*)(uint64_t))v8)(…)`.
 /// Само чтение (`v8 = *(uint64_t *)(slot);`) остаётся как было.
 ///
 /// Текст не длиннее [`MAX_C_BYTES`] — см. [`emit_c_capped`].
@@ -200,7 +211,7 @@ pub fn emit_c_capped(
     imports: Option<&BTreeMap<u64, String>>,
     max_bytes: usize,
 ) -> Decompiled {
-    emit_c_impl(high, st, sig, addr, bits, types, names, imports, None, max_bytes)
+    emit_c_impl(high, st, sig, addr, bits, types, names, imports, None, None, max_bytes)
 }
 
 /// [`emit_c_named`] и имена данных образа ([`crate::DataSym`]): строки и
@@ -217,7 +228,25 @@ pub fn emit_c_full(
     imports: Option<&BTreeMap<u64, String>>,
     data: Option<&crate::DataNames>,
 ) -> Decompiled {
-    emit_c_impl(high, st, sig, addr, bits, types, names, imports, data, MAX_C_BYTES)
+    emit_c_with_exception_notes(high, st, sig, addr, bits, types, names, imports, data, None)
+}
+
+/// Like [emit_c_full] with observed exception notes inside the same byte
+/// limit and line/column accounting as the C text.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_c_with_exception_notes(
+    high: &HighFunc,
+    st: &Structured,
+    sig: &Signature,
+    addr: u64,
+    bits: u32,
+    types: Option<&TypeStore>,
+    names: Option<&dyn crate::NameLookup>,
+    imports: Option<&BTreeMap<u64, String>>,
+    data: Option<&crate::DataNames>,
+    notes: Option<&CExceptionNotes>,
+) -> Decompiled {
+    emit_c_impl(high, st, sig, addr, bits, types, names, imports, data, notes, MAX_C_BYTES)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -231,6 +260,7 @@ fn emit_c_impl(
     names: Option<&dyn crate::NameLookup>,
     imports: Option<&BTreeMap<u64, String>>,
     data: Option<&crate::DataNames>,
+    exception_notes: Option<&CExceptionNotes>,
     max_bytes: usize,
 ) -> Decompiled {
     let abi = Abi::for_bits(bits);
@@ -242,6 +272,9 @@ fn emit_c_impl(
     let (mut lowered, wide_ret) = lanes::lower(high, st, sig, &abi, addr);
     return_bits::project(&mut lowered.high, &lowered.returns, sig, st);
     return_bits::store_slice::fold(&mut lowered.high, st, &lowered.returns, &lowered.prologue);
+    if let Some(notes) = exception_notes {
+        exception::projection::project(&mut lowered, st, notes);
+    }
     let high = &lowered.high;
     let mut p = Printer::new(abi, types, names);
     p.cap = max_bytes;
@@ -257,8 +290,8 @@ fn emit_c_impl(
         p.single_defs = single_defs(high);
     }
     p.write(crate::c_preamble::preamble(high, bits));
-    if sig.ret.is_some_and(|r| r.kind == ValueKind::Float) {
-        p.write("#include <string.h>\n");
+    if let Some(notes) = exception_notes {
+        exception::emit(&mut p, notes, addr);
     }
     if let Some(data) = data.filter(|d| !d.is_empty()) {
         p.data = Some(data);
@@ -337,10 +370,16 @@ fn emit_c_impl(
         p.used_vars.remove(v);
     }
     environment::declare(&mut p, high);
+    fp::types::find(&mut p, high, st, sig, &lowered.prologue);
     semantic::declare(&mut p, high, st, sig);
     memory::declare_helpers(&mut p, sig);
+    fp::declare(&mut p, high, sig);
+    callees::declare(&mut p, high, st, sig);
+    let body = p.text.len();
     emit_header(&mut p, high, sig, addr);
+    let locals = p.text.len();
     emit_locals(&mut p, high);
+    let locals = locals..p.text.len();
     emit_frame_slots(&mut p, high, sig);
     memory::initializers(&mut p, sig);
     for s in &lowered.prologue {
@@ -349,9 +388,11 @@ fn emit_c_impl(
         }
     }
     emit_region(&mut p, high, st, root, 1);
+    control::drop_last_return(&mut p);
     p.write("}\n");
     defined::check(&mut p, high);
     defined::check_parameter_writes(&mut p);
+    unused::remove(&mut p, body, locals);
     p.finish()
 }
 
@@ -512,11 +553,19 @@ struct Printer<'a> {
     /// Тип возврата функции в C; `None` — `void`. Хвостовой косвенный
     /// переход печатается `return f();` или `f(); return;`.
     ret_ty: Option<String>,
+    /// What the function itself returns, and the functions the text calls as
+    /// it names and declares them ([`callees`]).
+    own_returns: callees::Returns,
+    own_convention: convention::Convention,
+    callees: vect_ir::ImageHashMap<Symbol, (String, callees::Callee)>,
+    /// C library functions declared for the text's helpers.
+    libc: BTreeSet<&'static str>,
     /// Цели `JumpInd`, которые уходят из функции ([`tail_jumps`]).
     tail_jumps: HashSet<ExprId>,
     /// Заглушка выражения уже названа диагностикой.
     elided_noted: bool,
-    last_src: HashMap<VarId, ExprId>,
+    /// The assignment printed last: its variable, where it starts and ends.
+    last_assign: Option<(VarId, ctype::Mark, usize)>,
     emitted_labels: HashSet<u32>,
     used_vars: HashSet<VarId>,
     environment: HashMap<VarId, environment::EntryInit>,
@@ -538,6 +587,12 @@ struct Printer<'a> {
     /// call's target ([`import_targets`]), a local that is a parameter
     /// ([`param_copies`], printed under the parameter's name).
     elided_vars: HashSet<VarId>,
+    /// C names that are `float` or `double`, with the width ([`fp::types`]),
+    /// and those whose bits something sees.
+    floats: HashMap<String, u16>,
+    seen_bits: HashSet<String>,
+    /// Reads and writes of each block, once a `switch` asks for them.
+    uses: Option<dispatch::Uses>,
     /// Call results nobody reads: the call prints without `v = `.
     unread_rets: HashSet<VarId>,
     param_ty: HashMap<usize, TypeId>,

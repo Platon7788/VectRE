@@ -213,8 +213,12 @@ fn stack_arguments_callers_push_are_never_confirmed_parameters() {
     let fr = analyze_frame(&caller, &abi, budget()).value;
     let site = caller_site(&caller, &fr, &abi, first_call(&caller)).unwrap();
     assert_eq!(site.placed.len(), 3, "the caller pushes three: {:?}", site.placed);
+    // `printf` reads `fmt` and takes the address of its `...` (`va_start`):
+    // a callee that provably reads no word past `fmt` would have no more
+    // parameters (`signature_unread_stack_test`).
     let callee = build(32, |a| {
         a.mov(eax, dword_ptr(esp + 4))?;
+        a.lea(ecx, dword_ptr(esp + 8))?;
         a.ret()
     });
     let fr = analyze_frame(&callee, &abi, budget()).value;

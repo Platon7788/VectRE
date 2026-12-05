@@ -62,21 +62,27 @@ use vect_types::{Field, Type, TypeId, TypeStore};
 use crate::queries::{Function, functions, vir_low, vir_ssa};
 use crate::{Db, ImageInput, PageSource};
 
+mod call_checks;
+mod cycle_cap;
 mod demand_query;
+mod import_slots;
 mod keeps;
 mod local;
+mod outside_calls;
 mod provenance;
 mod signature_query;
 mod summary_query;
 pub(crate) mod transient;
 pub use transient::transient_divergence;
 
+pub use cycle_cap::{cap_cycle, cycle_capped, mark_capped};
+use import_slots::{import_slot_signature, slot_calls_of, slot_tails_of};
 pub(crate) use keeps::{calls_keeping, ssa_with_keeps};
 pub use local::{FrameFacts, LocalFacts, frame_facts, local_facts, local_signature, local_summary};
 use provenance::{inherit, inherit_all};
+use signature_query::direct_calls_of;
 pub(crate) use signature_query::signature_compute;
-pub use signature_query::{CallFacts, call_facts, caller_sites, cap_cycle, signature};
-use signature_query::{direct_calls_of, import_slot_signature, slot_calls_of, slot_tails_of};
+pub use signature_query::{CallFacts, call_facts, caller_sites, signature};
 pub use summary_query::summary;
 
 /// ABI образа: `bits` только из `ImageInput.parsed`, как у `disassembler`.
@@ -298,8 +304,59 @@ pub(crate) fn high_value<'db>(
             callees.push((slot, sig));
         }
     }
+    // N3: calls and tails into a neighbour module — what the export's name
+    // declares. A call whose stack contradicts it keeps the name and loses
+    // the declaration, at every call of that target here, and says so.
+    let outside = outside_calls::outside_calls(db, img, f, ssa, &fr.value);
+    let conflicts = crate::queries::neighbour_conflicts(db, img, f);
+    let contradicted: Vec<&outside_calls::OutsideCall> =
+        outside.iter().filter(|c| conflicts.binary_search(&c.at).is_ok()).collect();
+    for c in &outside {
+        let Some(sig) = &c.signature else { continue };
+        if contradicted.iter().any(|x| x.target == c.target)
+            || callees.iter().any(|&(k, _)| k == c.target)
+        {
+            continue;
+        }
+        callees.push((c.target, sig.clone()));
+    }
     let budget = Budget::deterministic(Profile::Default);
     let mut p = build_high(ssa, &fr.value, &abi_of(db, img), &self_sig.value, &callees, budget);
+    for c in contradicted {
+        p.done = false;
+        p.push(Diagnostic {
+            kind: DiagnosticKind::Refusal,
+            addr: c.at,
+            message: format!(
+                "the stack at this call of {} contradicts the purge its name declares: the name \
+                 is kept, its declaration is not used",
+                c.token
+            ),
+        });
+    }
+    for (c, words, n) in outside_calls::short_variadic_calls(&p.value, &outside) {
+        p.done = false;
+        p.push(Diagnostic {
+            kind: DiagnosticKind::Refusal,
+            addr: c.at,
+            message: format!(
+                "this call of {} passes {words} stack words, its name declares at least {n} \
+                 before `...` and nothing in registers: the arguments are not what was read",
+                c.token
+            ),
+        });
+    }
+    for (at, passed, freed) in call_checks::underpassed(&p.value, abi_of(db, img).bits) {
+        p.done = false;
+        p.push(Diagnostic {
+            kind: DiagnosticKind::Refusal,
+            addr: at,
+            message: format!(
+                "this call passes {passed} bytes on the stack, its callee frees {freed}: an \
+                 argument was not found"
+            ),
+        });
+    }
     inherit_all(
         &mut p,
         [(fr.done, fr.diagnostics.as_slice()), (self_sig.done, self_sig.diagnostics.as_slice())]
@@ -635,12 +692,15 @@ pub fn decompile_with_names<'db>(
     if !refused.is_empty() {
         return lift_refused(Decompiled::empty(), entry, refused);
     }
-    if let Err(e) = vir_ssa(db, img, f) {
-        return Partial::partial(
-            Decompiled::empty(),
-            Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: e.to_string() },
-        );
-    }
+    let ssa = match vir_ssa(db, img, f) {
+        Ok(ssa) => ssa,
+        Err(e) => {
+            return Partial::partial(
+                Decompiled::empty(),
+                Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: e.to_string() },
+            );
+        }
+    };
     let h = high(db, img, f);
     let st = structure(db, img, f);
     let sig = signature(db, img, f);
@@ -652,7 +712,8 @@ pub fn decompile_with_names<'db>(
     let imports = crate::iat_query::function_slot_names(db, img, f);
     // Имена данных образа по ссылкам функции: строки и ячейки.
     let data = crate::c_names_query::c_data_names(db, img, f);
-    let emitted = vect_decomp::emit_c_full(
+    let eh = crate::exception_query::c_exception_notes(db, img, f);
+    let mut emitted = vect_decomp::c_print::emit_c_with_exception_notes(
         &h.value,
         &st.value,
         &sig.value,
@@ -662,7 +723,9 @@ pub fn decompile_with_names<'db>(
         names,
         Some(imports),
         Some(&data),
+        eh.as_ref(),
     );
+    emitted.diagnostics.extend(vect_decomp::precision(ssa));
     let mut p = Partial {
         done: emitted.diagnostics.is_empty(),
         diagnostics: emitted.diagnostics,

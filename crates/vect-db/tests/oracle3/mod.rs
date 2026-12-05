@@ -2,32 +2,34 @@
 //!
 //! Remu не DLL и не rdex-процесс: объект мапится по секциям (`.text` / `.rdata` /
 //! `.data` / `.bss`), к нему применяются релоки, VirtualSize добивается нулями.
-//! CODE = `0x1_0000`, как у оракула 1. DATA/PAGE — из `vect_vir_interp::states`.
+//! CODE = `0x1_1000`: указатель-мусор `0xffff` не читает его страницу. DATA/PAGE — из `vect_vir_interp::states`.
 //! x64: RSP вызывающего 16-выровнен, тень 0x20, RCX = a0.
 
 #![allow(dead_code)]
 
+pub mod coff;
 mod crt32;
-pub mod physical;
+pub mod machine;
+mod run_error;
 mod runtime;
 pub mod witness;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use object::{
-    Object, ObjectSection, ObjectSymbol, RelocationKind, RelocationTarget, SectionIndex,
-    SectionKind, SymbolSection,
-};
+pub use coff::load_coff;
+use remu64::hooks::NoHooks;
 use remu64::memory::{MemoryTrait, OwnedMemory};
-use remu64::{Engine, EngineMode, Permission, Register as RemuReg};
+use remu64::{Engine, EngineMode, Permission, Register as RemuReg, RunStop};
+pub use run_error::RunError;
 use vect_image::Image;
 use vect_vir_interp::states::{self, DATA, PAGE, State};
 
 /// Куда кладётся `.text` объектного файла.
-pub const CODE: u64 = 0x1_0000;
+pub const CODE: u64 = 0x1_1000;
 /// Стек вне страницы DATA: пролог оригинала и нашего `.obj` разный, и сравнивать
 /// EAX нельзя было бы, если бы spill попадал в ту же страницу, что и оверлеи 2′.
 const STACK_PAGE: u64 = 0x3_0000;
@@ -145,18 +147,27 @@ impl CoffImage {
     pub fn text_bytes(&self) -> Result<Vec<u8>, String> {
         self.sections
             .iter()
-            .find(|s| section_stem(&s.name) == ".text")
+            .find(|s| s.name.split('$').next() == Some(".text"))
             .map(|s| s.bytes.clone())
             .ok_or_else(|| "COFF: нет секции .text".into())
     }
 
-    /// VA символа `name` или `_name` (декорация x86).
+    /// VA of the function the text calls `name`.
     pub fn symbol(&self, name: &str) -> Result<u64, String> {
-        self.symbols
-            .get(name)
-            .or_else(|| self.symbols.get(&format!("_{name}")))
-            .copied()
-            .ok_or_else(|| format!("COFF: нет символа {name}"))
+        self.symbols.get(name).copied().ok_or_else(|| format!("COFF: нет символа {name}"))
+    }
+}
+
+/// The C name of an x86 COFF symbol: `_f` cdecl, `_f@8` stdcall, `@f@8`
+/// fastcall, `f@@8` vectorcall.
+pub fn undecorated(symbol: &str) -> &str {
+    let (name, bytes) = symbol.rsplit_once('@').unwrap_or((symbol, "0"));
+    if !bytes.bytes().all(|b| b.is_ascii_digit()) {
+        return symbol;
+    }
+    match name.strip_suffix('@') {
+        Some(vectorcall) => vectorcall,
+        None => name.strip_prefix(['_', '@']).unwrap_or(name),
     }
 }
 
@@ -166,7 +177,7 @@ pub fn cl_od_obj(src: &str, bits: u32) -> Result<Vec<u8>, String> {
 }
 
 /// Исполнить `.text` с CODE, снять EAX/RAX и страницу DATA.
-pub fn run_text(text: &[u8], bits: u32, seed: &State) -> Result<(u64, Vec<u8>), String> {
+pub fn run_text(text: &[u8], bits: u32, seed: &State) -> Result<(u64, Vec<u8>), RunError> {
     let text_sec = MappedSection { name: ".text".into(), va: CODE, bytes: text.to_vec() };
     run_mapped(&[text_sec], CODE, bits, seed)
 }
@@ -180,7 +191,7 @@ pub fn run_c_function(
     name: &str,
     bits: u32,
     seed: &State,
-) -> Result<(u64, Vec<u8>), String> {
+) -> Result<(u64, Vec<u8>), RunError> {
     let image = load_coff(&compile_od(src, bits)?)?;
     let entry = image.symbol(name)?;
     run_coff(&image, entry, bits, seed)
@@ -192,7 +203,7 @@ pub fn run_coff(
     entry: u64,
     bits: u32,
     seed: &State,
-) -> Result<(u64, Vec<u8>), String> {
+) -> Result<(u64, Vec<u8>), RunError> {
     run_mapped(&image.sections, entry, bits, seed)
 }
 
@@ -200,14 +211,14 @@ pub fn run_coff(
 /// читает глобалы образа по абсолютным адресам (`*(uint8_t *)(5368920192 +
 /// x)` — таблица `log_2` в `luaO_ceillog2`), и без них перекомпилированная
 /// функция падает на чтении, а не расходится по значению. COFF лежит с
-/// CODE (`0x1_0000`), образ — по своей базе; пересечения нет.
+/// CODE, образ — по своей базе; пересечения нет.
 pub fn run_coff_with_pe(
     image: &CoffImage,
     entry: u64,
     bits: u32,
     seed: &State,
     pe: &[u8],
-) -> Result<(u64, Vec<u8>), String> {
+) -> Result<(u64, Vec<u8>), RunError> {
     let img = Image::open(pe).map_err(|e| e.to_string())?;
     let mut sections = image.sections.clone();
     sections.extend(pe_sections(&img)?);
@@ -225,10 +236,10 @@ pub fn run_pe_function(
     entry: u64,
     bits: u32,
     seed: &State,
-) -> Result<(u64, Vec<u8>), String> {
+) -> Result<(u64, Vec<u8>), RunError> {
     let image = Image::open(pe).map_err(|e| e.to_string())?;
     if image.bits() != bits {
-        return Err(format!("PE bits {} != {bits}", image.bits()));
+        return Err(format!("PE bits {} != {bits}", image.bits()).into());
     }
     run_mapped(&pe_sections(&image)?, entry, bits, seed)
 }
@@ -323,7 +334,14 @@ fn find_vcvarsall() -> Option<PathBuf> {
     fallback.is_file().then_some(fallback)
 }
 
+/// The environment `vcvarsall` sets up for `arch`, found once per process: it
+/// takes longer than the compile, and every compile needs it.
 fn msvc_env(arch: Arch) -> Option<HashMap<String, String>> {
+    static ENV: [OnceLock<Option<HashMap<String, String>>>; 2] = [OnceLock::new(), OnceLock::new()];
+    ENV[arch as usize].get_or_init(|| find_msvc_env(arch)).clone()
+}
+
+fn find_msvc_env(arch: Arch) -> Option<HashMap<String, String>> {
     let vcvarsall = find_vcvarsall()?;
     let out = run_vcvars_and_set(&vcvarsall, arch.vcvars_arg())?;
     if !out.status.success() {
@@ -373,14 +391,15 @@ pub fn compile_opt(src: &str, bits: u32, opt: &str) -> Result<Vec<u8>, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let c_path = dir.join("t.c");
     let obj_path = dir.join("t.obj");
-    std::fs::write(&c_path, runtime::with_memcpy(src)).map_err(|e| e.to_string())?;
+    std::fs::write(&c_path, src).map_err(|e| e.to_string())?;
     let mut cmd = msvc.cl_command();
     // vcvarsall's environment must not restore a full system-drive TEMP.
     cmd.env("TMP", &dir).env("TEMP", &dir);
     // The witness is freestanding COFF, without Windows security-cookie
     // runtime initialization/checking. Addressable frame byte arrays must not
     // inject CRT dependencies unrelated to the emitted function's semantics.
-    cmd.current_dir(&dir).args(["/nologo", "/c", opt, "/TC", "/std:c11", "/GS-"]).arg({
+    // C4013: an undeclared callee would be an `int f()` the text never meant.
+    cmd.current_dir(&dir).args(["/nologo", "/c", opt, "/TC", "/std:c11", "/GS-", "/we4013"]).arg({
         let mut a = std::ffi::OsString::from("/Fo");
         a.push(&obj_path);
         a
@@ -398,224 +417,6 @@ pub fn compile_opt(src: &str, bits: u32, opt: &str) -> Result<Vec<u8>, String> {
     let bytes = std::fs::read(&obj_path).map_err(|e| format!("{}: {e}", obj_path.display()))?;
     let _ = std::fs::remove_dir_all(&dir);
     Ok(bytes)
-}
-
-/// Разобрать COFF, назначить VA от CODE, применить релоки, добить BSS нулями.
-pub fn load_coff(obj: &[u8]) -> Result<CoffImage, String> {
-    let file = object::File::parse(obj).map_err(|e| e.to_string())?;
-    let mut loadable: Vec<SectionIndex> = Vec::new();
-    for section in file.sections() {
-        if section.size() == 0 || !is_loadable(section.kind()) {
-            continue;
-        }
-        loadable.push(section.index());
-    }
-    let mut va = CODE;
-    let mut vas = HashMap::new();
-    let mut sections = Vec::new();
-    for idx in &loadable {
-        let section = file.section_by_index(*idx).map_err(|e| e.to_string())?;
-        va = align_up(va, 0x1000);
-        vas.insert(*idx, va);
-        let bytes = section_bytes(&section)?;
-        let span = align_up(bytes.len() as u64, 0x1000).max(0x1000);
-        sections.push(MappedSection { name: section.name().unwrap_or("").to_string(), va, bytes });
-        va = va.checked_add(span).ok_or("COFF: VA overflow")?;
-        if va > DATA {
-            return Err(format!("COFF: секции залезли на DATA ({va:#x})"));
-        }
-    }
-
-    // MSVC /O2 can retain an undefined symbol-table entry for a call even
-    // though the same named function is defined in another COMDAT section.
-    // Resolve it like the linker: to actual mapped code, never a stand-in.
-    let mut definitions: vect_ir::ImageHashMap<String, u64> = vect_ir::ImageHashMap::default();
-    for symbol in file.symbols().filter(|symbol| symbol.is_global()) {
-        let va = match symbol.section() {
-            SymbolSection::Section(index) => {
-                let Some(&base) = vas.get(&index) else { continue };
-                base.checked_add(symbol.address()).ok_or("COFF: definition overflow")?
-            }
-            SymbolSection::Absolute => symbol.address(),
-            _ => continue,
-        };
-        let name = symbol.name().map_err(|e| e.to_string())?;
-        // Duplicate section names are local COFF symbols and are excluded.
-        // Different actual definitions of one external name are ambiguous.
-        if definitions.insert(name.to_owned(), va).is_some_and(|old| old != va) {
-            return Err(format!("COFF: ambiguous local definition of {name}"));
-        }
-    }
-    for (i, idx) in loadable.iter().enumerate() {
-        let section = file.section_by_index(*idx).map_err(|e| e.to_string())?;
-        let place_base = vas[idx];
-        for (offset, reloc) in section.relocations() {
-            let addend = reloc.addend()
-                + if reloc.has_implicit_addend() {
-                    read_implicit(&sections[i].bytes, offset, reloc.size())
-                } else {
-                    0
-                };
-            let s = reloc_symbol_va(&file, &vas, &definitions, reloc.target())?;
-            let p = place_base + offset;
-            let value = match reloc.kind() {
-                RelocationKind::Absolute => s as i64 + addend,
-                RelocationKind::Relative => s as i64 + addend - p as i64,
-                RelocationKind::ImageOffset => s as i64 + addend - CODE as i64,
-                RelocationKind::Unknown if reloc.size() == 0 => continue,
-                other => {
-                    return Err(format!(
-                        "COFF: неподдерживаемый reloc {other:?} в {}",
-                        sections[i].name
-                    ));
-                }
-            };
-            write_place(&mut sections[i].bytes, offset, reloc.size(), value)?;
-        }
-    }
-
-    let mut symbols = HashMap::new();
-    for sym in file.symbols() {
-        if !sym.is_definition() {
-            continue;
-        }
-        let Ok(name) = sym.name() else { continue };
-        if name.is_empty() {
-            continue;
-        }
-        let SymbolSection::Section(idx) = sym.section() else { continue };
-        let Some(&base) = vas.get(&idx) else { continue };
-        let addr = base + sym.address();
-        symbols.insert(name.to_string(), addr);
-        if let Some(stripped) = name.strip_prefix('_')
-            && !stripped.is_empty()
-        {
-            symbols.entry(stripped.to_string()).or_insert(addr);
-        }
-    }
-    let bits = if file.architecture() == object::Architecture::X86_64 { 64 } else { 32 };
-    sections.push(MappedSection {
-        name: ".vect_entry".into(),
-        va: STUBS,
-        bytes: provider_stubs(bits),
-    });
-    if bits == 32 {
-        sections.push(MappedSection {
-            name: ".vect_crt".into(),
-            va: crt32::CRT32,
-            bytes: crt32::bytes(),
-        });
-    }
-    Ok(CoffImage { sections, symbols })
-}
-
-fn is_loadable(kind: SectionKind) -> bool {
-    matches!(
-        kind,
-        SectionKind::Text
-            | SectionKind::Data
-            | SectionKind::ReadOnlyData
-            | SectionKind::ReadOnlyString
-            | SectionKind::UninitializedData
-            | SectionKind::Tls
-    )
-}
-
-fn section_stem(name: &str) -> &str {
-    name.split('$').next().unwrap_or(name)
-}
-
-fn section_bytes(section: &object::Section<'_, '_>) -> Result<Vec<u8>, String> {
-    let size = usize::try_from(section.size()).map_err(|e| e.to_string())?;
-    let mut bytes = vec![0u8; size];
-    if let Ok(raw) = section.data() {
-        let n = raw.len().min(size);
-        bytes[..n].copy_from_slice(&raw[..n]);
-    }
-    Ok(bytes)
-}
-
-fn reloc_symbol_va(
-    file: &object::File<'_>,
-    vas: &HashMap<SectionIndex, u64>,
-    definitions: &vect_ir::ImageHashMap<String, u64>,
-    target: RelocationTarget,
-) -> Result<u64, String> {
-    match target {
-        RelocationTarget::Symbol(id) => {
-            let sym = file.symbol_by_index(id).map_err(|e| e.to_string())?;
-            match sym.section() {
-                SymbolSection::Section(idx) => {
-                    let base = vas.get(&idx).ok_or_else(|| {
-                        format!(
-                            "reloc к немаппленной секции {}",
-                            file.section_by_index(idx)
-                                .ok()
-                                .and_then(|s| s.name().ok())
-                                .unwrap_or("?")
-                        )
-                    })?;
-                    Ok(base + sym.address())
-                }
-                SymbolSection::Absolute => Ok(sym.address()),
-                SymbolSection::Undefined => {
-                    let name = sym.name().unwrap_or("?");
-                    if let Some(&va) = definitions.get(name) {
-                        Ok(va)
-                    } else if name == "__ImageBase" || name == "___ImageBase" {
-                        Ok(CODE)
-                    } else if let Some(slot) = provider_slot(name) {
-                        Ok(STUBS + 16 * slot as u64)
-                    } else if let Some(va) = crt32::helper(name) {
-                        Ok(va)
-                    } else {
-                        Err(format!("неразрешённый символ {name}"))
-                    }
-                }
-                other => Err(format!("reloc: цель {other:?}")),
-            }
-        }
-        RelocationTarget::Section(idx) => {
-            vas.get(&idx).copied().ok_or_else(|| "reloc к немаппленной секции".into())
-        }
-        RelocationTarget::Absolute => Ok(0),
-        _ => Err("reloc: неизвестная цель".into()),
-    }
-}
-
-fn read_implicit(bytes: &[u8], offset: u64, size_bits: u8) -> i64 {
-    let off = offset as usize;
-    match size_bits {
-        16 if off + 2 <= bytes.len() => {
-            i16::from_le_bytes(bytes[off..off + 2].try_into().unwrap()) as i64
-        }
-        32 if off + 4 <= bytes.len() => {
-            i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as i64
-        }
-        64 if off + 8 <= bytes.len() => i64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()),
-        _ => 0,
-    }
-}
-
-fn write_place(bytes: &mut [u8], offset: u64, size_bits: u8, value: i64) -> Result<(), String> {
-    let off = usize::try_from(offset).map_err(|e| e.to_string())?;
-    match size_bits {
-        16 => {
-            let slice = bytes.get_mut(off..off + 2).ok_or("reloc за секцией")?;
-            slice.copy_from_slice(&(value as i16).to_le_bytes());
-        }
-        32 => {
-            let slice = bytes.get_mut(off..off + 4).ok_or("reloc за секцией")?;
-            slice.copy_from_slice(&(value as i32).to_le_bytes());
-        }
-        64 => {
-            let slice = bytes.get_mut(off..off + 8).ok_or("reloc за секцией")?;
-            slice.copy_from_slice(&value.to_le_bytes());
-        }
-        0 => {}
-        n => return Err(format!("reloc size {n}")),
-    }
-    Ok(())
 }
 
 fn align_up(x: u64, a: u64) -> u64 {
@@ -644,18 +445,8 @@ fn run_mapped(
     entry: u64,
     bits: u32,
     seed: &State,
-) -> Result<(u64, Vec<u8>), String> {
-    run_mapped_args(sections, entry, bits, seed, None)
-}
-
-fn run_mapped_args(
-    sections: &[MappedSection],
-    entry: u64,
-    bits: u32,
-    seed: &State,
-    c_args: Option<&[u32]>,
-) -> Result<(u64, Vec<u8>), String> {
-    run_mapped_full(sections, entry, bits, seed, c_args).map(|(rax, _, data)| (rax, data))
+) -> Result<(u64, Vec<u8>), RunError> {
+    run_mapped_full(sections, entry, bits, seed).map(|(rax, _, data)| (rax, data))
 }
 
 /// x86: EDX:EAX of a compiled function returning an eight-byte integer, and
@@ -664,25 +455,26 @@ pub fn run_coff_edx_eax(
     image: &CoffImage,
     entry: u64,
     seed: &State,
-) -> Result<(u64, Vec<u8>), String> {
-    run_mapped_full(&image.sections, entry, 32, seed, None)
+) -> Result<(u64, Vec<u8>), RunError> {
+    run_mapped_full(&image.sections, entry, 32, seed)
         .map(|(rax, rdx, data)| ((rdx & 0xFFFF_FFFF) << 32 | (rax & 0xFFFF_FFFF), data))
 }
 
-/// [`run_mapped_args`] with RDX too.
+/// [`run_mapped`] with RDX too.
 fn run_mapped_full(
     sections: &[MappedSection],
     entry: u64,
     bits: u32,
     seed: &State,
-    c_args: Option<&[u32]>,
-) -> Result<(u64, u64, Vec<u8>), String> {
+) -> Result<(u64, u64, Vec<u8>), RunError> {
     let mode = match bits {
         64 => EngineMode::Mode64,
         32 => EngineMode::Mode32,
-        _ => return Err(format!("bits {bits}")),
+        _ => return Err(format!("bits {bits}").into()),
     };
     let mut engine = Engine::<OwnedMemory>::new(mode);
+    // Not executable: a call through a pointer into it ends the run there.
+    engine.memory.map(DATA, PAGE, Permission::READ | Permission::WRITE)?;
     map_bytes(&mut engine, DATA, &seed.page)?;
     map_bytes(&mut engine, STACK_PAGE, &vec![0u8; PAGE])?;
     map_bytes(&mut engine, RET_ADDR, &[0u8; 16])?;
@@ -696,6 +488,8 @@ fn run_mapped_full(
     for (i, reg) in GP.iter().enumerate() {
         engine.reg_write(*reg, seed.gp[i]);
     }
+    // As Windows starts a process: x87 arithmetic in double precision.
+    engine.cpu.fpu.control_word = 0x027F;
     engine.reg_write(RemuReg::RFLAGS, seed.flags | states::IF);
     engine.reg_write(RemuReg::RCX, seed.gp[1]);
 
@@ -707,33 +501,43 @@ fn run_mapped_full(
         let rsp = caller_rsp - 8;
         debug_assert_eq!(rsp % 16, 8);
         engine.reg_write(RemuReg::RSP, rsp);
-        engine.memory.write(rsp, &RET_ADDR.to_le_bytes()).map_err(|e| e.to_string())?;
+        engine.memory.write(rsp, &RET_ADDR.to_le_bytes())?;
     } else {
-        // cdecl: [esp]=ret, дальше a0..a3 как RCX/RDX/R8/R9 на x64 (тот же seed).
+        // [esp] = адрес возврата, дальше четыре слова: RCX/RDX/R8/R9 того же seed.
         let args = [seed.gp[1] as u32, seed.gp[2] as u32, seed.gp[8] as u32, seed.gp[9] as u32];
         let esp = STACK - 4;
         engine.reg_write(RemuReg::RSP, esp);
-        engine.memory.write(esp, &(RET_ADDR as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-        for (i, a) in c_args.unwrap_or(&args).iter().enumerate() {
-            engine
-                .memory
-                .write(esp + 4 + (i as u64) * 4, &a.to_le_bytes())
-                .map_err(|e| e.to_string())?;
+        engine.memory.write(esp, &(RET_ADDR as u32).to_le_bytes())?;
+        for (i, a) in args.iter().enumerate() {
+            engine.memory.write(esp + 4 + (i as u64) * 4, &a.to_le_bytes())?;
         }
     }
 
     let rsp = engine.reg_read(RemuReg::RSP);
     map_bytes(&mut engine, PROVIDER, &provider_page(seed, rsp))?;
-    engine.emu_start(entry, RET_ADDR, 0, FUEL).map_err(|e| e.to_string())?;
-    let rip = engine.reg_read(RemuReg::RIP);
-    if rip != RET_ADDR {
-        return Err(format!("fuel exhausted at {rip:#x}, entry {entry:#x}"));
-    }
+    let stop = engine.emu_start_with_reason(entry, RET_ADDR, 0, FUEL, &mut NoHooks)?;
+    returned_at(&engine, stop, entry)?;
     let ret = engine.reg_read(RemuReg::RAX);
     let hi = engine.reg_read(RemuReg::RDX);
     let mut data = vec![0u8; PAGE];
-    engine.memory.read(DATA, &mut data).map_err(|e| e.to_string())?;
+    engine.memory.read(DATA, &mut data)?;
     Ok((ret, hi, data))
+}
+
+/// The run reached [`RET_ADDR`] — remu64 says so ([`RunStop::Until`]), not
+/// the final RIP. Any other stop (`InstructionLimit`, `Timeout`, a hook's
+/// `Stopped`, a future variant) is an early stop: its registers and memory
+/// are diagnostic only, never the result. The RIP check stays as the
+/// assertion that `Until` meant this return address.
+fn returned_at(engine: &Engine<OwnedMemory>, stop: RunStop, entry: u64) -> Result<(), RunError> {
+    let rip = engine.reg_read(RemuReg::RIP);
+    match stop {
+        RunStop::Until => {
+            assert_eq!(rip, RET_ADDR, "RunStop::Until at {rip:#x}, entry {entry:#x}");
+            Ok(())
+        }
+        stop => Err(RunError::Stopped { stop, rip, entry }),
+    }
 }
 
 fn map_bytes(engine: &mut Engine<OwnedMemory>, va: u64, data: &[u8]) -> Result<(), String> {

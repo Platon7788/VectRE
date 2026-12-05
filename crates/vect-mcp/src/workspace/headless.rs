@@ -34,7 +34,7 @@ use vect_db::{Database, ImageInput, PatchError};
 use vect_image::Image;
 use vect_project::{
     FileMeta, Held, ImageRecord, PEER_WAIT, PreparedImage, Project, annotation_va, canonical_path,
-    input_annotation_key, is_share_or_device, open_patiently, prepare_image,
+    input_annotation_key, open_patiently, prepare_image,
 };
 
 mod project;
@@ -206,7 +206,8 @@ pub(super) fn open_slot(
     // LOG-1: чтение и разбор в блокирующем потоке — CPU этого потока.
     let meter = vect_perf::PhaseMeter::start(vect_perf::CpuSource::Thread);
     let file_size = std::fs::metadata(&key).ok().map(|m| m.len());
-    let opened = vect_db::open_path_with_sidecar(path, &vect_image::Cancel::none());
+    // Проверен `key`; `path` — только для показа.
+    let opened = vect_db::open_path_with_sidecar(&key, &vect_image::Cancel::none());
     let (outcome, parsed) = match &opened {
         Ok((db, img)) => (vect_perf::Outcome::Completed, Some(vect_db::open_stats(img.parsed(db)))),
         Err(_) => (vect_perf::Outcome::Failed, None),
@@ -225,7 +226,7 @@ pub(super) fn open_slot(
     let image = img.parsed(&db).clone();
     // MEM-2: рабочий набор L2 — сейчас, пока клонов нет.
     db.set_decomp_working_set(working_set);
-    enable_cache(&mut db, img, path);
+    enable_cache(&mut db, img, &key);
     let slots = Arc::new(vect_db::slot::Slots::new("vectre-mcp.slot", working_set));
     slots.insert(OWN_ID, OwnDb { db, img, l2: Arc::default() }, |_| false);
     slots.shed_on_pressure(0);
@@ -461,6 +462,8 @@ fn old_bytes(db: &Database, addr: u64, len: usize) -> Option<Vec<u8>> {
 /// `.vectre`, **недоверенные данные** (сетевой путь и устройство не
 /// трогаются вовсе — утечка NTLM по `\\host\share`, вечное чтение `CON`).
 pub(super) fn record_is(stored: &Path, key: &Path) -> bool {
+    #[cfg(test)]
+    tests::paths_compared();
     vect_project::same_image_path(stored, key)
 }
 

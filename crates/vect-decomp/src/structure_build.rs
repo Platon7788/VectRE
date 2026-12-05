@@ -3502,11 +3502,6 @@ fn ssa_value_eq(ssa: &SsaView, a: ValueId, b: ValueId, depth: u32) -> bool {
         })
 }
 
-/// Операция может менять память.
-fn clobbers_memory(op: &SsaOp) -> bool {
-    matches!(op.code, OpCode::Store | OpCode::Call | OpCode::CallInd | OpCode::Intrinsic(_))
-}
-
 /// Сравниваемое — чтение `Load(addr)` в блоке охраны: повторное чтение того
 /// же адреса той же ширины в блоке таблицы (его единственный
 /// предшественник — охрана), если между ними нет записи, вызова и
@@ -3527,11 +3522,13 @@ fn with_load_aliases(
     let addr = *addr;
     let size = value_size(ssa, base);
     let Some(at) = head.ops.iter().position(|o| o.output == Some(base)) else { return sel };
-    if head.ops[at + 1..].iter().any(clobbers_memory) || table.preds[..] != [head.id] {
+    if head.ops[at + 1..].iter().any(crate::precision::clobbers_memory)
+        || table.preds[..] != [head.id]
+    {
         return sel;
     }
     for op in &table.ops {
-        if clobbers_memory(op) {
+        if crate::precision::clobbers_memory(op) {
             break;
         }
         if op.code == OpCode::Load

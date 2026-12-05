@@ -50,6 +50,8 @@ tracing.workspace       = true
 sha2.workspace = true
 
 [dev-dependencies]
+# S1: compare a compiled SEH caller's local slot with its actual PDB symbol.
+pdb2.workspace          = true
 # CAS-1: ворота кэша — тождество образца как у хранилища (`hash_file`).
 vect-project.workspace = true
 # F24 `iat_names_test`: манифесты синтетической папки дампа (JSON).
@@ -69,6 +71,11 @@ sysinfo.workspace = true
 prof-alloc.workspace   = true
 prof-core              = { workspace = true, features = ["compress"] }
 prof-symbols.workspace = true
+# Синтетические образы тестов (`ret_proof_checker_test`, `return_demand_test`,
+# `c_reliability_gate`, ...) собираются `iced_x86::code_asm`: без этой
+# возможности `cargo test -p vect-db` их не собирал — она приходила только
+# объединением возможностей с `vect-decomp` в общем прогоне.
+iced-x86 = { workspace = true, features = ["code_asm"] }
 
 [lints]
 workspace = true

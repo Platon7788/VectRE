@@ -26,9 +26,10 @@ pub(super) fn emit_frame_slots(p: &mut Printer, high: &HighFunc, sig: &Signature
             continue;
         }
         p.write("    ");
-        p.write(tname(&p.abi, false, size));
+        let name = slot_c_name(offset);
+        p.write(fp::type_of(p, &name).unwrap_or_else(|| tname(&p.abi, false, size)));
         p.write(" ");
-        p.write(&slot_c_name(offset));
+        p.write(&name);
         // Слот адреса возврата: значение задаёт вызывающий `call` — вход
         // машины, как `__vect_fs_base()` (CS-0).
         if offset == 0 {

@@ -60,7 +60,6 @@ pub(crate) fn imports_of_pe(base: u64, dirs: &PeDirectories) -> Read<Import> {
         Err(e) => refused.push(format!("delay-load import directory: {e}")),
     }
     out.sort_by_key(|i| i.iat_addr);
-    let refused = (!refused.is_empty()).then(|| refused.join("; "));
     Read { items: out, refused }
 }
 
@@ -211,6 +210,5 @@ pub(crate) fn imports_of_dump_module(
             refused.push(line);
         }
     }
-    let refused = (!refused.is_empty()).then(|| refused.join("; "));
     Ok(Read { items: out, refused })
 }

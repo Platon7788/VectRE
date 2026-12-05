@@ -117,6 +117,10 @@ macro_rules! main_keys {
         "частично: разбор не дошёл до конца функции (done = false)",
         "partial: decompilation stopped before the end of the function (done = false)",
     ),
+    CApproximate => (
+        "вычисления x87 показаны с двойной точностью: последние цифры могут отличаться",
+        "x87 arithmetic is shown in double precision: the last digits may differ",
+    ),
     /// RV-H H7: полоса панели C — предел печати (за ней — «N из M»).
     CTruncated => (
         "обрезано пределом печати, строк показано",
@@ -507,7 +511,7 @@ macro_rules! main_keys {
     HubApplying => ("Применение: {done}/{total}", "Applying: {done}/{total}"),
     HubOpCreate => ("Создать проект «{name}»", "Create project “{name}”"),
     HubOpRename => ("Переименовать «{from}» → «{to}»", "Rename “{from}” → “{to}”"),
-    HubOpDelete => ("Удалить проект «{name}»", "Delete project “{name}”"),
+    HubOpDelete => ("Проект «{name}» — в корзину", "Project “{name}” → Recycle Bin"),
     HubOpForget => ("Убрать из списка «{name}»", "Remove “{name}” from the list"),
     HubOpAttach => ("{sample} → «{to}»", "{sample} → “{to}”"),
     HubOpMove => ("{sample}: «{from}» → «{to}»", "{sample}: “{from}” → “{to}”"),
@@ -524,8 +528,8 @@ macro_rules! main_keys {
     HubOpForgetFree => ("{sample}: убрать из свободных", "{sample}: remove from free samples"),
     HubConfirmApplyTitle => ("Применить изменения?", "Apply changes?"),
     HubConfirmDelete => (
-        "Файл проекта «{name}» будет удалён с диска.",
-        "Project file “{name}” will be deleted from disk.",
+        "Файл проекта «{name}» уйдёт в корзину Windows — оттуда его можно вернуть. Корзины на этом диске нет или файл в неё не помещается — проект останется на месте.",
+        "Project file “{name}” goes to the Windows Recycle Bin, where you can restore it. If its drive has no Recycle Bin or the file does not fit, the project stays where it is.",
     ),
     HubConfirmDeleteFrees => (
         "Его семплы станут свободными ({count}): {names}.",
@@ -541,8 +545,8 @@ macro_rules! main_keys {
         "Reading the samples of “{name}” — the deletion is staged once they are read…",
     ),
     HubConfirmAnnotations => (
-        "Семплов уходит из проектов: {n}. Их имена функций, комментарии и индекс в прежнем проекте будут потеряны.",
-        "Samples leaving projects: {n}. Their function names, comments and index in the old project will be lost.",
+        "Семплов уходит из проектов: {n}. Каталог сохранённого анализа не задан: семпл с именами функций, комментариями или другими пометками останется в проекте.",
+        "Samples leaving projects: {n}. No saved-analysis folder is set: a sample with function names, comments or other notes stays in its project.",
     ),
     HubConfirmApply => ("Применить", "Apply"),
     HubConfirmDiscardTitle => ("Отбросить изменения?", "Discard changes?"),

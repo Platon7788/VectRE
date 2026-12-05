@@ -97,6 +97,14 @@ PDB после линковки переписываются плотно (`xtas
 дотягивают (цель `push/ret` и `jmp reg` не прослежена, тела `case` за
 таблицей вне CFG), тест утверждает нынешнее поведение и называет B3.
 
+## x87
+
+`corpus/x87/src/x87.c` — вещественный код на стеке x87 (`/arch:IA32`, только
+x86): арифметика, сравнения с NaN, целые преобразования, поля `float` и
+значения, нужные после вызова. Собирается с `/fp:precise` и
+`/fp:fast`, по `/Od` и `/O2`, в `corpus/x87/build` (не `corpus/build`: ворота
+корпуса считают то, что там лежит). Тест — `crates/vect-db/tests/x87_corpus_test.rs`.
+
 ## Пересборка
 
 ```
@@ -105,6 +113,7 @@ cargo xtask corpus --rebuild    # пересобрать всё
 cargo xtask corpus --only lua   # одну программу (или lua)
 cargo xtask traps               # ловушки, обе архитектуры
 cargo xtask traps --rebuild
+cargo xtask corpus --x87        # corpus/x87
 ```
 
 Нужен Visual Studio с MSVC: `vcvarsall.bat` ищется через `vswhere.exe`, среда

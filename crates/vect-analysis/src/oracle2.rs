@@ -31,8 +31,7 @@
 //! `vect_image::Image` строит сам `vect-image` (`impl From<&Image>`), а
 //! здесь есть только [`ImageMap::from_segments`].
 
-use vect_ir::ImageHashMap;
-use vect_ir::{SsaFunc, Varnode};
+use vect_ir::{ImageHashMap, ImageHashSet, OpCode, SsaFunc, Varnode};
 use vect_lift::x86::regfile;
 use vect_vir_interp::states::{self, DATA, PAGE, State};
 use vect_vir_interp::{InterpError, Machine, Segment, Stop};
@@ -177,6 +176,27 @@ pub fn seed_machine(st: &State, bits: u32, image: Option<&ImageMap>) -> Machine 
     m
 }
 
+/// [`seed_machine`] that runs past an intrinsic (RV-F3): a floating operation
+/// has its value where C's arithmetic is the instruction's, any other a hash of
+/// its inputs. `fold_relations` turns the flags of a compare into a relation, so
+/// the two sides of an oracle meet only in values.
+pub fn seed_machine_with_intrinsics(st: &State, bits: u32, image: Option<&ImageMap>) -> Machine {
+    let mut m = seed_machine(st, bits, image);
+    m.set_opaque_intrinsics(true);
+    m.set_intrinsics(vect_lift::x86::scalar_fp::exact_value);
+    m
+}
+
+/// The conditional jumps of the code that SSA has no longer
+/// (`passes::join_branches`).
+fn joined_jumps(lifted: &LiftedFunc, ssa: &SsaFunc) -> ImageHashSet<u64> {
+    let conditional = |code| code == OpCode::CBranch;
+    let ops = ssa.blocks.iter().flat_map(|b| &b.ops);
+    let kept: ImageHashSet<u64> = ops.filter(|o| conditional(o.code)).map(|o| o.addr).collect();
+    let jumps = lifted.ir.ops().filter(|(_, op)| conditional(op.code));
+    jumps.map(|(id, _)| lifted.ir.addr_of(id)).filter(|addr| !kept.contains(addr)).collect()
+}
+
 /// Одно состояние в две машины: `run` по Low, `run_ssa` по SSA, обе от
 /// `lifted.entry` до `lifted.end` с топливом [`FUEL`]; затем `Stop`, 16
 /// общих регистров по маске режима (`bits`), 16 xmm, страница и оверлеи
@@ -199,18 +219,16 @@ pub fn compare_one(
     image: Option<&ImageMap>,
     purges: &ImageHashMap<u64, u32>,
 ) -> Outcome {
-    let mut m_low = seed_machine(st, bits, image);
-    let mut m_ssa = seed_machine(st, bits, image);
+    let mut m_low = seed_machine_with_intrinsics(st, bits, image);
+    let mut m_ssa = seed_machine_with_intrinsics(st, bits, image);
     m_low.set_purges(purges.clone());
     m_ssa.set_purges(purges.clone());
     // CS-3: Low портит за вызовом то же, что SSA (её таблица сохранённых
     // слотов); `run_ssa` берёт таблицу из самой SSA.
     m_low.set_call_keeps(ssa.call_keeps.clone());
-    // Интринсик — хеш входов (RV-F3): Low ≡ SSA проверяется и за ним, а не
-    // до первого `addsd`. Не в `seed_machine`: её берут и ворота High/C, у
-    // исполнителей которых модели интринсика нет.
-    m_low.set_opaque_intrinsics(true);
-    m_ssa.set_opaque_intrinsics(true);
+    let joined = joined_jumps(lifted, ssa);
+    m_low.set_joined_jumps(joined.clone());
+    m_ssa.set_joined_jumps(joined);
     let low = m_low.run(&lifted.ir, lifted.entry, lifted.end, FUEL);
     let ssa_stop = m_ssa.run_ssa(ssa, lifted.entry, lifted.end, FUEL);
 

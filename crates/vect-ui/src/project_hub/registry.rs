@@ -331,7 +331,7 @@ fn read_entries(path: &Path) -> Result<Vec<FreeEntry>, Problem> {
 
 /// Отложить битый файл как `<файл>.corrupt-<secs>` (занято — с суффиксом
 /// `-N`). Имя занимается той же операцией ФС, что и переименование
-/// ([`crate::project_writer::rename_no_clobber`], RV-H H5): «свободно?» и
+/// ([`crate::file_moves::rename_no_clobber`], RV-H H5): «свободно?» и
 /// `rename` порознь дали бы второму экземпляру VectRE (или чужому файлу с
 /// тем же именем) быть молча заменённым.
 fn set_aside(path: &Path, secs: u64) -> std::io::Result<PathBuf> {
@@ -339,7 +339,7 @@ fn set_aside(path: &Path, secs: u64) -> std::io::Result<PathBuf> {
     for n in 0..1000u32 {
         let candidate =
             if n == 0 { PathBuf::from(&base) } else { PathBuf::from(format!("{base}-{n}")) };
-        match crate::project_writer::rename_no_clobber(path, &candidate) {
+        match crate::file_moves::rename_no_clobber(path, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),

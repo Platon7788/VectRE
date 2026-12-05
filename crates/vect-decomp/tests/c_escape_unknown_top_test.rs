@@ -81,7 +81,7 @@ fn assert_neighbour_in_array(
     );
     assert!(!t.contains("/* frame top: "), "{t}");
     assert!(t.contains(&format!("__vect_frame_store4({array}, {displacement}, {value});")), "{t}");
-    let read = format!("= __vect_frame_load4({array}, {displacement});");
+    let read = format!("return __vect_frame_load4({array}, {displacement});");
     let after = t.find("may be written by callee").unwrap_or(0);
     assert!(t[after..].contains(&read), "the neighbour is read through a separate slot:\n{t}");
     assert!(!t.contains(&format!("= {value};")), "{t}");

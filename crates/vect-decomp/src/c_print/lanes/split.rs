@@ -98,7 +98,10 @@ fn pure(high: &HighFunc, e: ExprId) -> bool {
             continue;
         }
         match high.expr(e) {
-            ExprKind::Load { .. } | ExprKind::Op { code: OpCode::Intrinsic(_), .. } => {
+            ExprKind::Load { .. } => return false,
+            ExprKind::Op { code: code @ OpCode::Intrinsic(_), .. }
+                if !crate::precision::computes_float(*code) =>
+            {
                 return false;
             }
             _ => stack.extend(children(high, e)),

@@ -64,3 +64,38 @@ fn a_byte_rewritten_in_a_loop_is_no_register_input() {
         sig.value
     );
 }
+
+#[test]
+fn a_value_taken_from_eax_is_the_last_parameter() {
+    // `_aullshr`: the value in `edx:eax`, the count in `cl`.
+    let ssa = build(32, |a| {
+        a.shrd(eax, edx, cl)?;
+        a.shr(edx, cl)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let sig = infer_signature(&ssa, &frame, &abi, &[], &[], budget()).value;
+    let regs: Vec<_> = sig.params.iter().map(|p| p.loc).collect();
+    let [count, high] = abi.fastcall_args else { panic!() };
+    assert_eq!(regs, [*count, *high, abi.ret_int].map(ParamLoc::Reg), "{sig:?}");
+}
+
+#[test]
+fn a_write_to_ah_takes_nothing_from_eax() {
+    let ssa = build(32, |a| {
+        let mut other = a.create_label();
+        a.cmp(dword_ptr(esp + 4), 1)?;
+        a.lahf()?;
+        a.test(ah, 0x44)?;
+        a.mov(eax, 1)?;
+        a.jne(other)?;
+        a.mov(eax, 2)?;
+        a.set_label(&mut other)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(32);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let sig = infer_signature(&ssa, &frame, &abi, &[], &[], budget()).value;
+    assert!(sig.params.iter().all(|p| matches!(p.loc, ParamLoc::Stack { .. })), "{sig:?}");
+}

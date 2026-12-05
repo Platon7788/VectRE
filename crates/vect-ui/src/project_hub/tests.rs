@@ -127,7 +127,7 @@ fn accept_of_a_destructive_plan_needs_confirmation() {
     );
     assert_eq!(
         deleted_knowledge_line(Locale::En, samples, false).as_deref(),
-        Some(Locale::En.t(Key::HubConfirmDeleteLost))
+        Some(Locale::En.t(Key::HubConfirmDeleteNotCopied))
     );
     assert_eq!(deleted_knowledge_line(Locale::En, Some(&[]), true), None);
     assert_eq!(deleted_knowledge_line(Locale::En, None, true), None);
@@ -240,6 +240,55 @@ fn the_analyzed_badge_follows_the_functions_of_the_image() {
         let _ = frame(&ctx, &mut state, &env);
     }
     assert_eq!(state_of(&state), Locale::Ru.t(Key::HubSampleAnalyzed));
+}
+
+/// Хаб показывает образцы проекта и свободные; их пути выбрал автор файла. Проба
+/// (есть ли файл, хеш) не начинается, если путь — не обычный путь диска.
+#[test]
+fn listing_samples_probes_only_plain_local_paths() {
+    let ctx = egui::Context::default();
+    egui_icons::install(&ctx);
+    let mut settings = Settings::default();
+    settings.application.projects_dir =
+        std::env::temp_dir().join("vectre-hub-no-such-dir").display().to_string();
+    let cur = std::env::temp_dir().join("Cur.vectre");
+    let mut view = ViewState::new();
+    view.set_project(cur.clone(), Vec::new());
+    let unlocked = HashSet::new();
+    let env = HubEnv { settings: &settings, view: &view, unlocked: &unlocked, samples_dir: None };
+    // Сами пробы — подделки: диск не трогается и без правила.
+    let prober = Prober::with_probes(probe::Probes {
+        stat: std::sync::Arc::new(|_| probe::FileStat {
+            exists: Some(true),
+            size: None,
+            kind: None,
+            sha256: None,
+        }),
+        hash: std::sync::Arc::new(|_| None),
+        scan: std::sync::Arc::new(|_| Vec::new()),
+    });
+    let mut state = ProjectModalState { prober, ..Default::default() };
+    let _ = frame(&ctx, &mut state, &env);
+    let plain = std::env::temp_dir().join("plain.exe");
+    let odd = [r"\\host\share\a.exe", r"\??\UNC\host\share\a.exe", "//?/C:/a.exe"];
+    let tab = |id: u64, path: &Path| {
+        ImageTab::from_path_with_hash(id, path, vect_project::ImageKind::Pe, [1; 32])
+    };
+    let free = std::env::temp_dir().join("free.exe");
+    // Один и тот же список — у проекта и среди свободных.
+    for (path, listed_free) in [(&plain, false), (&free, true)] {
+        let mut samples: Vec<ImageTab> =
+            odd.iter().zip(1..).map(|(path, id)| tab(id, Path::new(path))).collect();
+        samples.push(tab(9, path));
+        if listed_free {
+            state.release_samples(&samples);
+        } else {
+            state.set_peek(cur.clone(), SamplesPeek::Ready(samples));
+        }
+        let _ = frame(&ctx, &mut state, &env);
+        assert!(state.prober.asked_for_test(path), "{}", path.display());
+        assert!(odd.iter().all(|odd| !state.prober.asked_for_test(Path::new(odd))));
+    }
 }
 
 #[test]

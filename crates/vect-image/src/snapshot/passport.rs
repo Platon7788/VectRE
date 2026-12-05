@@ -12,13 +12,13 @@
 //!
 //! Два входа: папка дампа целиком ([`seeds`], при открытии) и один PE из
 //! папки ([`of_module_file`]: `analysis_file` или захваченный файл модуля с
-//! тем же именем и той же базой).
+//! тем же именем и той же базой) — тем же открытием и его соседи.
 
 use std::path::Path;
 
-use rdex::facts::{DumpFolder, ProcessSnapshot, SnapshotModule};
+use rdex::facts::{ProcessSnapshot, SnapshotModule};
 
-use super::MANIFEST_NAME;
+use super::has_manifest;
 use crate::cancel::Cancel;
 use crate::seeds::{SeedEntry, SeedKind};
 
@@ -71,19 +71,31 @@ pub(crate) fn collect(
     Some(Passport { seeds, note })
 }
 
-/// Паспорт PE-файла `path` из папки дампа: рядом лежит манифест, папку
-/// открывает rdex, и среди её модулей есть модуль с этим именем файла
-/// (`analysis_file` или захваченный файл) и базой `base`. `None` — файл не
-/// из папки дампа, папка не открылась, модуль не найден, база другая (файл
-/// переложили или перебазировали) или затравок нет.
-pub(crate) fn of_module_file(path: &Path, base: u64, size: u64) -> Option<Passport> {
+/// Что одно открытие папки дампа даёт PE-файлу из неё: затравки паспорта и
+/// соседние модули ([`super::neighbours`]). Снимок папки после чтения
+/// отпускается: он держит тысячи дескрипторов.
+#[derive(Default)]
+pub(crate) struct FolderRead {
+    pub passport: Option<Passport>,
+    pub neighbours: super::neighbours::Neighbours,
+}
+
+/// Паспорт и соседи PE-файла `path` из папки дампа: рядом лежит манифест,
+/// папку открывает rdex, и среди её модулей есть модуль с этим именем файла
+/// (`analysis_file` или захваченный файл) и базой `base`. Пусто — файл не
+/// из папки дампа, папка не открылась, модуль не найден или база другая
+/// (файл переложили или перебазировали); `passport: None` — и затравок нет.
+pub(crate) fn of_module_file(path: &Path, base: u64, size: u64, bits: u32) -> FolderRead {
+    read_module_folder(path, base, size, bits).unwrap_or_default()
+}
+
+fn read_module_folder(path: &Path, base: u64, size: u64, bits: u32) -> Option<FolderRead> {
     let name = path.file_name()?;
     let folder = path.parent()?;
-    if !folder.join(MANIFEST_NAME).is_file() {
+    if !has_manifest(folder) {
         return None;
     }
-    let ro = Cancel::none().read_options();
-    let snap = DumpFolder::load(folder, &ro).ok()?.into_snapshot(&super::files()).ok()?;
+    let (snap, _) = super::load(folder, &Cancel::none()).ok()?;
     let same_name = |f: &Option<std::path::PathBuf>| {
         f.as_deref().and_then(Path::file_name).is_some_and(|f| f.eq_ignore_ascii_case(name))
     };
@@ -96,5 +108,9 @@ pub(crate) fn of_module_file(path: &Path, base: u64, size: u64) -> Option<Passpo
     }
     let modules: Vec<&SnapshotModule> = snap.modules().iter().collect();
     let hi = base.saturating_add(size);
-    collect(seeds(&snap, &modules), &|a| base <= a && a < hi, &name.to_string_lossy())
+    let passport =
+        collect(seeds(&snap, &modules), &|a| base <= a && a < hi, &name.to_string_lossy());
+    let world = super::world_of(&snap, bits);
+    let neighbours = super::neighbours::of_snapshot(&snap, world, bits, (base, size));
+    Some(FolderRead { passport, neighbours })
 }

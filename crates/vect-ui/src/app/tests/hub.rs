@@ -12,7 +12,11 @@ fn hub_samples_come_from_the_writer_and_a_pending_choice_opens_on_arrival() {
     app.handle_msg(opened_project(&path, BTreeMap::new()));
     app.project_modal.forget_peeks();
     app.open_project_sample(7);
-    assert_eq!(app.pending_open_sample, Some(7), "the choice waits for the list");
+    assert_eq!(
+        app.pending_open_sample.as_ref().map(|p| p.0),
+        Some(7),
+        "the choice waits for the list"
+    );
     assert!(matches!(app.project_modal.peek(&path), Some(project_hub::SamplesPeek::Loading)));
     assert!(app.view.images().is_empty());
     app.handle_msg(Msg::ProjectImages {
@@ -74,7 +78,7 @@ fn a_hub_delete_frees_the_samples_the_writer_read() {
     app.phase = Phase::Main;
     let gone = std::env::temp_dir().join(format!("vect-ui-hub-del-{}.vectre", std::process::id()));
     app.project_open = true;
-    let op = ProjectFileOp::Delete { path: gone.clone(), unreadable_ok: false, samples_dir: None };
+    let op = ProjectFileOp::Delete { path: gone.clone(), samples_dir: None };
     app.project_modal.exec_for_test(vec![project_hub::Action::File(op.clone())]);
     app.drive_hub();
     let tag = app.project_modal.inflight_tag().expect("the delete in flight");

@@ -42,29 +42,38 @@ macro_rules! sample_keys {
         "Samples leaving projects: {n}. Their function names, comments, Make function and region decisions move into the sample's saved analysis without a project; the function index in the old project is lost.",
     ),
     KnowledgeImported => (
-        "Сохранённый анализ перенесён в «{project}»: имён {names}, комментариев {comments}, «Сделать функцией» {seeds}, решений об областях {regions}; бывшее в проекте не тронуто ({kept})",
-        "The saved analysis went into «{project}»: {names} names, {comments} comments, {seeds} Make function, {regions} region decisions; what the project had stays ({kept})",
+        "Сохранённый анализ перенесён в «{project}»: имён {names}, комментариев {comments}, «Сделать функцией» {seeds}, решений об областях {regions}, прочего {other}; бывшее в проекте не тронуто ({kept})",
+        "The saved analysis went into «{project}»: {names} names, {comments} comments, {seeds} Make function, {regions} region decisions, {other} other; what the project had stays ({kept})",
     ),
     KnowledgeExported => (
-        "Знания образца из «{project}» сохранены в его анализе без проекта: имён {names}, комментариев {comments}, «Сделать функцией» {seeds}, решений об областях {regions}",
-        "The sample's knowledge from «{project}» is kept in its analysis without a project: {names} names, {comments} comments, {seeds} Make function, {regions} region decisions",
-    ),
-    /// Хвост тоста переноса в хранилище: `kept > 0`.
-    KnowledgeExportKept => (
-        "; по адресам: {kept} — в анализе без проекта уже были другие значения, они не заменены значениями проекта",
-        "; at {kept} address(es) the analysis without a project already held other values — they were not replaced by the project's",
+        "Знания образца из «{project}» сохранены в его анализе без проекта: имён {names}, комментариев {comments}, «Сделать функцией» {seeds}, решений об областях {regions}, прочего {other}",
+        "The sample's knowledge from «{project}» is kept in its analysis without a project: {names} names, {comments} comments, {seeds} Make function, {regions} region decisions, {other} other",
     ),
     KnowledgeExportedProject => (
-        "Проект «{project}» удаляется — знания его образцов сохранены в их анализе без проекта: имён {names}, комментариев {comments}, «Сделать функцией» {seeds}, решений об областях {regions}",
-        "Project «{project}» is being deleted — its samples' knowledge is kept in their analysis without a project: {names} names, {comments} comments, {seeds} Make function, {regions} region decisions",
+        "Проект «{project}» — в корзине Windows; знания его образцов добавлены в их анализ без проекта: имён {names}, комментариев {comments}, «Сделать функцией» {seeds}, решений об областях {regions}, прочего {other}",
+        "Project «{project}» is in the Windows Recycle Bin; its samples' knowledge was added to their analysis without a project: {names} names, {comments} comments, {seeds} Make function, {regions} region decisions, {other} other",
+    ),
+    /// Хвост тоста удалённого проекта: `kept > 0`.
+    KnowledgeExportKept => (
+        ". В анализе без проекта {samples} уже были другие значения ({kept}): они остались, а значения проекта — в его файле в корзине",
+        ". The analysis without a project of {samples} already held other values ({kept}): they stay, and the project's values are in its file in the Recycle Bin",
+    ),
+    /// Хвост тоста: в хранилище указан другой PDB.
+    KnowledgeOtherPdb => (
+        ". Указанный в проекте PDB туда не записан: там уже другой",
+        ". The PDB named in the project was not written there: another one is already named",
+    ),
+    KnowledgeNotCopied => (
+        "Проект «{project}» — в корзине Windows. Часть имён и комментариев в анализ без проекта не попала ({err}): они есть только в файле проекта в корзине",
+        "Project «{project}» is in the Windows Recycle Bin. Some names and comments did not get into the analysis without a project ({err}): they are only in the project file in the Recycle Bin",
     ),
     HubConfirmDeleteKept => (
-        "Имена функций, комментарии, «Сделать функцией» и решения об областях его семплов перейдут в их сохранённый анализ без проекта; индекс функций проекта будет потерян.",
-        "Its samples' function names, comments, Make function and region decisions move into their saved analysis without a project; the project's function index is lost.",
+        "Имена функций, комментарии и другие пометки его семплов добавятся в их сохранённый анализ без проекта; что там уже есть, не заменяется.",
+        "Function names, comments and other notes on its samples are added to their saved analysis without a project; what is already there is not replaced.",
     ),
-    HubConfirmDeleteLost => (
-        "Имена функций, комментарии и индекс его семплов будут потеряны вместе с файлом (каталог сохранённого анализа не задан).",
-        "Its samples' function names, comments and index are lost with the file (no saved-analysis folder is set).",
+    HubConfirmDeleteNotCopied => (
+        "Имена функций, комментарии и другие пометки его семплов останутся только в файле в корзине (каталог сохранённого анализа не задан).",
+        "Function names, comments and other notes on its samples stay only in the file in the Recycle Bin (no saved-analysis folder is set).",
     ),
     KnowledgeFailed => (
         "Сохранённый анализ не перенесён: {err}",

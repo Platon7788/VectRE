@@ -6,13 +6,11 @@
 //! - образец становится образцом проекта — «В проект» в хабе, перетаскивание
 //!   в проект, «Открыть в проекте» вкладки без проекта — сохранённый анализ
 //!   образца переносится в проект;
-//! - образец уходит из проекта в свободные — знания проекта о нём ложатся в
-//!   его хранилище, и запись удаляется только после этого (одно задание
-//!   писателя, `Job::RemoveImage`) и только если ничего не теряется: в
-//!   хранилище по тем же адресам другие значения или проект поправили во
-//!   время переноса — отказ, запись остаётся; так же — у каждого образца удаляемого
-//!   проекта (SCR-2b: писатель перед удалением файла, см.
-//!   `ProjectFileOp::Delete`);
+//! - образец уходит из проекта в свободные — знания проекта о нём целиком
+//!   ложатся в его хранилище, и только тогда уходит запись
+//!   (`Job::RemoveImage`); в хранилище другие значения — отказ, всё на месте;
+//! - проект удаляется — файл уходит в корзину Windows, и знания каждого его
+//!   образца дополняют его хранилище (SCR-2b, `worker::project_delete`);
 //! - «Импортировать сохранённый анализ» у образца проекта и «Очистить
 //!   сохранённый анализ» у любого образца с хранилищем — меню хаба
 //!   (хранилище другого формата так и убирают: оно не открывается и не
@@ -26,8 +24,8 @@ use std::path::{Path, PathBuf};
 use super::App;
 use crate::i18n::Key;
 use crate::project_hub;
-use crate::view::{ImageTab, record_of};
-use crate::worker::{Job, KnowledgeOp};
+use crate::view::{ImageTab, project_tab_id, record_of};
+use crate::worker::{Job, Kept, KnowledgeOp};
 
 impl App {
     /// Хранилище образца с sha256 `sha` (каталог хранилищ известен).
@@ -50,6 +48,8 @@ impl App {
     /// проекте уже свои (явный импорт — меню хаба).
     pub(super) fn on_added_image(&mut self, project: PathBuf, image: &ImageTab, existed: bool) {
         if !existed {
+            // Файл выбрал пользователь; записан его настоящий путь.
+            self.project_modal.choose(&image.path);
             self.import_stored(project, image.image_id, &image.sha256);
         }
     }
@@ -87,52 +87,62 @@ impl App {
                 return;
             }
         };
-        let counts = |text: &str| {
-            text.replace("{names}", &report.names.to_string())
-                .replace("{comments}", &report.comments.to_string())
-                .replace("{seeds}", &report.seeds.to_string())
-                .replace("{regions}", &report.regions.to_string())
-                .replace("{kept}", &report.kept.to_string())
-        };
         match op {
-            KnowledgeOp::Import { project, .. } => {
+            KnowledgeOp::Import { project, image_id, .. } => {
                 if report.imported() == 0 {
                     return;
                 }
-                // Проект открыт — вид, seed'ы живых слотов и владельцы заново.
-                if self.view.project_slot(&project).is_some() {
+                // Проект открыт — вид, seed'ы живых слотов и владельцы заново;
+                // вкладка образца открыта — и её маркеры с закладками.
+                if let Some(slot) = self.view.project_slot(&project) {
                     self.request_owners(&project);
                     self.send_job(Job::ReloadProjectOverlay { project: project.clone() });
+                    let tab = project_tab_id(slot, image_id).filter(|&id| self.tab_open(id));
+                    if let Some(tab) = tab {
+                        self.request_listing_marks(tab);
+                    }
                 }
-                let text = counts(loc.t(Key::KnowledgeImported))
+                let text = counts(loc.t(Key::KnowledgeImported), &report)
                     .replace("{project}", &project_hub::project_label(&project));
                 self.toasts.push_info(text);
-            }
-            KnowledgeOp::Export { ref project, .. }
-            | KnowledgeOp::ExportProject { ref project, .. } => {
-                // Другие значения в хранилище — всегда словами тоста, даже
-                // когда переносить было нечего.
-                if report.imported() == 0 && report.kept == 0 {
-                    return;
-                }
-                let key = if matches!(op, KnowledgeOp::ExportProject { .. }) {
-                    Key::KnowledgeExportedProject
-                } else {
-                    Key::KnowledgeExported
-                };
-                let mut text =
-                    counts(loc.t(key)).replace("{project}", &project_hub::project_label(project));
-                if report.kept > 0 {
-                    text.push_str(&counts(loc.t(Key::KnowledgeExportKept)));
-                    self.toasts.push_warn(text);
-                } else {
-                    self.toasts.push_info(text);
-                }
             }
             KnowledgeOp::Clear { store } => {
                 tracing::info!(store = %store.display(), "sample store cleared");
                 self.toasts.push_info(loc.t(Key::StoreCleared).to_owned());
             }
+        }
+    }
+
+    /// Знания проекта легли в хранилища образцов ([`crate::worker::Msg::KnowledgeKept`]).
+    pub(super) fn on_knowledge_kept(&mut self, project: &Path, deleted: bool, kept: &Kept) {
+        self.project_modal.stores_changed();
+        let loc = self.locale();
+        let label = project_hub::project_label(project);
+        if !kept.failed.is_empty() {
+            let err = kept.failed.join("; ");
+            tracing::warn!(project = %project.display(), %err, "knowledge not copied");
+            let text = loc.t(Key::KnowledgeNotCopied).replace("{err}", &err);
+            self.toasts.push_warn(text.replace("{project}", &label));
+        }
+        // Другие значения в хранилище — всегда словами тоста, даже когда
+        // переносить было нечего.
+        let report = &kept.report;
+        if report.imported() == 0 && report.kept == 0 && !report.other_pdb {
+            return;
+        }
+        let key = if deleted { Key::KnowledgeExportedProject } else { Key::KnowledgeExported };
+        let mut text = counts(loc.t(key), report).replace("{project}", &label);
+        if report.other_pdb {
+            text.push_str(loc.t(Key::KnowledgeOtherPdb));
+        }
+        if report.kept > 0 {
+            let tail = counts(loc.t(Key::KnowledgeExportKept), report);
+            text.push_str(&tail.replace("{samples}", &kept.clashing.join(", ")));
+        }
+        if report.kept > 0 || report.other_pdb {
+            self.toasts.push_warn(text);
+        } else {
+            self.toasts.push_info(text);
         }
     }
 
@@ -149,4 +159,14 @@ impl App {
             self.send_job(Job::Knowledge { op });
         }
     }
+}
+
+/// Текст с числами отчёта переноса.
+fn counts(text: &str, report: &vect_project::ImportReport) -> String {
+    text.replace("{names}", &report.names.to_string())
+        .replace("{comments}", &report.comments.to_string())
+        .replace("{seeds}", &report.seeds.to_string())
+        .replace("{regions}", &report.regions.to_string())
+        .replace("{other}", &report.other.to_string())
+        .replace("{kept}", &report.kept.to_string())
 }

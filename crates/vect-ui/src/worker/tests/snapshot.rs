@@ -17,8 +17,14 @@ fn the_dump_header_counts_module_images_read_from_disk() {
     push_dump_meta(&mut texts, &meta);
     assert!(texts.is_empty(), "{texts:?}");
     meta.headerless_modules = vec![module(0x1000, true), module(0x9000, false)];
+    meta.module_files = true;
     push_dump_meta(&mut texts, &meta);
     assert_eq!(texts, ["Module images   : 1 read from disk, 1 not found (no page in the dump)"]);
+    // Файлы модулей не искались: пользователь этого не выбирал.
+    let mut texts = Vec::new();
+    let headerless_modules = vec![module(0x9000, false)];
+    push_dump_meta(&mut texts, &vect_image::DumpMeta { headerless_modules, ..Default::default() });
+    assert_eq!(texts, ["Module images   : 1 not read: no page in the dump, files not looked for"]);
 }
 
 #[test]

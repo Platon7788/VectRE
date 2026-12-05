@@ -238,7 +238,7 @@ fn live_out_candidates_name_the_reaching_value_of_every_register_slot() {
 #[test]
 fn an_incomplete_function_is_refused() {
     let (lifted, cfg) = lift(|a| {
-        a.hlt()?;
+        a.enter(0x10u32, 0u32)?;
         a.ret()
     });
     assert!(!lifted.is_complete());

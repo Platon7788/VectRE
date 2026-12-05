@@ -120,6 +120,33 @@ pub struct ReturnHints {
     /// declaration is in
     /// [`void_grounded`](Self::void_grounded).
     pub declared: Vec<(u64, super::Return)>,
+    /// x86: the calls through an import slot (`call [__imp_X]`), each with
+    /// the registers the import may take ([`ImportRegs`]). What an import
+    /// hands back is only what it is handed (`edx_calls`); any other call
+    /// without a signature — an indirect one, code not found as a function
+    /// — may hand back anything. By address, ascending.
+    pub imports: Vec<(u64, ImportRegs)>,
+}
+
+/// x86: the registers an import may take besides its stack arguments
+/// ([`ReturnHints::imports`], module `edx_calls`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportRegs {
+    /// `ecx`: unless its convention is known to take no register (a
+    /// declared `__cdecl` or `__stdcall`) — `this` of a `__thiscall`, the
+    /// first argument of a `__fastcall`, and anything of an import whose
+    /// convention nobody knows (an undecorated name, an ordinal).
+    pub ecx: bool,
+    /// `edx`: unless the import is declared to return `edx:eax` (`__int64
+    /// _time64(..)`) and takes no argument there — any other may leave it
+    /// as it found it (`GetLastError` does not touch `edx`), handing the
+    /// caller's `edx` back.
+    pub edx: bool,
+}
+
+impl ImportRegs {
+    /// Both: an import whose convention and result nobody knows.
+    pub const ANY: ImportRegs = ImportRegs { ecx: true, edx: true };
 }
 
 /// Whether a callee of the function's own call-graph component, its current

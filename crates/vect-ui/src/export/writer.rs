@@ -1,6 +1,6 @@
 //! Поток записи экспорта: куски из канала → `<путь>.part` → `<путь>`.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -44,7 +44,10 @@ impl Writer {
     /// разбудить UI, когда итог готов.
     pub(super) fn spawn(path: &Path, wake: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Self> {
         let part = part_path(path);
-        let file = File::create(&part)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        let file = vect_perf::recorded_path::open_own(&part, &options)?;
+        file.set_len(0)?;
         let (tx, rx) = sync_channel(CHANNEL_CHUNKS);
         let slot = Arc::new(Mutex::new(None));
         let thread_slot = Arc::clone(&slot);
@@ -153,5 +156,23 @@ fn run(rx: Receiver<Msg>, file: File, part: &Path, target: &Path) -> Outcome {
                 return Outcome::Aborted;
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// Экспорт в присланную папку: имя временного файла заняла ссылка.
+    #[test]
+    fn a_part_file_that_is_a_link_is_not_written_through() {
+        let dir = vect_perf::app_dir::for_tests();
+        let (target, victim) = (dir.join("t.tsv"), dir.join("victim.txt"));
+        std::fs::write(&victim, "theirs").unwrap();
+        if crate::odd_link::odd_link(&victim, &part_path(&target)) {
+            assert!(Writer::spawn(&target, Arc::new(|| {})).is_err());
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "theirs");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

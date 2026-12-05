@@ -2,12 +2,12 @@
 
 use super::byte_fit::byte_fit;
 use super::caller_return::OwnReturn;
-use super::exit_points::restores_low;
+use super::edx_calls::CallKind;
 use super::exit_values::{
-    FloatLeaf, IntLeaves, block_value, hi_feeds, high_half_value, loaded, payload_unshared,
-    stored_only, use_counts, widen, width_of, zero_written,
+    FloatLeaf, IntLeaves, block_value, hi_feeds, high_half_value, left_over, loaded,
+    payload_unshared, stored_only, use_counts, widen, width_of, zero_written,
 };
-use super::kept_edx::{CallEdx, EdxAtExits, ExitEdx, edx_at_exits};
+use super::kept_edx::{CallEdx, EdxAtExits, EdxCall, EdxScope, ExitEdx, edx_at_exits};
 use super::tail_ret::{TailRet, guessed_width, tail_callee_ret};
 use super::word_pair::{LowWord, low_word, pair_high};
 use super::*;
@@ -208,6 +208,12 @@ pub(super) fn infer_return(
             match ssa.values[x.index()].origin {
                 Origin::Phi => stack
                     .extend(phi_args.get(&x).into_iter().flat_map(|a| a.iter().map(|&(_, y)| y))),
+                // A register a helper changed: a clobber, as after a call.
+                Origin::Op if left_over(ssa, defs, x) => {
+                    out.all_int = false;
+                    out.skipped = true;
+                    out.fits = false;
+                }
                 Origin::Op => {
                     out.counts = true;
                     let s = !is_read(x) && payload_unshared(ssa, defs, x, &uses, hi, &feeds_hi);
@@ -468,7 +474,7 @@ pub(super) fn infer_return(
     // ([`FloatLeaf::Read`]), and whether some exit has no own `xmm0`
     // evidence at all.
     let (mut float_read, mut float_bare): (Option<u16>, bool) = (None, false);
-    // An indirect tail into an import declared `void` (`void_leaf` of a
+    // A tail into an import declared `void` (`void_leaf` of a
     // tail; `own_int` holds that one).
     let mut void_tail = false;
     for &(block, index) in points {
@@ -570,10 +576,11 @@ pub(super) fn infer_return(
                     None => {
                         // An import declared `void` is a grounded one, as at
                         // a call leaf.
-                        void_tail |= indirect;
+                        let import = indirect || grounded(op.addr);
+                        void_tail |= import;
                         // An inferred `void` beside an own high half is no
                         // evidence against it (`side_tail` above).
-                        if indirect || !side_tail {
+                        if import || !side_tail {
                             wide_everywhere = false;
                         }
                         int_everywhere = false;
@@ -782,13 +789,22 @@ pub(super) fn infer_return(
     // A target or callee at the fixpoint's bottom may keep `edx` (no
     // evidence either way), and so may one whose `edx:eax` is no more than
     // a `Hypothesis`.
-    let edx = abi.ret_hi.map_or(EdxAtExits::default(), |hi| {
+    let edx = abi.ret_hi.map_or(EdxAtExits::default(), |_| {
         let found = |at: u64| callees.iter().find(|&&(a, _)| a == at).map(|&(_, sig)| sig);
         let exit = |b: usize, i: usize| {
             let op = &ssa.blocks[b].ops[i];
             match op.code {
                 OpCode::Return => ExitEdx::Here,
-                OpCode::BranchInd => ExitEdx::Foreign,
+                // An indirect tail into an import declared to return
+                // `edx:eax` (`jmp [__imp__time64]`): by its declaration
+                // `edx` is the high half of its result.
+                OpCode::BranchInd if wide_sure(declared(op.addr)) => {
+                    ExitEdx::Wide(RetFact::own(op.addr, ProofRole::EdxNotOwn, true))
+                }
+                // Any other indirect tail: into any function of the image,
+                // or an import handed the caller's own stack arguments
+                // ([`super::edx_calls`]) — it may keep `edx`.
+                OpCode::BranchInd => ExitEdx::MayKeep,
                 _ if bottom(op.addr) => ExitEdx::MayKeep,
                 _ => match tail_callee_ret(ssa, callees, &exits.balanced_tails, b, i) {
                     Some(TailRet::Never) => ExitEdx::Ignore,
@@ -800,18 +816,34 @@ pub(super) fn infer_return(
                 },
             }
         };
-        let call = |at: u64| match found(at) {
-            _ if bottom(at) => CallEdx::MayKeep,
-            Some(sig) if wide_sure(sig.ret) => {
-                CallEdx::NotOwn(RetFact::callee(at, ProofRole::EdxNotOwn, sig.ret))
-            }
-            Some(_) => CallEdx::MayKeep,
-            // An import, an indirect call: the compiler cannot know it keeps
-            // `edx` (a declared `edx:eax` returns it).
-            None => CallEdx::NotOwn(RetFact::own(at, ProofRole::EdxNotOwn, true)),
+        let call = |at: u64| {
+            let sig = found(at);
+            // A found callee's results, code not found as a function's and
+            // an indirect call's (any function of the image) may be
+            // anything this function's caller supplies; an import's only
+            // what it is handed ([`super::edx_calls`]).
+            let kind = match hints.imports.binary_search_by_key(&at, |&(a, _)| a) {
+                Ok(i) if sig.is_none() => CallKind::Import(hints.imports[i].1),
+                _ => CallKind::Found,
+            };
+            let edx = match sig {
+                _ if bottom(at) => CallEdx::MayKeep,
+                Some(sig) if wide_sure(sig.ret) => {
+                    CallEdx::NotOwn(RetFact::callee(at, ProofRole::EdxNotOwn, sig.ret))
+                }
+                // An import: its `edx` is its own unless one of its inputs
+                // may be the caller's — `edx` at the call among them, which
+                // an import not touching it hands back; a declared
+                // `edx:eax` writes it (`edx_at_exits` asks the numbering).
+                None if kind != CallKind::Found => {
+                    CallEdx::NotOwn(RetFact::own(at, ProofRole::EdxNotOwn, true))
+                }
+                _ => CallEdx::MayKeep,
+            };
+            EdxCall { edx, kind, declared: wide_sure(declared(at)) }
         };
-        let restored = |v: ValueId| restores_low(ssa, frame, defs, v, hi, abi.ptr);
-        edx_at_exits(ssa, defs, calls, entries, &phi_args, exits, hi, exit, call, restored)
+        let scope = EdxScope { ssa, defs, calls, entries, phi_args: &phi_args, exits, abi, frame };
+        edx_at_exits(&scope, exit, call)
     });
     let (ret, readers) = super::caller_return::decide(
         abi,
@@ -829,6 +861,7 @@ pub(super) fn infer_return(
             hi_kept: edx.kept,
             hi_unsure: edx.unsure,
             float_guessed,
+            float_everywhere: !float_bare,
         },
     );
     // Whether the own evidence fits a byte, whatever the callers decided

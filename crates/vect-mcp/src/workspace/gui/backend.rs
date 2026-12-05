@@ -298,10 +298,8 @@ impl Gui {
                 // агенту текст отдельного сервера: разбор тем же путём, что у
                 // него (`headless::open_slot`). Только на отказе; разобрался —
                 // значит, дело не в файле, и остаётся текст GUI.
-                let shown = path.clone();
                 let parsed = tokio::task::spawn_blocking(move || {
-                    let path = Path::new(&shown);
-                    vect_db::open_path_with_sidecar(path, &vect_image::Cancel::none()).err()
+                    vect_db::open_path_with_sidecar(&key, &vect_image::Cancel::none()).err()
                 })
                 .await;
                 match parsed {

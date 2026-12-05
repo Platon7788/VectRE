@@ -6,21 +6,25 @@
 //! [`PerfReport`]. У отчёта две печати: [`PerfReport::human_line`] на языке
 //! программы и [`PerfReport::machine_line`] — `perf v=5 key=value …` с
 //! постоянными ключами и сборкой, чтобы сравнивать прогоны разных версий.
+//! Для файла человеку строка раскрыта в блок ([`PerfReport::block`]).
 //! Ключи и примеры — `docs/perf-log.md`.
 //!
 //! [`publish`] отдаёт отчёт в журнал (`tracing`, цель `vect_perf`, уровень
 //! `info` — машинная строка), слушателям ([`add_listener`]: UI пишет строку
-//! человеку в консоль и обе — в `logs/perf.log`, CLI с `--perf` печатает их в
-//! stderr) и в кольцо последних ([`recent`]: инструмент MCP `perf`).
+//! человеку в консоль, блок — в `logs/perf.log`, машинную — в
+//! `logs/perf-machine.log`; CLI с `--perf` печатает обе строки в stderr) и в кольцо последних ([`recent`]: инструмент MCP `perf`).
 
 pub mod app_dir;
+mod block;
 mod build;
+pub mod chosen_paths;
 mod file;
 pub mod governor;
 mod human;
 pub mod live_heap;
 pub mod locations;
 mod meter;
+pub mod recorded_path;
 mod report;
 pub mod stamp;
 mod sys;
@@ -40,6 +44,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+pub use block::{LocalTime, start_block};
 pub use build::{BuildInfo, build_info, set_build};
 pub use file::RotatingFile;
 pub use human::{Lang, bytes, decimal, duration, group};
@@ -67,6 +72,25 @@ pub struct DiskSpace {
 #[must_use]
 pub fn disk_space(path: &Path) -> Option<DiskSpace> {
     sys::disk_space(path).map(|(free, total)| DiskSpace { free, total })
+}
+
+/// Первая строка `main` каждой программы: библиотеку по имени Windows ищет
+/// только в папке программы и в своей. Иначе она берёт `dxcompiler.dll` и из
+/// текущей папки — той, что прислали вместе с образцом, — и из `PATH`.
+///
+/// # Panics
+/// Windows отказала — программа не должна работать дальше.
+pub fn own_libraries_only() {
+    sys::own_libraries_only();
+}
+
+/// То же для библиотек, которые Windows загружает до `main` (`VCRUNTIME140.dll`):
+/// зовёт build-скрипт программы.
+pub fn link_own_libraries_only() {
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // LOAD_LIBRARY_SEARCH_DEFAULT_DIRS.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x1000");
+    }
 }
 
 /// Сколько последних отчётов держит [`recent`].

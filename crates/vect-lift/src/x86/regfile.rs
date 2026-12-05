@@ -30,6 +30,13 @@ pub fn xmm(n: u8) -> Varnode {
     Varnode::reg(XMM_BASE + u64::from(n) * 16, 16)
 }
 
+/// The condition code `C0` of the x87 status word: less, or unordered.
+pub const C0: Varnode = Varnode { space: vect_ir::Space::Register, offset: 224, size: 1 };
+/// `C2`: unordered.
+pub const C2: Varnode = Varnode { space: vect_ir::Space::Register, offset: 225, size: 1 };
+/// `C3`: equal, or unordered.
+pub const C3: Varnode = Varnode { space: vect_ir::Space::Register, offset: 226, size: 1 };
+
 /// Начало стека x87: логическая позиция `ST(k)` лежит по `X87_BASE + k * 8`.
 ///
 /// Восемь байт на позицию — double, который она держит (модель — в
@@ -193,10 +200,11 @@ pub fn is_general_purpose(reg: R) -> bool {
 /// проверяет по всем регистрам iced.
 pub fn layout() -> RegisterLayout {
     let mut slots: Vec<Varnode> = (0..16).map(|n| Varnode::reg(n * 8, 8)).collect();
-    let flags = [CF, PF, AF, ZF, SF, OF, DF];
-    slots.extend(flags);
+    let flags = [CF, PF, AF, ZF, SF, OF, DF, C0, C2, C3];
+    slots.extend(&flags[..7]);
     slots.extend([RIP, FS_BASE, GS_BASE]);
     slots.extend((0..8).map(st));
+    slots.extend(&flags[7..]);
     slots.extend((0..16).map(xmm));
     RegisterLayout::new(slots, flags.to_vec())
 }

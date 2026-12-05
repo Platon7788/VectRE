@@ -78,6 +78,10 @@ pub(super) fn emit_switch(
             emit_simple(p, indent + 2, "break;", None);
         }
     }
+    // C11 wants a statement after a label.
+    if p.text.ends_with(":\n") {
+        emit_simple(p, indent + 2, "break;", None);
+    }
     p.indent(indent);
     p.write("}\n");
 }

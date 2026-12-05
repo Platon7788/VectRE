@@ -6,6 +6,7 @@ mod autoanalyze_strip;
 mod basics;
 mod dock1;
 mod dup;
+mod emulate;
 mod export;
 mod fix_rn;
 mod functions_table;
@@ -24,6 +25,7 @@ mod notices;
 mod palette;
 mod places;
 mod project;
+mod recorded;
 mod rgn;
 mod rgn3;
 mod sample_tabs;
@@ -129,11 +131,17 @@ fn queued_of(app: &App, image_id: u64) -> usize {
     app.autoanalyze.get(&image_id).map_or(0, |s| s.queue.len())
 }
 
+/// Образец проекта; его файл есть: об образце, которого нет на месте, VectRE
+/// спрашивает.
 fn project_tab(id: u64, name: &str) -> crate::view::ImageTab {
+    let path = std::env::temp_dir().join(name);
+    if !path.exists() {
+        std::fs::write(&path, b"MZ").expect("a sample file");
+    }
     crate::view::ImageTab {
         image_id: id,
         name: name.into(),
-        path: PathBuf::from(name),
+        path,
         kind: ImageKind::Pe,
         bits: 64,
         base: 0x1400_0000,

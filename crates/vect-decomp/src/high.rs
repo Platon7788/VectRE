@@ -36,8 +36,10 @@ pub(crate) mod division;
 mod facts;
 pub use facts::slot_loads;
 mod param_slots;
+mod passing;
 use facts::*;
 use param_slots::ParamSlots;
+pub use passing::Passing;
 mod provenance;
 mod remap;
 use remap::*;
@@ -192,6 +194,28 @@ impl CallTarget {
     }
 }
 
+/// What the machine hands over at the call at `addr` and C must declare: the
+/// callee's result, which arguments are `double`s, and where they go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallType {
+    pub addr: u64,
+    pub ret: CallResult,
+    /// Bit `i`: argument `i` is passed as a `double` (a vector register, or
+    /// an import's declared parameter). Its High value is the bits.
+    pub doubles: u64,
+    pub passing: Passing,
+}
+
+/// The result of a callee by its signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallResult {
+    /// The callee has no signature.
+    Unknown,
+    Void,
+    /// Kind and bytes.
+    Value(ValueKind, u16),
+}
+
 /// Блок High: те же границы и рёбра, что у SSA, операторы вместо операций.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HighBlock {
@@ -268,11 +292,15 @@ pub struct HighFunc {
     /// (the callee's [`crate::OutParam`]): `(call address, argument index,
     /// bytes)`. The printer marks such an argument `/* written by callee */`.
     pub callee_writes: Vec<(u64, usize, u16)>,
-    /// Instruction addresses of stores that only hand a tail call its
-    /// stack argument (`crate::frame_dead::tail_arg_stores`), ascending:
-    /// High keeps them (the slot is the caller's memory), the printer folds
-    /// them into the call's argument instead of a local of their own.
-    pub tail_arg_stores: Vec<u64>,
+    /// What each call hands over, as far as C has to know it ([`CallType`]),
+    /// by call address. A High built by hand has none: integers.
+    pub call_types: Vec<CallType>,
+    /// Instruction addresses of stores the printer is silent about, ascending:
+    /// those that only hand a tail call its stack argument
+    /// (`crate::frame_dead::tail_arg_stores`) and those that only let x87 load
+    /// a value (`crate::frame_dead::unread_spills`). The value prints where it
+    /// is used. High keeps the stores: the machine's memory is the same.
+    pub silent_stores: Vec<u64>,
     /// Offsets in [`Self::stack`] all count from SP at entry, so a local
     /// object ends at or below the return address (offset 0): false only for
     /// a realigned frame (`and esp, -64`), whose locals count from the
@@ -329,7 +357,8 @@ impl HighFunc {
             ret_values: Vec::new(),
             stack: Vec::new(),
             callee_writes: Vec::new(),
-            tail_arg_stores: Vec::new(),
+            call_types: Vec::new(),
+            silent_stores: Vec::new(),
             frame_top_known: false,
             balanced_purge: None,
             aligned_end: None,
@@ -543,8 +572,14 @@ pub fn build_high(
         ret_values,
         stack,
         callee_writes: b.callee_writes,
-        tail_arg_stores: {
-            let mut v = b.tail_arg_stores;
+        call_types: {
+            let mut v = b.call_types;
+            v.sort_by_key(|t| t.addr);
+            v.dedup_by_key(|t| t.addr);
+            v
+        },
+        silent_stores: {
+            let mut v = b.silent_stores;
             v.sort_unstable();
             v.dedup();
             v
@@ -610,8 +645,10 @@ struct Builder<'a> {
     merge_writes: Vec<(usize, VarId, Operand)>,
     /// [`HighFunc::callee_writes`].
     callee_writes: Vec<(u64, usize, u16)>,
-    /// [`HighFunc::tail_arg_stores`].
-    tail_arg_stores: Vec<u64>,
+    /// [`HighFunc::call_types`].
+    call_types: Vec<CallType>,
+    /// [`HighFunc::silent_stores`].
+    silent_stores: Vec<u64>,
     /// [`HighFunc::indexed_loads`], [`HighFunc::indexed_stores`].
     indexed_loads: Vec<(ExprId, IndexedObject)>,
     indexed_stores: Vec<(u64, IndexedObject)>,

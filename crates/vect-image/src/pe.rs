@@ -347,7 +347,7 @@ impl Image {
         let mut diagnostics = std::mem::take(&mut found);
         diagnostics.extend(more);
         if let Some(meta) = &image.dump_meta {
-            diagnostics.extend(minidump::headerless_lines(&meta.headerless_modules));
+            diagnostics.extend(minidump::headerless_lines(meta));
         }
         // F26 (R26.3): почему у модуля нет образа с диска — строкой на модуль.
         if let Inner::Dump(d) = &mut image.inner {
@@ -549,11 +549,10 @@ impl Image {
         // Не `debug_assert!`: `never_panics` и fuzz `image_open` идут в
         // debug, и на враждебном входе rdex вправе отбросить таблицу.
         // Строка диагностики; `rdex_parity` и корпус требуют её отсутствия.
-        let discarded = dirs.parsed(&pe).discarded().join("; ");
-        if !discarded.is_empty() {
-            diagnostics
-                .push(format!("rdex discarded the exception table VectRE read: {discarded}"));
-        }
+        diagnostics.extend(
+            (dirs.parsed(&pe).discarded().iter())
+                .map(|d| format!("rdex discarded the exception table VectRE read: {d}")),
+        );
         let imports = crate::imports::imports_of_pe(base, &dirs);
         diagnostics.extend(export_notes);
         diagnostics.extend(exports.refused);

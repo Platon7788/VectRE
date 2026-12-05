@@ -321,7 +321,8 @@ fn a_shared_return_is_the_join_and_is_printed_once() {
     assert_eq!(copy_stats(&high, &p.value).copied(), 0, "{:?}", p.value);
     let abi = Abi::for_bits(64);
     let text = emit_c(&high, &p.value, &Signature::bottom(&abi), ORIGIN, 64, None).text;
-    assert_eq!(text.matches("return").count(), 1, "{text}");
+    // It is the end of a `void` function, where C needs none; an arm with a copy would show one.
+    assert_eq!(text.matches("return").count(), 0, "{text}");
     for ecx in [0u64, 1] {
         let mut s = states()[0].clone();
         s.gp[1] = ecx;

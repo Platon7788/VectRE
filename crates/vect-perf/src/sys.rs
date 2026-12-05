@@ -54,6 +54,27 @@ pub(crate) fn disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
     imp::disk_space(path)
 }
 
+/// Куда ведёт имя DOS (`D:`) в таблице имён системы (`\Device\HarddiskVolume3`);
+/// сам том не трогается — отключённый сетевой диск не ждёт.
+pub(crate) fn dos_device(name: &str) -> Option<String> {
+    imp::dos_device(name)
+}
+
+/// Windows считает диск `D:` диском этой машины, а не сетевым.
+pub(crate) fn is_own_disk(drive: &str) -> bool {
+    imp::is_own_disk(drive)
+}
+
+/// См. [`crate::LocalTime::now`].
+pub(crate) fn local_time() -> Option<crate::LocalTime> {
+    imp::local_time()
+}
+
+/// См. [`crate::own_libraries_only`].
+pub(crate) fn own_libraries_only() {
+    imp::own_libraries_only();
+}
+
 #[cfg(all(windows, feature = "measure"))]
 #[allow(unsafe_code)]
 mod imp {
@@ -158,6 +179,67 @@ mod imp {
         };
         (ok != 0).then_some((avail, total))
     }
+
+    pub(crate) fn local_time() -> Option<crate::LocalTime> {
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+
+        let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+        // SAFETY: единственный указатель — на живую локальную структуру.
+        unsafe { GetLocalTime(&mut t) };
+        Some(crate::LocalTime {
+            year: t.wYear,
+            month: t.wMonth,
+            day: t.wDay,
+            hour: t.wHour,
+            minute: t.wMinute,
+            second: t.wSecond,
+        })
+    }
+
+    pub(crate) fn own_libraries_only() {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, SetDefaultDllDirectories,
+        };
+        // SAFETY: без указателей; флаг — один из названных в документации.
+        let ok = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) };
+        assert!(ok != 0, "Windows did not restrict the DLL search");
+    }
+
+    /// Windows загрузила библиотеку `name` по имени.
+    #[cfg(test)]
+    pub(crate) fn loads(name: &str) -> bool {
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: строка кончается нулём; тест грузит копию системной библиотеки.
+        let module = unsafe { LoadLibraryW(name.as_ptr()) };
+        // SAFETY: дескриптор только что загруженной библиотеки.
+        !module.is_null() && unsafe { FreeLibrary(module) } != 0
+    }
+
+    pub(crate) fn is_own_disk(drive: &str) -> bool {
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+        let root: Vec<u16> = drive.encode_utf16().chain([u16::from(b'\\'), 0]).collect();
+        // SAFETY: строка кончается нулём и живёт до конца вызова.
+        let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+        // Съёмный, постоянный, CD, в памяти; 4 — сетевой.
+        matches!(kind, 2 | 3 | 5 | 6)
+    }
+
+    pub(crate) fn dos_device(name: &str) -> Option<String> {
+        use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let mut target = [0u16; 1024];
+        // SAFETY: `name` кончается нулём; `target` — буфер названной длины.
+        let len =
+            unsafe { QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+        // Первая строка — нынешнее назначение, дальше прежние.
+        let first = target.get(..len as usize)?.split(|&c| c == 0).next()?;
+        (!first.is_empty()).then(|| String::from_utf16_lossy(first))
+    }
 }
 
 #[cfg(not(all(windows, feature = "measure")))]
@@ -188,8 +270,22 @@ mod imp {
         None
     }
 
+    pub(crate) fn local_time() -> Option<crate::LocalTime> {
+        None
+    }
+
     pub(crate) fn disk_space(_: &std::path::Path) -> Option<(u64, u64)> {
         None
+    }
+
+    pub(crate) fn own_libraries_only() {}
+
+    pub(crate) fn dos_device(_: &str) -> Option<String> {
+        None
+    }
+
+    pub(crate) fn is_own_disk(_: &str) -> bool {
+        false
     }
 }
 
@@ -211,6 +307,29 @@ pub(crate) mod tests {
         assert!(process_cpu().expect("process cpu") >= after);
         let h = ThreadHandle::current().expect("handle");
         assert!(h.cpu().expect("handle cpu") >= after);
+    }
+
+    /// В текущей папке лежит библиотека с нужным именем: её прислали с образцом.
+    #[test]
+    fn a_library_in_the_current_folder_is_not_loaded_by_name() {
+        const NAME: &str = "sys::tests::a_library_in_the_current_folder_is_not_loaded_by_name";
+        crate::test_process::isolated(NAME, "VECT_PLANTED_LIBRARY_CHILD", || {
+            let dir = std::env::temp_dir().join(format!("vect-planted-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("folder");
+            let system = std::env::var_os("SystemRoot").expect("SystemRoot");
+            let real = std::path::Path::new(&system).join("System32/version.dll");
+            std::fs::copy(real, dir.join("vectre-planted.dll")).expect("a harmless library");
+            std::env::set_current_dir(&dir).expect("current folder");
+            let before = imp::loads("vectre-planted.dll");
+            crate::own_libraries_only();
+            let after = imp::loads("vectre-planted.dll");
+            let system = imp::loads("d3dcompiler_47.dll");
+            std::env::set_current_dir(std::env::temp_dir()).expect("leave the folder");
+            std::fs::remove_dir_all(&dir).expect("cleanup");
+            assert!(before, "Windows looks in the current folder unless told otherwise");
+            assert!(!after, "the library beside the sample was loaded");
+            assert!(system, "the system's own libraries still load");
+        });
     }
 
     #[test]

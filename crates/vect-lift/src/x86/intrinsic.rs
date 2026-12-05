@@ -29,6 +29,7 @@ use vect_ir::{IntrinsicId, Op, OpCode, Varnode};
 
 use super::operand::{Emitter, op_size, read_operand, write_operand, write_register};
 use super::regfile;
+use super::x87::is_x87_call;
 use crate::LiftError;
 
 /// Мнемоники, которые эта стадия отдаёт в `INTRINSIC`.
@@ -40,13 +41,14 @@ pub(super) fn is_intrinsic(m: Mnemonic) -> bool {
     matches!(
         m,
         M::Cpuid | M::Rdtsc | M::Rdtscp | M::Xgetbv | M::Int3 | M::Int
+            | M::Int1 | M::Ud0 | M::Ud1 | M::Ud2
             // Слово управления SSE: MXCSR в модели регистров нет, узел
             // читает или пишет его непрозрачно (`__filter_x86_sse2_floating_point_exception`
             // в CRT x86, `_mm_getcsr`/`_mm_setcsr`).
             | M::Stmxcsr | M::Ldmxcsr
             // Скалярный FP.
             | M::Addsd | M::Subsd | M::Mulsd | M::Divsd | M::Sqrtsd | M::Minsd | M::Maxsd
-            | M::Addss | M::Subss | M::Mulss | M::Divss | M::Sqrtss
+            | M::Addss | M::Subss | M::Mulss | M::Divss | M::Sqrtss | M::Minss | M::Maxss
             | M::Comisd | M::Ucomisd | M::Comiss | M::Ucomiss
             | M::Cvtsi2sd | M::Cvtsi2ss | M::Cvttsd2si | M::Cvtsd2si | M::Cvtss2sd | M::Cvtsd2ss
             | M::Cvttss2si | M::Cvtss2si
@@ -65,6 +67,15 @@ pub(super) fn is_intrinsic(m: Mnemonic) -> bool {
             | M::Pextrb | M::Pextrw | M::Pextrd | M::Pextrq
             | M::Pinsrb | M::Pinsrw | M::Pinsrd | M::Pinsrq
     )
+}
+
+/// Whether the node is an instruction that ends the program's path: `int3`,
+/// `int 29h` (`__fastfail`), `ud2`.
+#[must_use]
+pub fn is_trap(id: IntrinsicId) -> bool {
+    let code = Code::try_from(id.0 as usize).map(Code::mnemonic);
+    use Mnemonic as M;
+    matches!(code, Ok(M::Int3 | M::Int | M::Int1 | M::Ud0 | M::Ud1 | M::Ud2))
 }
 
 /// Ноль операций: подсказки и барьеры без архитектурного эффекта в
@@ -95,6 +106,8 @@ pub(super) fn is_hint(m: Mnemonic) -> bool {
             // задача Remu H2. Пока — именуем инструкцию, чтобы census-ворота
             // не видели «refused» на 32-битных бинарях (`SysWOW64\\notepad.exe`
             // в новых Win11-обновлениях). Без имени лифтер молчаливо отказывал.
+            // `wait` raises the pending x87 exceptions, which are masked.
+            | M::Wait
             | M::Fnclex
             | M::Fclex
     )
@@ -145,6 +158,8 @@ fn scalar_lane(m: Mnemonic, i: u32) -> Option<u16> {
         | M::Mulss
         | M::Divss
         | M::Sqrtss
+        | M::Minss
+        | M::Maxss
         | M::Comiss
         | M::Ucomiss
         | M::Cmpss => Some(4),
@@ -176,7 +191,7 @@ fn lane_of(insn: &Instruction, i: u32, lane: u16) -> Result<Varnode, LiftError> 
 /// Не `read_operand`: тот берёт ширину у соседнего операнда, что верно для
 /// арифметики (`add rax, 1` считает в восьми байтах) и неверно здесь —
 /// `pshufd xmm, xmm, imm8` сделало бы из байта шестнадцатибайтовую константу.
-fn immediate_width(kind: OpKind) -> Option<u16> {
+pub(super) fn immediate_width(kind: OpKind) -> Option<u16> {
     match kind {
         OpKind::Immediate8 => Some(1),
         OpKind::Immediate16 | OpKind::Immediate8to16 => Some(2),
@@ -186,14 +201,14 @@ fn immediate_width(kind: OpKind) -> Option<u16> {
     }
 }
 
-fn reads(access: OpAccess) -> bool {
+pub(super) fn reads(access: OpAccess) -> bool {
     matches!(
         access,
         OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
     )
 }
 
-fn writes(access: OpAccess) -> bool {
+pub(super) fn writes(access: OpAccess) -> bool {
     matches!(
         access,
         OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
@@ -204,7 +219,7 @@ fn writes(access: OpAccess) -> bool {
 ///
 /// Флаг вне модели (IF, AC, флаги x87) — отказ всей инструкции: узел,
 /// молча не назвавший один из своих выходов, был бы неполной правдой.
-fn flags_in(mask: u32, m: Mnemonic) -> Result<Vec<Varnode>, LiftError> {
+pub(super) fn flags_in(mask: u32, m: Mnemonic) -> Result<Vec<Varnode>, LiftError> {
     let mut out = Vec::new();
     for bit in (0..u32::BITS).map(|i| 1u32 << i).filter(|b| mask & b != 0) {
         let flag = match bit {
@@ -263,7 +278,16 @@ impl super::X86Lifter {
     /// `None` для номера, за которым нет кодировки: такой мог прийти только
     /// не от этого лифтера, и выдумывать ему имя незачем.
     pub fn intrinsic_name(id: IntrinsicId) -> Option<String> {
-        Code::try_from(id.0 as usize).ok().map(|c| format!("{c:?}"))
+        if let Some(name) = super::x87_helper::name(id) {
+            return Some(name);
+        }
+        let (code, part) = super::opaque::encoding(id);
+        let name = match Code::try_from(code as usize) {
+            _ if is_x87_call(id) => "X87_call".to_owned(),
+            Ok(code) => format!("{code:?}"),
+            Err(_) => return None,
+        };
+        Some(if part == 0 { name } else { format!("{name}_part{part}") })
     }
 
     pub(super) fn lift_intrinsic(

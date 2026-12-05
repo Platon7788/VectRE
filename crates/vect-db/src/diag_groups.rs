@@ -16,7 +16,8 @@
 //! `Note` — `Info`, только `Refused` — [`DiagLevel::Error`], прочее —
 //! [`DiagLevel::Warn`]. Код, которого реестр не знает, и строка без кода —
 //! по своей таблице [`OWN_LEVELS`], иначе `Warn`: о неизвестном лучше
-//! сказать громче.
+//! сказать громче. Отказ читателя семян целиком
+//! ([`vect_image::SEEDS_REFUSED`]) — `Error` при любом коде.
 
 #[cfg(test)]
 mod tests;
@@ -220,7 +221,7 @@ pub fn group_diagnostics(lines: &[String]) -> Vec<DiagGroup> {
             None => {
                 keys.push(key);
                 groups.push(DiagGroup {
-                    level: level_of(parsed.code.as_deref(), line),
+                    level: DiagLevel::Info,
                     code: parsed.code.clone(),
                     context: parsed.context.clone(),
                     subjects: Vec::new(),
@@ -231,6 +232,9 @@ pub fn group_diagnostics(lines: &[String]) -> Vec<DiagGroup> {
             }
         };
         let g = &mut groups[at];
+        // Уровень группы — самой громкой строки: отказ не прячется за
+        // предупреждением с тем же кодом.
+        g.level = g.level.max(level_of(parsed.code.as_deref(), line));
         if let Some(s) = subject_of(line)
             && !g.subjects.iter().any(|x| x == s)
         {
@@ -297,6 +301,11 @@ fn registry_code(code: &str) -> Option<&'static str> {
 }
 
 fn level_of(code: Option<&str>, line: &str) -> DiagLevel {
+    // Читатель отказал целиком: код причины (если он есть) бывает и у
+    // неполного ответа, а ответа здесь нет вовсе.
+    if line.contains(vect_image::SEEDS_REFUSED) {
+        return DiagLevel::Error;
+    }
     if let Some(code) = code {
         if LoadNote::CODES.contains(&code) {
             return DiagLevel::Info;
@@ -339,11 +348,20 @@ pub const OWN_LEVELS: &[(&str, DiagLevel)] = &[
 
 /// Свои фразы о смысле кода для анализа; иначе — общая фраза для
 /// послаблений `PE1xxx` или имя кода в реестре rdex.
-const OWN_MEANINGS: &[(&str, &str)] = &[(
-    "PE1011",
-    "SizeOfRawData not a multiple of the sector; mapped to the end of the sector, as the \
-     loader does — analysis unaffected",
-)];
+const OWN_MEANINGS: &[(&str, &str)] = &[
+    (
+        "PE1011",
+        "SizeOfRawData not a multiple of the sector; mapped to the end of the sector, as the \
+         loader does — analysis unaffected",
+    ),
+    // Q1 (владелец 2026-12-02): предупреждение, не отказ — семена прочитаны,
+    // но funclet-ы функций с безымянным обработчиком могут отсутствовать.
+    (
+        "PE0032",
+        "C++ handler coverage unknown — exception handlers without a name or a known code \
+         shape; C++ funclet seeds of their functions may be missing",
+    ),
+];
 
 fn meaning_of(code: &str) -> Option<String> {
     if let Some((_, m)) = OWN_MEANINGS.iter().find(|(c, _)| *c == code) {

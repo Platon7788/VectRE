@@ -343,6 +343,7 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
     match job {
         Job::Open { .. } => zone!("job::open", category = "job"),
         Job::AddImage { .. } => zone!("job::add_image", category = "job"),
+        Job::RelocateImage { .. } => zone!("job::relocate_image", category = "job"),
         Job::RemoveImage { .. } => zone!("job::remove_image", category = "job"),
         Job::MoveImage { .. } => zone!("job::move_image", category = "job"),
         Job::CloseImage { .. } => zone!("job::close_image", category = "job"),
@@ -511,6 +512,7 @@ pub(super) fn panic_fallback(job: &Job) -> PanicFallback {
     match job {
         Job::Open { .. }
         | Job::AddImage { .. }
+        | Job::RelocateImage { .. }
         | Job::RemoveImage { .. }
         | Job::MoveImage { .. } => PanicFallback::OpenFailed,
         Job::CloseImage { image_id } => PanicFallback::ImageClosed { image_id: *image_id },

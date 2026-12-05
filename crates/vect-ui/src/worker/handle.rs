@@ -11,7 +11,8 @@ use super::dispatch::{emit_progress, is_project_job};
 use super::name_views::{View, name_view};
 use super::opened::{open_slot_with, slot_for};
 use super::project_jobs::{
-    add_image_to_project, file_image_id, load_user_seeds, open_scratch, try_load_function_index,
+    add_image_to_project, file_image_id, load_user_seeds, open_scratch, relocate_image,
+    try_load_function_index,
 };
 use super::protocol::{Job, Msg};
 use super::slots::Slots;
@@ -60,6 +61,9 @@ pub(super) fn handle_job(
                 Ok((image, existed)) => Msg::AddedImage { image, existed, project: project_path },
                 Err(refusal) => refusal.into_msg(path, Some(project_path)),
             }
+        }
+        Job::RelocateImage { project: file, image_id, path } => {
+            Msg::ImageRelocated { result: relocate_image(project, &file, image_id, &path) }
         }
         Job::RemoveImage { .. }
         | Job::MoveImage { .. }
@@ -212,7 +216,7 @@ pub(super) fn handle_job(
             // открытие слота внутри не считается (у него свой отчёт).
             let mut index_phase = Some(perf.begin(vect_perf::Phase::Discovery));
             let cached = match project.as_ref() {
-                Some(project_path) => try_load_function_index(project_io, project_path, image_id),
+                Some(project) => try_load_function_index(project_io, project, image_id, &path),
                 None => Ok(None),
             };
             // Кэш экономит discovery, но не открытие: без `Opened` у

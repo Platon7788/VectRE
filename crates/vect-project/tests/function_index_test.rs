@@ -215,7 +215,7 @@ fn the_file_is_checked_with_the_project_released() {
     let candidate = candidate.expect("stamp matches the record and seeds");
     // Проект отпущен: другой писатель открывает его, пока идёт хеш.
     let other = Project::open(&path).expect("the project is not held during the hash");
-    let checked = candidate.check_file().expect("same bytes");
+    let checked = candidate.check_file(&img).expect("same bytes");
     drop(other);
     let project = Project::open(&path).unwrap();
     assert_eq!(project.confirm_function_index(checked.clone()).unwrap(), Some(sample_index()));

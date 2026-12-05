@@ -8,7 +8,7 @@ use iced_x86::code_asm::*;
 use vect_decomp::abi::{Abi, RAX, RBX, RCX, RDX, RSI, xmm};
 use vect_decomp::frame::analyze_frame;
 use vect_decomp::signature::{
-    KeptHow, LocalSummary, Proof, WriteBy, local_summary, summary_registers,
+    KeptHow, LocalSummary, Proof, SITES_MAX, WriteBy, local_summary, summary_registers,
 };
 use vect_decomp::{Budget, DiagnosticKind};
 use vect_ir::Varnode;
@@ -188,11 +188,13 @@ fn a_loop_phi_does_not_hide_a_write() {
     assert_partition(64, &s);
 }
 
-/// xmm: записанный вещественный регистр — в `may_write` и выход `xmm0`.
+/// xmm: записанный вещественный регистр — в `may_write` и выход `xmm0`;
+/// `addsd` keeps the upper lanes of the incoming `xmm0` — a read, no
+/// output (review 0631c4c0 #2).
 #[test]
 fn a_written_xmm_register_is_an_output() {
     let ssa = build(64, |a| {
-        a.addsd(xmm0, xmm1)?;
+        a.movapd(xmm0, xmm1)?;
         a.ret()
     });
     let s = summary(64, &ssa);
@@ -200,6 +202,40 @@ fn a_written_xmm_register_is_an_output() {
     assert!(s.outputs.contains(&xmm(0)));
     assert!(s.inputs.contains(&xmm(1)));
     assert!(s.keeps(xmm(6)).is_some());
+    let ssa = build(64, |a| {
+        a.addsd(xmm0, xmm1)?;
+        a.ret()
+    });
+    let s = summary(64, &ssa);
+    assert_eq!(written(&s, xmm(0)), Some(WriteBy::Own));
+    assert!(!s.outputs.contains(&xmm(0)));
+}
+
+/// Review 850a2460 #4: more calls than [`SITES_MAX`] in all, the incoming
+/// `rax` written before any of them — still an output; the same calls
+/// reached by it (each callee may hand it back to the next) — none: past
+/// `SITES_MAX` sites reached nothing is proven.
+#[test]
+fn only_the_calls_the_incoming_value_reaches_count_against_the_cap() {
+    let shape = |first_write: bool| {
+        build(64, move |a| {
+            a.sub(rsp, 0x28)?;
+            if first_write {
+                a.xor(eax, eax)?;
+            }
+            for _ in 0..SITES_MAX + 8 {
+                a.call(ORIGIN + 0x10_0000)?;
+            }
+            a.xor(eax, eax)?;
+            a.add(rsp, 0x28)?;
+            a.ret()
+        })
+    };
+    let s = summary(64, &shape(true));
+    assert!(s.outputs.contains(&RAX), "{:?}", s.ret_deps);
+    let s = summary(64, &shape(false));
+    assert!(!s.outputs.contains(&RAX));
+    assert!(s.ret_deps.iter().any(|d| d.reg == RAX && d.overflow), "{:?}", s.ret_deps);
 }
 
 /// x86 stdcall: `push esi … pop esi; ret 4` — esi восстановлен, снятие 4,

@@ -277,7 +277,11 @@ fn x64_an_xmm0_value_the_function_reads_itself_is_no_double() {
     // `double`.
     let nan_check = build(64, |a| {
         a.movsd_2(xmm0, qword_ptr(rdx))?;
+        let mut nan = a.create_label();
         a.ucomisd(xmm0, xmm0)?;
+        a.jp(nan)?;
+        a.mov(qword_ptr(r8), 0)?;
+        a.set_label(&mut nan)?;
         a.ret()
     });
     // The same read through a φ: the value merges with another path's load
@@ -292,7 +296,11 @@ fn x64_an_xmm0_value_the_function_reads_itself_is_no_double() {
         a.set_label(&mut other)?;
         a.movsd_2(xmm0, qword_ptr(r8))?;
         a.set_label(&mut join)?;
+        let mut nan = a.create_label();
         a.ucomisd(xmm0, xmm1)?;
+        a.jp(nan)?;
+        a.mov(qword_ptr(r9), 0)?;
+        a.set_label(&mut nan)?;
         a.ret()
     });
     for (name, ssa) in [("nan_check", &nan_check), ("merged", &merged)] {

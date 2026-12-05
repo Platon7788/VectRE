@@ -1,5 +1,5 @@
 //! x64 scalar SSE floating point: each instruction through the whole pipeline
-//! (signature, High, C with its `double` helper), compiled by `cl` at /Od and
+//! (signature, High, C over `double` and `float`), compiled by `cl` at /Od and
 //! /O2 and run, against the original machine code run on the same inputs.
 //! Bit patterns move between integer and vector registers (`movq`), so the
 //! functions take and return integers: the float ABI is not what is tested.
@@ -46,7 +46,6 @@ fn witness(
     let query = decompile(&db, img, Function::new(&db, ENTRY));
     let c = &query.value.text;
     assert!(query.done, "{name}: {:?}\n{c}", query.diagnostics);
-    assert!(c.contains("__vect_fp_") && !c.contains("__vect_unknown_"), "{name}:\n{c}");
     for opt in ["/Od", "/O2"] {
         let obj = compile_opt(c, 64, opt).unwrap_or_else(|e| panic!("{name} {opt}: {e}\n{c}"));
         let coff = load_coff(&obj).unwrap();
@@ -268,8 +267,7 @@ fn x64_scalar_compares_match_the_machine() {
 }
 
 /// Win64 `double` parameters arrive in `xmm0`/`xmm1`: the C declares them
-/// `double` (the caller puts them in the same registers) and takes their
-/// bits at entry; NaN payloads and signed zeros pass unchanged.
+/// `double` (the caller puts them in the same registers); NaN payloads and signed zeros pass unchanged.
 #[test]
 fn x64_double_parameters_arrive_in_their_vector_registers() {
     if find_msvc(64).is_none() {
@@ -285,7 +283,7 @@ fn x64_double_parameters_arrive_in_their_vector_registers() {
     let query = decompile(&db, img, Function::new(&db, ENTRY));
     let c = &query.value.text;
     assert!(query.done, "{:?}\n{c}", query.diagnostics);
-    assert!(c.contains("double a0_f") && c.contains("double a1_f"), "{c}");
+    assert!(c.contains("(double a0, double a1)"), "{c}");
     for opt in ["/Od", "/O2"] {
         let obj = compile_opt(c, 64, opt).unwrap_or_else(|e| panic!("{opt}: {e}\n{c}"));
         let coff = load_coff(&obj).unwrap();

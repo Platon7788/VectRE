@@ -121,14 +121,11 @@ impl App {
                 };
                 self.project_modal.set_peek(path.clone(), peek);
                 // MP-1: выбор ждал список именно этого проекта.
-                if let Some(id) = self.pending_open_sample
-                    && self
-                        .view
-                        .project_of_tab(id)
-                        .is_some_and(|p| project_hub::same_path(p, &path))
-                {
-                    self.pending_open_sample = None;
-                    self.open_project_sample(id);
+                if let Some((id, named)) = self.pending_open_sample.take_if(|(id, _)| {
+                    let project = self.view.project_of_tab(*id);
+                    project.is_some_and(|p| project_hub::same_path(p, &path))
+                }) {
+                    self.open_project_sample_named(id, named);
                 }
             }
             Msg::ProjectFileDone { op, result, released } => {
@@ -169,6 +166,7 @@ impl App {
                 // Hub peeks the catalog; do not open a working tab.
                 self.project_modal.forget_peeks();
             }
+            Msg::ImageRelocated { result } => self.sample_relocated(result),
             Msg::RemovedImage { image_id } => {
                 // Удаление шлёт только хаб (ответ с его меткой —
                 // `on_hub_reply`); без метки неизвестно, чей это номер
@@ -334,6 +332,9 @@ impl App {
                 }
             }
             Msg::KnowledgeDone { op, result } => self.on_knowledge_done(op, result),
+            Msg::KnowledgeKept { project, deleted, kept } => {
+                self.on_knowledge_kept(&project, deleted, &kept);
+            }
             Msg::FunctionIndexSaved { .. }
             | Msg::Renamed { .. }
             | Msg::CommentSet { .. }
@@ -678,6 +679,7 @@ pub(super) fn job_image(job: &Job) -> Option<u64> {
         | Job::Agent { image_id, .. } => Some(*image_id),
         Job::Open { .. }
         | Job::AddImage { .. }
+        | Job::RelocateImage { .. }
         | Job::RemoveImage { .. }
         | Job::MoveImage { .. }
         | Job::CloseImage { .. }
@@ -744,7 +746,9 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::OpenFailed { .. }
         | Msg::RegionAsk { .. }
         | Msg::AddedImage { .. }
+        | Msg::ImageRelocated { .. }
         | Msg::KnowledgeDone { .. }
+        | Msg::KnowledgeKept { .. }
         | Msg::RemovedImage { .. }
         | Msg::MovedImage { .. }
         | Msg::ImageClosed { .. }

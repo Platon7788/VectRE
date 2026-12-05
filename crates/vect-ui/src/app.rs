@@ -263,6 +263,7 @@ pub struct App {
     /// RV-H H7: разобранный образ открытого слота вкладки (`Msg::Opened`, тот
     /// же `Arc`, что держит база, — памяти не добавляет): байты hex-панели.
     pub(crate) slot_images: HashMap<u64, Arc<vect_image::Image>>,
+    emulation: emulate::Emulation,
     pub(crate) xrefs_requested: HashMap<(u64, u64), u64>,
     /// Уникальные ID запросов, не сбрасываются при инвалидации кэша.
     pub(crate) next_xrefs_request: u64,
@@ -355,8 +356,12 @@ pub struct App {
     /// `Ok`, не в момент нажатия.
     save_now_pending: HashSet<u64>,
     /// UI-C-16: образ, выбранный в хабе, пока список образов проекта ещё
-    /// читается писателем — открыть, когда он придёт.
-    pending_open_sample: Option<u64>,
+    /// читается писателем, — открыть, когда он придёт; и файл, который для
+    /// него назвал человек.
+    pending_open_sample: Option<(u64, Option<recorded::NamedFile>)>,
+    /// Чей файл ищет диалог «указать файл» (`app/recorded.rs`): образец
+    /// проекта или, `None` внутри, свободный.
+    locating: Option<Option<crate::confirm::AskedSample>>,
     /// UI-C-9: правки пользователя, отправленные писателю и ещё не
     /// подтверждённые (`Msg::Renamed` / `Msg::CommentSet`). Reload
     /// проекта, прочитанный до их записи, накладывается под них — иначе
@@ -550,6 +555,7 @@ impl App {
             far_section_scans: std::cell::Cell::new(0),
             xrefs: HashMap::new(),
             slot_images: HashMap::new(),
+            emulation: emulate::Emulation::default(),
             xrefs_requested: HashMap::new(),
             next_xrefs_request: 0,
             open_xrefs_waiting: false,
@@ -583,6 +589,7 @@ impl App {
             index_incomplete: HashSet::new(),
             save_now_pending: HashSet::new(),
             pending_open_sample: None,
+            locating: None,
             unacked_renames: Vec::new(),
             unacked_comments: Vec::new(),
             sample_stores: HashMap::new(),
@@ -689,6 +696,7 @@ impl App {
 
     /// UI-C-23: забрать закрытые файловые диалоги App.
     fn poll_dialogs(&mut self) {
+        self.poll_located_sample();
         if let Some(Some(path)) = crate::dialogs::take_one(DLG_OPEN) {
             self.queue_open(path);
         }
@@ -798,6 +806,7 @@ mod panes_test;
 mod aa_start;
 mod agent;
 pub(crate) use agent::color_of;
+pub(crate) use recorded::refusal_key;
 mod annotations;
 mod autoanalyze;
 mod classes;
@@ -805,6 +814,7 @@ mod context_menus;
 mod diagnostics;
 mod drop;
 mod drop_target;
+mod emulate;
 mod export;
 mod heaps;
 mod hub;
@@ -824,6 +834,7 @@ mod panes;
 mod places;
 mod project_io;
 mod projects;
+mod recorded;
 mod region_ask;
 mod regions;
 mod sample;

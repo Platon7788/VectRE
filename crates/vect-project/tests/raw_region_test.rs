@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 use vect_image::{RegionParams, forget_region, region_answer, region_identity, remember_region};
-use vect_project::{Error, ImageKind, Project, hash_file, prepare_image, samples};
+use vect_project::{Error, ImageKind, PreparedImage, Project, hash_file, prepare_image, samples};
 
 fn dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("vect-project-rgn3-{}-{tag}", std::process::id()));
@@ -87,6 +87,33 @@ fn an_unnamed_bin_needs_an_answer_that_the_record_keeps() {
     let moved = q.import_image(&bundle).unwrap();
     assert_eq!(q.image(moved).unwrap().unwrap().region, Some(params));
     drop((p, q));
+    forget_region(&path);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Список образов не трогает путь региона (диск отключён, чужая сеть): ответ
+/// записан по тексту пути и служит файлу, когда тот появился.
+#[test]
+fn a_record_answers_for_a_file_that_appears_after_it_was_read() {
+    let d = dir("late");
+    let path = d.join("late.bin");
+    std::fs::write(&path, [0xC3; 64]).unwrap();
+    let params = RegionParams { base: 0x7000_0000, bits: 32, code: true };
+    remember_region(&path, params);
+    let project = d.join("p.vectre");
+    let record = prepare_image(&path, None).unwrap();
+    Project::create(&project).unwrap().add_prepared(&record).unwrap();
+    forget_region(&path);
+    std::fs::remove_file(&path).unwrap();
+    Project::open_read(&project).unwrap().images().unwrap();
+    std::fs::write(&path, [0xC3; 64]).unwrap();
+    assert_eq!(region_answer(&path), Some(params));
+
+    // Без ответа запись региона не пишется: её не прочитать.
+    let other = d.join("gone.bin");
+    let gone = PreparedImage::known(&other, ImageKind::Region, [3; 32]).unwrap();
+    assert!(Project::open(&project).unwrap().add_prepared(&gone).is_err());
+    assert_eq!(Project::open(&project).unwrap().images().unwrap().len(), 1);
     forget_region(&path);
     let _ = std::fs::remove_dir_all(&d);
 }

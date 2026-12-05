@@ -1,0 +1,39 @@
+# Run one PE function
+
+## GUI
+
+In the GUI, open a PE file, right-click a row in **Functions**, and choose
+**Run function…**. The address belongs to that row even if a different function
+was selected before the click. Choose the calling convention and instruction
+limit and enter one argument per line. **Run** starts one bounded call of the
+loaded PE snapshot in the background. **Stop** requests cancellation; the
+dialog waits for the actual outcome. The file and the project are not changed.
+Dump and raw-region tabs cannot start this action.
+
+## CLI
+
+```text
+vectre emulate <file.exe> <hex-va> [--abi win64|cdecl|stdcall|fastcall|thiscall] [--arg 19] [--arg 0x17] [--steps 1000000]
+```
+
+Choose the function's virtual address, not a file offset. The default ABI is
+Win64 for PE32+ and cdecl for PE32; select the correct ABI for your function.
+Repeat `--arg` in declaration order. An argument can be an unsigned integer
+(decimal or `0x` hex), `hex:0102`, `text:hello` (UTF-8 plus NUL),
+`utf16:hello` (UTF-16LE plus NUL), or `out:4` (four zeroed guest bytes).
+The combined buffers and explicit output space are limited to 64 KiB.
+
+`returned` reports EAX or RAX, not a type inferred from the function, and
+bounded hexadecimal previews of buffer arguments. `stopped` reports a run
+that did not return, with no return register or result buffers.
+Invalid input and setup refusals are errors. Lower `--steps` to set a tighter
+instruction ceiling; the command also bounds guest runtime, API calls and
+host bytes that back guest mappings. It runs once, without retry.
+
+This command opens only the selected PE and runs guest code in Remu.
+The input path is explicitly chosen by the user; ordinary file links and
+network share paths are handled by the host just for that input. Device
+paths are refused. Guest I/O is not forwarded to the host. The file, project, and app directory
+stay unchanged. The command does not open dumps, use file-provider or
+raw-region options, or record a profile. It does not initialize arbitrary
+application state before the selected function.

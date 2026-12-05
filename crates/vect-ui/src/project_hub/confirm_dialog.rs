@@ -120,8 +120,8 @@ pub(super) fn deleted_samples_line(locale: Locale, samples: Option<&[SampleMeta]
 }
 
 /// SCR-2b: что станет со знаниями семплов удаляемого проекта — при
-/// известном каталоге хранилищ они переходят в сохранённый анализ (писатель
-/// делает это перед удалением), иначе теряются. Семплов нет или список не
+/// известном каталоге хранилищ они добавляются в сохранённый анализ (писатель
+/// делает это перед удалением), иначе остаются только в файле в корзине. Семплов нет или список не
 /// прочитан — строки нет (переносить нечего / неизвестно что).
 pub(super) fn deleted_knowledge_line(
     locale: Locale,
@@ -132,7 +132,11 @@ pub(super) fn deleted_knowledge_line(
         None | Some([]) => None,
         Some(_) => Some(
             locale
-                .t(if stores_known { Key::HubConfirmDeleteKept } else { Key::HubConfirmDeleteLost })
+                .t(if stores_known {
+                    Key::HubConfirmDeleteKept
+                } else {
+                    Key::HubConfirmDeleteNotCopied
+                })
                 .to_owned(),
         ),
     }

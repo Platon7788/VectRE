@@ -69,8 +69,10 @@ impl<'a> DbExits<'a> {
 impl CallExits for DbExits<'_> {
     fn never_returns(&self, insn: &Insn) -> bool {
         match insn.flow {
-            Flow::Call => direct_callee(insn)
-                .is_some_and(|t| is_noreturn(self.db, self.img, Function::new(self.db, t))),
+            Flow::Call => direct_callee(insn).is_some_and(|t| {
+                crate::outside_noreturn(self.db, self.img).binary_search(&t).is_ok()
+                    || is_noreturn(self.db, self.img, Function::new(self.db, t))
+            }),
             Flow::IndirectCall | Flow::IndirectJump => {
                 slot_of(insn).is_some_and(|s| self.slots.binary_search(&s).is_ok())
             }
@@ -267,7 +269,7 @@ pub(crate) fn noreturn_compute(db: &dyn Db, img: ImageInput) -> Vec<u64> {
     // — затравка точки: невозвратный, даже если наша сводка видит у него
     // обычный выход, и его вызывающие решаются уже с этим фактом.
     let known = crate::crt_noreturn(db, img);
-    let items: Vec<SummaryOf<'_>> = nodes
+    let mut items: Vec<SummaryOf<'_>> = nodes
         .iter()
         .zip(&summaries)
         .map(|(&entry, summary)| SummaryOf {
@@ -277,6 +279,16 @@ pub(crate) fn noreturn_compute(db: &dyn Db, img: ImageInput) -> Vec<u64> {
             known_noreturn: known.binary_search(&entry).is_ok(),
         })
         .collect();
+    // Outside the image: what a neighbour module's export never returns
+    // ([`crate::outside_noreturn`]) — calls and tail jumps there end their
+    // paths. Not part of the answer.
+    let empty = ExitSummary::default();
+    items.extend(crate::outside_noreturn(db, img).iter().map(|&entry| SummaryOf {
+        entry,
+        summary: &empty,
+        handler: false,
+        known_noreturn: true,
+    }));
     let mut out = solve_noreturn_until(&items, &stop).unwrap_or_else(|| crate::cancel::unwind(db));
     out.retain(|e| found.binary_search(e).is_ok());
     out

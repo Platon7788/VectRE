@@ -9,6 +9,55 @@ use common::minidump::*;
 
 use vect_image::Image;
 
+/// Открыть дамп, для которого пользователь разрешил искать файлы модулей.
+fn open_searching(dump: &std::path::Path) -> Result<Image, Box<dyn std::error::Error>> {
+    vect_image::allow_module_files(dump)?;
+    Ok(Image::open_path(dump)?)
+}
+
+/// Где файл модуля, говорит сам дамп: без разрешения пользователя файл не
+/// ищется, даже если он на месте, — ни образом модуля, ни стеками. Дамп
+/// говорит, что не прочитано и почему.
+#[test]
+fn opening_a_dump_does_not_look_for_its_modules_files() {
+    let module = ModuleFile::write(&pe_fixture::x64().build());
+    let path = module.0.to_string_lossy().into_owned();
+    let base = pe_fixture::PREFERRED_BASE_64;
+    let window_at = base + u64::from(pe_fixture::TEXT_RVA);
+    let dump = DumpFile::write(&minidump_with_modules(
+        &[(window_at, &[0xC3u8; 0x10])],
+        &[(base, pe_fixture::SIZE_OF_IMAGE, &path)],
+    ));
+    let image = Image::open_path(&dump.0).expect("the dump opens");
+    let meta = image.dump_meta().expect("a dump");
+    assert!(!meta.module_files && !meta.headerless_modules[0].from_disk);
+    assert_eq!(image.bytes_at(base, 2), None);
+    let diag = image.diagnostics().join("\n").replace('-', "_");
+    // Строки читает и агент: как разрешить поиск, они не говорят.
+    assert!(diag.contains("not looked for") && !diag.contains("module_files"), "{diag}");
+
+    drop(image);
+
+    // Разрешение — на этот дамп: тот же файл теперь найден.
+    let image = open_searching(&dump.0).expect("the dump opens");
+    assert!(image.dump_meta().expect("a dump").headerless_modules[0].from_disk);
+    assert_eq!(image.bytes_at(base, 2).as_deref(), Some(&b"MZ"[..]));
+    drop(image);
+
+    // Другой дамп на том же месте и той же длины разрешения не получает; тот же
+    // дамп в другом месте — получает.
+    let bytes = std::fs::read(&dump.0).expect("the dump");
+    let moved = DumpFile::write(&bytes);
+    let mut other = bytes;
+    *other.last_mut().expect("a byte") ^= 1;
+    std::fs::write(&dump.0, other).expect("another dump");
+    for (file, searched) in [(&dump.0, false), (&moved.0, true)] {
+        let image = Image::open_path(file).expect("the dump opens");
+        let meta = image.dump_meta().expect("a dump");
+        assert_eq!((meta.module_files, meta.headerless_modules[0].from_disk), (searched, searched));
+    }
+}
+
 /// RGN-2: диапазон, который пишет загрузчик или сам модуль после старта, —
 /// здесь секция `.mrdata` («изменяемые данные только для чтения») — у
 /// модуля без страниц в дампе из файла **не** берётся: значение файла там —
@@ -27,7 +76,7 @@ fn a_range_the_loader_writes_is_not_read_from_the_modules_file() {
         &[(window_at, &[0xC3u8; 0x10])],
         &[(base, pe_fixture::SIZE_OF_IMAGE, &path)],
     ));
-    let image = Image::open_path(&dump.0).expect("the dump opens");
+    let image = open_searching(&dump.0).expect("the dump opens");
     assert!(image.dump_meta().expect("a dump").headerless_modules[0].from_disk);
 
     // Заголовки и `.pdata` — из файла, только для чтения; `.mrdata` — нет.
@@ -60,7 +109,7 @@ fn a_module_whose_file_does_not_map_at_its_base_says_why() {
         &[(base + u64::from(pe_fixture::TEXT_RVA), &window)],
         &[(base, pe_fixture::SIZE_OF_IMAGE, &path)],
     ));
-    let image = Image::open_path(&dump.0).expect("the dump opens");
+    let image = open_searching(&dump.0).expect("the dump opens");
     assert!(!image.dump_meta().expect("a dump").headerless_modules[0].from_disk);
     let name = module.0.file_name().unwrap().to_string_lossy().into_owned();
     let head = format!("module image of {name} at {base:#x} not read from disk: ");
@@ -81,7 +130,7 @@ fn a_module_recorded_on_a_unc_path_says_it_was_refused_by_shape() {
         &[(base + 0x1000, &window)],
         &[(base, 0x2000, path)],
     ));
-    let image = Image::open_path(&dump.0).expect("the dump opens");
+    let image = open_searching(&dump.0).expect("the dump opens");
     assert!(!image.dump_meta().expect("a dump").headerless_modules[0].from_disk);
     let head = format!("module image of far.dll at {base:#x} not read from disk: ");
     let lines: Vec<&String> = image.diagnostics().iter().filter(|d| d.starts_with(&head)).collect();
@@ -101,7 +150,7 @@ fn two_modules_at_one_base_search_only_the_first() {
         &[(base + 0x1000, &window)],
         &[(base, 0x2000, r"C:\nowhere\first.dll"), (base, 0x2000, r"C:\nowhere\second.dll")],
     ));
-    let image = Image::open_path(&dump.0).expect("the dump opens");
+    let image = open_searching(&dump.0).expect("the dump opens");
     let headerless = &image.dump_meta().expect("a dump").headerless_modules;
     assert_eq!(headerless.len(), 1, "{headerless:?}");
     assert_eq!(headerless[0].name, r"C:\nowhere\first.dll");

@@ -591,11 +591,12 @@ pub(crate) mod tests {
         use tracing_subscriber::layer::SubscriberExt;
         let subscriber = tracing_subscriber::registry().with(layer);
         let j = McpJournal::new();
+        // Пока подписчик один, tracing-core считает интерес места `warn!` по
+        // потоку, который его зарегистрировал, — и тест рядом, без подписчика,
+        // выключает его для всех. Со вторым подписчиком он спрашивает каждого.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
         tracing::subscriber::with_default(subscriber, || {
-            // Кэш интереса места `warn!` мог быть посчитан другим тестом в
-            // параллельном потоке без нашего подписчика («never») — гонка
-            // tracing-core между регистрацией места и подписчика (1 раз из
-            // ~4 прогонов всего крейта). Пересчитать при живом своём.
+            // Место, посчитанное раньше, пересчитать при живом своём.
             tracing::callsite::rebuild_interest_cache();
             j.push(record("entry", Outcome::Ok, 1));
             j.push(CallRecord {

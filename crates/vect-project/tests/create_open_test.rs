@@ -60,3 +60,34 @@ fn a_truncated_vectre_is_an_error_not_a_panic() {
     std::fs::write(&garbage, b"not a vectre").unwrap();
     assert!(Project::open(&garbage).is_err());
 }
+
+#[cfg(windows)]
+#[path = "../../vect-perf/tests/common/odd_link.rs"]
+mod odd_link;
+
+/// Проект прислали вместе со ссылкой `<проект>.wait`: заявка ожидания не пишет
+/// через неё, не удаляет её и не считает её чужой заявкой.
+#[cfg(windows)]
+#[test]
+fn a_wait_marker_that_is_a_link_is_not_followed() {
+    let dir = std::env::temp_dir().join(format!("vect-wait-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (project, victim) = (dir.join("p.vectre"), dir.join("victim.txt"));
+    std::fs::write(&victim, "theirs").unwrap();
+    let marker = vect_project::wait_marker_path(&project);
+    if odd_link::odd_link(&victim, &marker) {
+        let notice = vect_project::WaitNotice::announce(&project);
+        notice.refresh();
+        assert!(!vect_project::someone_waits(&project), "a fresh file behind a link");
+        drop(notice);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "theirs");
+        assert!(std::fs::symlink_metadata(&marker).unwrap().is_symlink(), "left alone");
+        std::fs::remove_file(&marker).unwrap();
+    }
+    let notice = vect_project::WaitNotice::announce(&project);
+    assert!(vect_project::someone_waits(&project), "an ordinary marker works");
+    drop(notice);
+    assert!(!marker.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}

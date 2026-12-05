@@ -408,5 +408,5 @@ pub(super) fn seeds_by_image(
 
 pub(super) fn sidecar_pdb_path(image: &Path) -> Option<PathBuf> {
     let pdb = image.with_extension("pdb");
-    pdb.is_file().then_some(pdb)
+    vect_perf::recorded_path::is_own_file(&pdb).then_some(pdb)
 }

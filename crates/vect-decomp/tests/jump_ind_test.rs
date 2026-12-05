@@ -207,8 +207,8 @@ fn a_tail_jump_through_a_pointer_prints_a_tail_call_not_a_return() {
         "{:?}",
         d.diagnostics
     );
-    assert!(d.text.contains("return ((uint32_t (*)())("), "{}", d.text);
-    assert!(d.text.contains("))();"), "{}", d.text);
+    assert!(d.text.contains("return ((uint32_t (*)(void))"), "{}", d.text);
+    assert!(d.text.contains(")();"), "{}", d.text);
     assert!(!names_ret(&d.text), "{}", d.text);
 }
 
@@ -222,8 +222,8 @@ fn a_void_tail_jump_calls_then_returns() {
     let high = build_high(&ssa, &frame, &abi, &sig, &[], budget()).value;
     let st = build_structure(&high, Some(&ssa), None, budget()).value;
     let d = emit_c(&high, &st, &sig, ssa.entry_addr, 64, None);
-    assert!(d.text.contains("((void (*)())("), "{}", d.text);
-    assert!(d.text.contains("))(); return;"), "{}", d.text);
+    assert!(d.text.contains("((void (*)(void))"), "{}", d.text);
+    assert!(d.text.contains(")(); return;"), "{}", d.text);
 }
 
 /// Прямой `jmp` на адрес вне функции (блока там нет) — уход `leave`, не
@@ -251,8 +251,12 @@ fn a_direct_jump_out_of_the_function_is_a_leave_not_a_return() {
     assert!(o.returns.is_empty(), "{:?}", o.returns);
     assert!(o.diagnostics.is_empty(), "{:?}", o.diagnostics);
     let d = emit_c(&high, &st, &sig, ssa.entry_addr, 64, None);
+    // T1: the reason says what it is — a tail jump whose target's parameters
+    // nobody knows, not a label C lacks.
+    let tail = format!("tail jump to {FAR:#x}: its parameters are unknown");
     assert!(
-        d.diagnostics.iter().any(|d| d.kind == vect_decomp::DiagnosticKind::IndirectUnresolved),
+        d.diagnostics.iter().any(|d| d.kind == vect_decomp::DiagnosticKind::IndirectUnresolved
+            && d.message.contains(&tail)),
         "{:?}",
         d.diagnostics
     );

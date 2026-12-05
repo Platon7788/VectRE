@@ -129,11 +129,14 @@ const STATES: usize = 8;
 /// Выбор адреса и шаг по буферу (2026-11-18, `frame::choice`,
 /// `frame::induction`): `lua-x86-O2` 15 → 9, `lua-x64-O2` 5 → 1 (остаток —
 /// указатель, шагающий вниз, `dumpSize`, и сдвиг SP перед `ret`).
+///
+/// `frames-*-O2` 1 → 2: `dynamic` (`_alloca`, as in `-O1`) was refused whole
+/// for one `pmulld` and had no frame to count.
 const UNBALANCED_CEILING: &[(&str, usize)] = &[
     ("frames-x64-O1.exe", 2),
-    ("frames-x64-O2.exe", 1),
+    ("frames-x64-O2.exe", 2),
     ("frames-x86-O1.exe", 1),
-    ("frames-x86-O2.exe", 1),
+    ("frames-x86-O2.exe", 2),
     ("lua-x64-O2.exe", 1),
     ("lua-x86-O2.exe", 9),
 ];

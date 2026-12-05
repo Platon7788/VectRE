@@ -138,7 +138,9 @@ pub(super) fn project_gp32(high: &mut HighFunc, st: &Structured, abi: &Abi) {
     if abi.bits != 32 {
         return;
     }
-    let mut budget = 1 << 16;
+    // Every assignment is narrowed, or the upper halves stay all over the text:
+    // the bound grows with the function.
+    let mut budget = (high.exprs.len() as u32).saturating_mul(32).max(1 << 16);
     native_environment::project(high, st, &mut budget);
     // Upper snapshots are proven on the original slices and again on the
     // operands nested canonicalization cleans. Both local proof passes share
@@ -533,5 +535,35 @@ pub(super) fn project(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::high::HighBlock;
+
+    /// The last assignment of a large function is narrowed as the first is.
+    #[test]
+    fn the_bound_grows_with_the_function() {
+        let mut h = HighFunc::empty();
+        let id = vect_ir::CfgBuilder::new(0x1000).add_block(0x1000, 0x1010);
+        let abi = Abi::for_bits(32);
+        let upper = h.intern(ExprKind::Const { value: 0, size: 4 });
+        let assigned = |n: u32| {
+            let origin = VarOrigin::LiveOut { slot: abi.ret_int.offset };
+            let dst = h.intern_var(format!("v{n}"), TypeHint::Unknown { size: 8 }, origin);
+            let low = h.intern(ExprKind::Const { value: n.into(), size: 4 });
+            let args = [upper, low].into();
+            let src = h.intern(ExprKind::Op { code: OpCode::Piece, args, size: 8 });
+            Stmt::Assign { dst, src, addr: 0x1000 }
+        };
+        let stmts: Vec<Stmt> = (0..40_000).map(assigned).collect();
+        let (start, end) = (0x1000, 0x1010);
+        h.blocks.push(HighBlock { id, start, end, succs: vec![], preds: vec![], stmts });
+        h.entry = Some(id);
+        project_gp32(&mut h, &Structured::empty(), &abi);
+        let wide = |s: &&Stmt| matches!(s, Stmt::Assign { src, .. } if expr_size(&h, *src) != 4);
+        assert_eq!(h.blocks[0].stmts.iter().filter(wide).count(), 0);
     }
 }

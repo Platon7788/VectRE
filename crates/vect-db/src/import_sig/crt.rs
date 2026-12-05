@@ -1,4 +1,4 @@
-//! Signatures of undecorated C runtime imports, by name.
+//! Signatures of undecorated C runtime and Windows imports, by name.
 //!
 //! A C name states nothing about its declaration, but the C runtime's are
 //! fixed by the standard and the UCRT headers: `double floor(double)`,
@@ -116,18 +116,88 @@ const CRT: &[(&str, &str)] = &[
     // <locale.h>
     ("localeconv", "p="),
     ("setlocale", "p=ip"),
+    // <signal.h>, <process.h>, <corecrt_startup.h>: what a program starts and
+    // ends with.
+    ("__acrt_iob_func", "p=i"),
+    ("__current_exception", "p="),
+    ("__current_exception_context", "p="),
+    ("__p___argc", "p="),
+    ("__p___argv", "p="),
+    ("__p__commode", "p="),
+    ("__setusermatherr", "v=p"),
+    ("__stdio_common_vfprintf", "i=lpppp"),
+    ("__stdio_common_vsprintf", "i=lpzppp"),
+    ("_c_exit", "v="),
+    ("_cexit", "v="),
+    ("_configthreadlocale", "i=i"),
+    ("_configure_narrow_argv", "i=i"),
+    ("_controlfp_s", "i=pii"),
+    ("_crt_at_quick_exit", "i=p"),
+    ("_crt_atexit", "i=p"),
+    ("_except_handler4_common", "i=pppppp"),
+    ("_execute_onexit_table", "i=p"),
+    ("_exit", "v=i"),
+    ("_get_initial_narrow_environment", "p="),
+    ("_initialize_narrow_environment", "i="),
+    ("_initialize_onexit_table", "i=p"),
+    ("_initterm", "v=pp"),
+    ("_initterm_e", "i=pp"),
+    ("_isatty", "i=i"),
+    ("_register_onexit_function", "i=pp"),
+    ("_register_thread_local_exe_atexit_callback", "v=p"),
+    ("_seh_filter_dll", "i=ip"),
+    ("_seh_filter_exe", "i=ip"),
+    ("_set_app_type", "v=i"),
+    ("_set_fmode", "i=i"),
+    ("_set_new_mode", "i=i"),
+    ("abort", "v="),
+    ("abs", "i=i"),
+    ("exit", "v=i"),
+    ("signal", "p=ip"),
+    ("terminate", "v="),
+    ("tmpnam", "p=p"),
+];
+
+/// The Windows functions the C runtime calls, in the same notation: x86
+/// `__stdcall`.
+const WINDOWS: &[(&str, &str)] = &[
+    ("FormatMessageA", "i=ipiipip"),
+    ("FreeLibrary", "i=p"),
+    ("GetCurrentProcess", "p="),
+    ("GetCurrentProcessId", "i="),
+    ("GetCurrentThreadId", "i="),
+    ("GetLastError", "i="),
+    ("GetModuleFileNameA", "i=ppi"),
+    ("GetModuleHandleW", "p=p"),
+    ("GetProcAddress", "p=pp"),
+    ("GetStartupInfoW", "v=p"),
+    ("GetSystemTimeAsFileTime", "v=p"),
+    ("InitializeSListHead", "v=p"),
+    ("IsDebuggerPresent", "i="),
+    ("IsProcessorFeaturePresent", "i=i"),
+    ("LoadLibraryExA", "p=ppi"),
+    ("QueryPerformanceCounter", "i=p"),
+    ("SetUnhandledExceptionFilter", "p=p"),
+    ("TerminateProcess", "i=pi"),
+    ("UnhandledExceptionFilter", "i=p"),
 ];
 
 /// Bytes a callee writes through a pointer argument before returning:
 /// `(name, argument, bytes)` ([`OutParam`]).
-const WRITES: &[(&str, usize, u16)] = &[("frexp", 1, 4), ("modf", 1, 8), ("_time64", 0, 8)];
+const WRITES: &[(&str, usize, u16)] = &[
+    ("frexp", 1, 4),
+    ("modf", 1, 8),
+    ("_time64", 0, 8),
+    ("GetSystemTimeAsFileTime", 0, 8),
+    ("QueryPerformanceCounter", 0, 8),
+];
 
 /// SSE2 math entry points of MSVC's CRT taking one `double` / two.
 const SSE2_UNARY: &[&str] =
     &["acos", "asin", "atan", "cos", "exp", "log", "log10", "sin", "sqrt", "tan"];
 const SSE2_BINARY: &[&str] = &["atan2", "pow"];
 
-/// The declaration of an undecorated C runtime import in a `bits`-bit
+/// The declaration of an undecorated import in a `bits`-bit
 /// image; `None` for a name not listed.
 pub(super) fn signature(name: &str, bits: u32) -> Option<Signature> {
     let abi = Abi::for_bits(bits);
@@ -143,7 +213,11 @@ pub(super) fn signature(name: &str, bits: u32) -> Option<Signature> {
             .collect();
         return Some(declared(Convention::Vectorcall, params, Some((ValueKind::Float, 8)), &[]));
     }
-    let &(_, spec) = CRT.iter().find(|(n, _)| *n == name)?;
+    let named = |table: &[(&str, &'static str)]| {
+        table.iter().find(|(n, _)| *n == name).map(|&(_, spec)| spec)
+    };
+    let windows = named(WINDOWS);
+    let spec = windows.or_else(|| named(CRT))?;
     let (ret, args) = spec.split_once('=')?;
     let ret = match ret {
         "v" => None,
@@ -174,8 +248,12 @@ pub(super) fn signature(name: &str, bits: u32) -> Option<Signature> {
         .filter(|(n, ..)| *n == name)
         .map(|&(_, index, size)| OutParam { index, size })
         .collect();
-    let convention = if bits == 64 { Convention::Win64 } else { Convention::Cdecl };
-    Some(declared(convention, params, ret, &writes))
+    let (convention, purge) = match (bits, windows) {
+        (64, _) => (Convention::Win64, 0),
+        (_, None) => (Convention::Cdecl, 0),
+        (_, Some(_)) => (Convention::Stdcall, u32::try_from(stack - 4).ok()?),
+    };
+    Some(Signature { purge, ..declared(convention, params, ret, &writes) })
 }
 
 /// `__libm_sse2_<f>[_precise]` (imported as `_libm_sse2_<f>…`): its
@@ -213,8 +291,6 @@ fn declared(
         convention_confidence: Confidence::Confirmed,
         params,
         ret: ret.map(|(kind, size)| Return { kind, size, confidence: Confidence::Confirmed }),
-        // cdecl and Win64: the caller pops; the SSE2 entry points take
-        // nothing on the stack.
         purge: 0,
         preserved: Vec::new(),
         noreturn: false,
@@ -257,6 +333,14 @@ mod tests {
         let s = signature("memcpy", 64).unwrap();
         assert_eq!(s.params[0].loc, ParamLoc::Reg(RCX));
         assert_eq!(s.params[2].size, 8);
+    }
+
+    #[test]
+    fn a_windows_function_frees_its_arguments_on_x86() {
+        let s = signature("LoadLibraryExA", 32).unwrap();
+        assert_eq!((s.convention, s.purge), (Convention::Stdcall, 12));
+        assert_eq!(signature("LoadLibraryExA", 64).unwrap().purge, 0);
+        assert!(signature("GetCurrentThreadId", 64).unwrap().params.is_empty());
     }
 
     #[test]

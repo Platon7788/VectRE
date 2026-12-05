@@ -39,6 +39,9 @@ impl Builder<'_> {
             let writes = sig.out_params.iter().filter(|o| o.index < places.len());
             self.callee_writes.extend(writes.map(|o| (op.addr, o.index, o.size)));
         }
+        let sig = self.sites.callee_key(self.ssa, op);
+        let sig = sig.and_then(|k| self.sites.callee(self.callees, k)).cloned();
+        self.type_call(op.addr, sig.as_ref(), &places);
         let marked: Vec<_> = places.iter().map(|p| self.intern_place(bi, oi, *p)).collect();
         let args: Vec<ExprId> = places
             .iter()
@@ -81,6 +84,31 @@ impl Builder<'_> {
         if let Some(dst) = ret {
             let src = self.intern(ExprKind::Var(dst));
             self.blocks[bi].stmts.push(Stmt::Assign { dst, src, addr: op.addr });
+        }
+    }
+
+    /// Record what C must declare about a call ([`CallType`]).
+    pub(super) fn type_call(&mut self, addr: u64, sig: Option<&Signature>, places: &[ArgPlace]) {
+        let ret = match sig.map(|s| s.ret) {
+            None => CallResult::Unknown,
+            Some(None) => CallResult::Void,
+            Some(Some(r)) => CallResult::Value(r.kind, r.size),
+        };
+        // x86: a stack argument the callee takes as a floating value.
+        let declared = |i: usize| {
+            sig.and_then(|s| s.params.get(i)).is_some_and(|q| q.kind == ValueKind::Float)
+        };
+        let double = |(i, place): (usize, &ArgPlace)| {
+            matches!(place, ArgPlace::Reg(r) if r.space == Space::Register && is_xmm(*r))
+                || (self.abi.bits == 32 && declared(i))
+        };
+        let doubles = places.iter().enumerate().take(64);
+        let doubles = doubles.map(|(i, q)| u64::from(double((i, q))) << i).sum();
+        let site = self.sites.frame_call(self.frame, addr);
+        let freed = |end| passing::freed_by_caller(self.ssa, self.frame, &self.sites, addr, end);
+        let passing = Passing::at_call(self.abi, sig, site, places, freed);
+        if ret != CallResult::Unknown || doubles != 0 || passing != Passing::default() {
+            self.call_types.push(CallType { addr, ret, doubles, passing });
         }
     }
 

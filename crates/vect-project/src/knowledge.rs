@@ -36,6 +36,64 @@ pub(crate) fn cascade(txn: &WriteTransaction, image_id: u64) -> Result<(), Error
     Ok(())
 }
 
+/// Знания без журнала правок — решения об областях, кодовая страница, имена
+/// классов, маркеры и закладки — в образ `image_id`: чего нет — пишется, что
+/// есть — остаётся (другое значение считается в `kept`).
+pub(crate) fn import(
+    txn: &WriteTransaction,
+    image_id: u64,
+    from: &samples::Knowledge,
+    report: &mut ImportReport,
+) -> Result<(), Error> {
+    let mut regions = txn.open_table(region_policy::REGION_POLICY).map_err(Error::from_redb)?;
+    for (&rva, policy) in &from.regions {
+        if !policy.is_empty() && policy != "auto" {
+            let put = fill(&mut regions, (image_id, rva), policy.as_str(), &mut report.kept)?;
+            report.regions += usize::from(put);
+        }
+    }
+    let mut encoding = txn.open_table(ENCODING_POLICY).map_err(Error::from_redb)?;
+    if let Some(label) = &from.encoding {
+        let put = fill(&mut encoding, image_id, label.as_str(), &mut report.kept)?;
+        report.other += usize::from(put);
+    }
+    let mut classes = txn.open_table(CLASS_NAMES).map_err(Error::from_redb)?;
+    for (class, name) in &from.class_names {
+        let key = (image_id, class.as_str());
+        let put = fill(&mut classes, key, name.as_str(), &mut report.kept)?;
+        report.other += usize::from(put);
+    }
+    marks::import(txn, image_id, &from.marks, report)
+}
+
+/// `value` под `key`, если там пусто (`true`); другое значение остаётся и
+/// считается в `kept`.
+pub(crate) fn fill<K, V>(
+    table: &mut redb::Table<'_, K, V>,
+    key: K::SelfType<'_>,
+    value: V::SelfType<'_>,
+    kept: &mut usize,
+) -> Result<bool, Error>
+where
+    K: redb::Key + 'static,
+    V: redb::Value + 'static,
+{
+    let same = {
+        let old = table.get(&key).map_err(Error::from_redb)?;
+        old.map(|old| V::as_bytes(&old.value()).as_ref() == V::as_bytes(&value).as_ref())
+    };
+    match same {
+        Some(same) => {
+            *kept += usize::from(!same);
+            Ok(false)
+        }
+        None => {
+            table.insert(&key, &value).map_err(Error::from_redb)?;
+            Ok(true)
+        }
+    }
+}
+
 impl Project {
     /// Кодовая страница строк образа: `Some(метка)` пишет, `None` (или
     /// пустая метка) снимает. `Ok(true)` — запись сменилась.

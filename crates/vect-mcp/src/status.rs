@@ -123,6 +123,9 @@ pub mod code {
     pub const BUDGET_EXHAUSTED: &str = "budget_exhausted";
     /// Стадия не дошла до конца (`done: false`) без бюджета и области.
     pub const INCOMPLETE: &str = "incomplete";
+    /// The whole answer, with floating-point numbers whose last digits may
+    /// differ from the machine's.
+    pub const APPROXIMATE: &str = "approximate";
     /// Отказ анализа без своего кода: текст — то, что печатает `vectre`.
     pub const ANALYSIS_REFUSED: &str = "analysis_refused";
     /// Идентификатора образа нет.
@@ -163,6 +166,7 @@ pub mod code {
         NOT_CODE,
         BUDGET_EXHAUSTED,
         INCOMPLETE,
+        APPROXIMATE,
         ANALYSIS_REFUSED,
         NO_SUCH_IMAGE,
         CLOSED_IN_GUI,
@@ -305,6 +309,9 @@ pub fn derive(tool: &str, structured: &Value) -> Status {
         s.budget = Some(tool.to_owned());
         s.partial = Some(true);
         return s;
+    }
+    if !kinds.is_empty() && kinds.iter().all(|k| *k == "Precision") {
+        return Status::with(State::Ok, Some(code::APPROXIMATE), message("Precision"));
     }
     let mut s = Status::with(State::Partial, Some(code::INCOMPLETE), None);
     s.partial = Some(true);

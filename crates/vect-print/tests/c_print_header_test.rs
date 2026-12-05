@@ -67,3 +67,21 @@ fn a_refusal_is_partial_and_names_the_reason() {
     assert!(text.contains("    Refusal @0x140001000: функция поднята не целиком\n"), "{text}");
     assert!(!text.contains("then:"), "{text}");
 }
+
+#[test]
+fn digits_that_may_differ_make_no_partial_function() {
+    let precision = Diagnostic {
+        kind: DiagnosticKind::Precision,
+        addr: 0x1_4000_1000,
+        message: "digits".to_owned(),
+    };
+    let mut d = Partial::partial(Decompiled::empty(), precision);
+    let word = |d: &Partial<Decompiled>| {
+        let text = vect_print::decompile_text("a.exe", 64, 0x1_4000_1000, d);
+        text.lines().next().unwrap().to_owned()
+    };
+    assert!(word(&d).ends_with("(approximate)"), "{}", word(&d));
+    let refusal = DiagnosticKind::Refusal;
+    d.diagnostics.push(Diagnostic { kind: refusal, addr: 0, message: String::new() });
+    assert!(word(&d).ends_with("(partial)"), "{}", word(&d));
+}

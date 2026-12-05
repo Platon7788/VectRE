@@ -287,11 +287,17 @@ impl App {
     /// сцена начинает без модалки прошлой.
     pub(crate) fn shots_close_modals(&mut self) {
         self.confirm.close();
+        self.emulation.close_dialog();
         self.project_open = false;
         self.rename = None;
         self.comment = None;
         self.drop_choice = None;
         self.region_asks.clear();
+    }
+
+    /// «Пользователь» открыл в хабе свободный образец.
+    pub(crate) fn shots_open_free(&mut self, path: PathBuf) {
+        self.open_free_sample(path);
     }
 
     /// RGN-3: открыт вопрос «база и разрядность».

@@ -10,6 +10,7 @@
 //! - чтение без определения, которое не названо диагностикой
 //!   [`DiagnosticKind::UndefinedRead`] (инвариант печати);
 //! - строка C вне грамматики проверки (печать и проверка разошлись);
+//! - вызов имени, которого ничто над функцией не объявляет;
 //! - спан имени символа (C-SPAN, `Decompiled::symbols`) покрывает не то имя,
 //!   которое напечатано: `sub_…` функции или имя импорта её ячейки IAT;
 //! - оператор, присваивающий параметру ([`vect_decomp::parameter_writes`]):
@@ -30,7 +31,7 @@
 mod common;
 use common::corpus::*;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -64,6 +65,8 @@ struct Tally {
     symbols: usize,
     /// Спан не над своим именем — провал.
     bad_symbols: Vec<String>,
+    /// Вызов имени без объявления над функцией — провал.
+    undeclared: Vec<String>,
     /// Присваивание параметру — провал.
     param_writes: Vec<String>,
 }
@@ -84,6 +87,26 @@ fn bad_symbol_spans(d: &Decompiled, imports: &BTreeMap<u64, String>) -> Vec<Stri
             (got != Some(want.as_str())).then(|| format!("{s:?}: {got:?} != {want:?}"))
         })
         .collect()
+}
+
+/// Names the function calls and nothing above it declares: C would take such
+/// a callee for `int f()`.
+fn undeclared_calls(text: &str) -> Vec<&str> {
+    let mut declared = BTreeSet::from(["sizeof", "offsetof"]);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let names = line.match_indices('(').filter_map(|(at, _)| {
+            let from = line[..at].rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            let name = &line[from.map_or(0, |i| i + 1)..at];
+            name.starts_with(|c: char| !c.is_ascii_digit()).then_some(name)
+        });
+        if line.starts_with(' ') {
+            out.extend(names.filter(|n| !declared.contains(n)));
+        } else {
+            declared.extend(names);
+        }
+    }
+    out
 }
 
 fn images() -> Vec<PathBuf> {
@@ -140,6 +163,9 @@ fn run(path: &Path, out_dir: Option<&Path>) -> Tally {
         t.symbols += p.value.symbols.len();
         for bad in bad_symbol_spans(&p.value, imports) {
             t.bad_symbols.push(format!("{stem} {addr:#x}: {bad}"));
+        }
+        for name in undeclared_calls(&p.value.text) {
+            t.undeclared.push(format!("{stem} {addr:#x}: {name}"));
         }
         if let Ok(writes) = parameter_writes(&p.value.text)
             && !writes.is_empty()
@@ -259,6 +285,7 @@ fn printed_c_reads_only_defined_values() {
         total.unparsed.extend(t.unparsed.iter().cloned());
         total.symbols += t.symbols;
         total.bad_symbols.extend(t.bad_symbols.iter().cloned());
+        total.undeclared.extend(t.undeclared.iter().cloned());
         total.param_writes.extend(t.param_writes.iter().cloned());
         for (k, v) in &t.reasons {
             *total.reasons.entry(k.clone()).or_default() += v;
@@ -297,6 +324,13 @@ fn printed_c_reads_only_defined_values() {
         "спан имени не над своим именем ({}):\n{}",
         total.bad_symbols.len(),
         show(&total.bad_symbols)
+    );
+    assert!(
+        total.undeclared.is_empty(),
+        "вызов без объявления ({}):
+{}",
+        total.undeclared.len(),
+        show(&total.undeclared)
     );
     assert!(
         total.param_writes.is_empty(),

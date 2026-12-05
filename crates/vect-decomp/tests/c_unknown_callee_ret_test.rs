@@ -36,7 +36,7 @@ fn the_read_eax_of_an_unknown_indirect_call_is_its_result() {
     let st = build_structure(&high.value, Some(&ssa), None, budget());
     let c = emit_c(&high.value, &st.value, &sig, ssa.entry_addr, 32, None);
     assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
-    assert!(c.text.contains("((uint32_t (*)())("), "{}", c.text);
+    assert!(c.text.contains("((uint32_t (*)(void))"), "{}", c.text);
 }
 
 #[test]
@@ -54,7 +54,7 @@ fn an_unread_eax_of_an_unknown_call_is_no_result() {
     let high = build_high(&ssa, &frame.value, &abi, &sig, &[], budget());
     let st = build_structure(&high.value, Some(&ssa), None, budget());
     let c = emit_c(&high.value, &st.value, &sig, ssa.entry_addr, 32, None);
-    assert!(c.text.contains("((void (*)())("), "{}", c.text);
+    assert!(c.text.contains("((void (*)(void))"), "{}", c.text);
 }
 
 #[test]

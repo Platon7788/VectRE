@@ -205,12 +205,14 @@ pub(super) fn import_views(
         list.push_str(&format!(", …and {} more", names.len() - 8));
     }
     let mut line = format!(
-        "imports of {} module(s) read from the dumper's rebuilt import table (.idata2 past the          original SizeOfImage: the dumper's appendix, not process memory): {list}",
+        "imports of {} module(s) read from the dumper's rebuilt import table (.idata2 past the \
+         original SizeOfImage: the dumper's appendix, not process memory): {list}",
         names.len()
     );
     if over > 0 {
         line.push_str(&format!(
-            "; in {over} of them the appendix lies over the next module's base (the dumper              mapped the modules back to back): read for that module's imports only"
+            "; in {over} of them the appendix lies over the next module's base (the dumper \
+             mapped the modules back to back): read for that module's imports only"
         ));
     }
     Some((views, line))

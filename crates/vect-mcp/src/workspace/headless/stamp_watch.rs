@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::folder_watch::{folder_watcher, same_name};
+
 /// Дольше этого кэш не верит молчанию наблюдателя.
 pub(super) const FALLBACK: Duration = Duration::from_secs(2);
 
@@ -26,14 +28,6 @@ pub(super) struct StampWatch {
     _watcher: RecommendedWatcher,
     dirty: Arc<AtomicBool>,
     checked: Mutex<Option<Instant>>,
-}
-
-fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
-    if cfg!(windows) {
-        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
-    } else {
-        a == b
-    }
 }
 
 impl StampWatch {
@@ -46,7 +40,7 @@ impl StampWatch {
         };
         let dirty = Arc::new(AtomicBool::new(true));
         let flag = Arc::clone(&dirty);
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        let mut watcher = folder_watcher(move |res: notify::Result<notify::Event>| {
             let hit = match res {
                 // Без путей — «пересканируй» (переполнение): грязно.
                 Ok(ev) => {

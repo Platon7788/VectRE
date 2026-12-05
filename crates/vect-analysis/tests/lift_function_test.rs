@@ -71,13 +71,10 @@ fn a_two_block_function_lifts_into_two_ranges_in_address_order() {
 
 #[test]
 fn a_refused_instruction_marks_its_block_but_the_rest_still_lifts() {
-    // `hlt` — отказ по имени, без единой операции: см. журнал — проверка
-    // партии показала, что `hlt` эту арену вообще не трогает, но откат
-    // сработал бы точно так же и для частичного отказа с уже выданными
-    // операциями.
+    // `enter` — отказ по имени, без единой операции.
     let code = func(|a| {
         a.mov(rax, 1i64)?;
-        a.hlt()?;
+        a.enter(0x10u32, 0u32)?;
         a.ret()
     });
     let dis = Disassembler::new(64).expect("valid bitness");
@@ -88,13 +85,17 @@ fn a_refused_instruction_marks_its_block_but_the_rest_still_lifts() {
     assert_eq!(lifted.refused.len(), 1);
     // `mov rax, 1i64` кодируется как `B8 + imm64` — десять байт, не семь:
     // `CodeAssembler` не сжимает её в короткую форму со знаковым
-    // расширением сама. Адрес `hlt` считается от фактической длины, а не от
+    // расширением сама. Адрес `enter` считается от фактической длины, а не от
     // догадки о кодировке.
     let want = dis.max_insn_len().min(code.bytes.len());
     let mov_len = dis.decode_at(&code.bytes_at(ORIGIN, want).unwrap(), ORIGIN).len as u64;
-    let hlt_addr = ORIGIN + mov_len;
-    assert_eq!(lifted.refused[0].addr, hlt_addr);
-    assert_eq!(lifted.ir.ops_at(hlt_addr).count(), 0, "отказавшая инструкция не оставила операций");
+    let enter_addr = ORIGIN + mov_len;
+    assert_eq!(lifted.refused[0].addr, enter_addr);
+    assert_eq!(
+        lifted.ir.ops_at(enter_addr).count(),
+        0,
+        "отказавшая инструкция не оставила операций"
+    );
     assert!(lifted.ir.ops().any(|(_, op)| op.code == OpCode::Return), "ret после отказа поднят");
 }
 

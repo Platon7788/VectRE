@@ -92,7 +92,7 @@ vect-print.workspace = true
 vect-project.workspace = true
 # LOG-1: отчёт о времени анализа — замер фаз, консоль и `logs/perf.log`.
 vect-perf = { workspace = true, features = ["measure"] }
-vect-image.workspace = true
+vect-image = { workspace = true, features = ["emulate"] }
 vect-types.workspace = true
 rdex.workspace = true
 vect-symbols.workspace = true
@@ -158,13 +158,15 @@ vect-perf.workspace = true
 # `VECTRE_PROF_SHM=1`: запись и во внешний `prof-viewer` (разделяемая
 # память, только Windows) — замена `puffin_viewer`.
 prof-shm.workspace = true
+# Корзина Windows (`file_moves::recycle`): только COM-интерфейсы оболочки.
+windows = { workspace = true, features = ["Win32_System_Com", "Win32_UI_Shell"] }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     # MG-7 `single_instance/win32.rs`: дескриптор безопасности «только этот
     # пользователь» (SDDL, SID токена, владелец канала).
     "Win32_Security",
     "Win32_Security_Authorization",
-    # `MoveFileExW` без замены цели (`project_writer::rename_no_clobber`).
+    # `MoveFileExW` без замены цели (`file_moves::rename_no_clobber`).
     "Win32_Storage_FileSystem",
     # MG-7: именованный канал (`ConnectNamedPipe` — с типом OVERLAPPED),
     # номер сессии в его имени, мьютекс-замок и токен процесса.

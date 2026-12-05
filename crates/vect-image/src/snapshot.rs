@@ -18,12 +18,15 @@
 //! (исполняемая отображённая секция файла — не код по умолчанию) и ключ
 //! образа ([`snapshot_identity`]).
 
+use std::fs::OpenOptions;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use rdex::facts::{
-    DiskImageOptions, DumpFolder, DumpFolderRefusal, OriginClass, OriginSet, ProcessSnapshot,
-    ProcessWorlds, TebWidth,
+    DiskImageOptions, DumpFolder, DumpFolderRefusal, MAX_DUMP_MANIFEST_BYTES, OriginClass,
+    OriginSet, ProcessSnapshot, ProcessWorlds, TebWidth,
 };
+use vect_perf::recorded_path::{is_own_file, open_own};
 
 use crate::cancel::Cancel;
 use crate::minidump::{DumpImage, DumpMeta};
@@ -34,8 +37,13 @@ mod appendix;
 pub(crate) mod diag;
 mod info;
 mod keys;
+pub(crate) mod neighbour_names;
+pub(crate) mod neighbour_noreturn;
+pub(crate) mod neighbour_stubs;
+pub(crate) mod neighbours;
 pub(crate) mod passport;
 mod sections;
+mod size;
 #[cfg(test)]
 mod tests;
 
@@ -62,12 +70,17 @@ pub(crate) const ANALYSED: OriginSet =
 #[must_use]
 pub fn snapshot_folder(path: &Path) -> Option<PathBuf> {
     if path.is_dir() {
-        return path.join(MANIFEST_NAME).is_file().then(|| path.to_path_buf());
+        return has_manifest(path).then(|| path.to_path_buf());
     }
     let name = path.file_name()?.to_str()?;
     let parent = path.parent()?;
     let named = name.eq_ignore_ascii_case(MANIFEST_NAME) || name.eq_ignore_ascii_case(REGIONS_NAME);
-    (named && path.is_file() && parent.join(MANIFEST_NAME).is_file()).then(|| parent.to_path_buf())
+    (named && is_own_file(path) && has_manifest(parent)).then(|| parent.to_path_buf())
+}
+
+/// В папке лежит манифест дампа — файл, а не ссылка за пределы этой машины.
+pub(crate) fn has_manifest(folder: &Path) -> bool {
+    is_own_file(&folder.join(MANIFEST_NAME))
 }
 
 /// Открытая папка — всё, из чего `Image` собирает образ дампа.
@@ -82,13 +95,6 @@ pub(crate) struct Opened {
     pub seeds: Vec<SeedEntry>,
 }
 
-/// Поиск образов модулей на диске для снимка папки: только записанный
-/// путь, без `_NT_SYMBOL_PATH` (байтов с диска анализ всё равно не видит,
-/// [`ANALYSED`]).
-fn files() -> DiskImageOptions {
-    DiskImageOptions::new().nt_symbol_path(false)
-}
-
 /// Отказ двери rdex как ошибка образа: отмена — отмена, прочее — текстом
 /// rdex с его кодом.
 fn refused(refusal: DumpFolderRefusal) -> ImageError {
@@ -98,12 +104,19 @@ fn refused(refusal: DumpFolderRefusal) -> ImageError {
     }
 }
 
+/// Дверь rdex для папки `folder`. Ссылок в ней нет: rdex отказывает такой папке
+/// (`PE0280`), не пройдя по ним.
+fn door(folder: &Path, cancel: &Cancel) -> Result<DumpFolder, ImageError> {
+    size::check(folder, cancel)?;
+    DumpFolder::load(folder, &cancel.read_options()).map_err(refused)
+}
+
 /// Снимок папки `folder` через дверь rdex и сколько байт прочитало открытие.
+/// Файлы модулей на диске не ищутся: их байтов анализ не видит ([`ANALYSED`]).
 pub(crate) fn load(folder: &Path, cancel: &Cancel) -> Result<(ProcessSnapshot, u64), ImageError> {
-    let ro = cancel.read_options();
-    let loaded = DumpFolder::load(folder, &ro).map_err(refused)?;
+    let loaded = door(folder, cancel)?;
     let read = loaded.bytes_read_for_oracle();
-    Ok((loaded.into_snapshot(&files()).map_err(refused)?, read))
+    Ok((loaded.into_snapshot(&DiskImageOptions::new()).map_err(refused)?, read))
 }
 
 /// Мир, который образ показывает: у снимка с обоими мирами WOW64 — 32-битный
@@ -205,23 +218,29 @@ pub(crate) fn open(folder: &Path, cancel: &Cancel) -> Result<Opened, ImageError>
 pub(crate) fn open_path(path: &Path, cancel: &Cancel) -> Option<Result<Opened, ImageError>> {
     match snapshot_folder(path) {
         Some(folder) => Some(open(&folder, cancel)),
-        None if path.is_dir() => Some(Err(match DumpFolder::load(path, &cancel.read_options()) {
-            Err(refusal) => refused(refusal),
+        None if path.is_dir() => Some(Err(match door(path, cancel) {
+            Err(refusal) => refusal,
             Ok(_) => ImageError::NotASnapshot(format!("{} has no {MANIFEST_NAME}", path.display())),
         })),
         None => None,
     }
 }
 
-/// Разрядность процесса папки `folder` по её паспорту (RGN-3: разрядность
-/// региона по имени). Папка, которую rdex не открывает, — `None`.
+/// Разрядность процесса из манифеста папки `folder` (RGN-3: разрядность региона
+/// по имени). Открывается ли папка, неважно: регион читается и без неё.
 pub(crate) fn folder_bitness(folder: &Path) -> Option<u32> {
-    if !folder.join(MANIFEST_NAME).is_file() {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        process: Process,
+    }
+    #[derive(serde::Deserialize)]
+    struct Process {
+        bitness: u32,
+    }
+    let file = open_own(&folder.join(MANIFEST_NAME), OpenOptions::new().read(true)).ok()?;
+    if file.metadata().ok()?.len() > MAX_DUMP_MANIFEST_BYTES {
         return None;
     }
-    let loaded = DumpFolder::load(folder, &Cancel::none().read_options()).ok()?;
-    match loaded.passport().process.bitness {
-        b @ (32 | 64) => Some(b),
-        _ => None,
-    }
+    let manifest: Manifest = serde_json::from_reader(BufReader::new(file)).ok()?;
+    Some(manifest.process.bitness).filter(|bits| matches!(bits, 32 | 64))
 }

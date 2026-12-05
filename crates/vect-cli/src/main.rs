@@ -1,20 +1,22 @@
 //! Командная строка VectRE — зеркало запросов (спек A4 §8).
 //!
-//! Каждая команда открывает базу (`vect_db::open`) и зовёт запросы:
+//! Команды анализа открывают базу (`vect_db::open`) и зовёт запросы:
 //! `functions`, `cfg`, `xrefs`, `search`, `ssa`, `census`, `ssa-census` — запросы с теми же
 //! именами, `incremental` — оракул кэша. Одно исключение — `vir`: блок он
 //! берёт из `cfg`, а каждую инструкцию декодирует и поднимает сам по байтам
 //! из `PageSource` — печать «инструкция → операции» пословно та же, что была
-//! до базы, а запроса с таким разрезом нет.
+//! до базы, а запроса с таким разрезом нет. `emulate` не открывает базу.
 
 #![forbid(unsafe_code)]
 
+mod emulate_cmd;
 mod memory;
 mod perf;
 mod prewarm;
 mod prof;
 mod project_cmd;
 mod regions;
+mod runtime;
 mod sigdb_cmd;
 
 use project_cmd::{
@@ -71,11 +73,28 @@ struct Cli {
     /// (обнаружение функций от начала региона).
     #[arg(long, global = true)]
     data: bool,
+    /// Искать на этом компьютере файлы модулей дампа, чьих страниц в нём нет
+    /// (`MiniDumpNormal`): по путям, записанным в дампе, и в
+    /// `_NT_SYMBOL_PATH`. Без флага открытие дампа не ищет ничего.
+    #[arg(long, global = true)]
+    module_files: bool,
     #[command(subcommand)]
     command: Command,
 }
 
 impl Cli {
+    /// `--module-files` — выбор для дампа этой команды.
+    fn allow_module_files(&self) -> Result<()> {
+        if self.module_files {
+            let Some(path) = self.command.region_path() else {
+                bail!("--module-files is about a dump; this command opens none");
+            };
+            vect_image::allow_module_files(std::path::Path::new(path))
+                .with_context(|| format!("--module-files {path}"))?;
+        }
+        Ok(())
+    }
+
     /// RGN-3: ответ «база и разрядность» из флагов — для файла команды
     /// (`vect_image::remember_region`). Флаги порознь — ошибка с тем, чего
     /// не хватает.
@@ -118,7 +137,7 @@ impl Command {
             | Command::Incremental { path, .. }
             | Command::Warm { path }
             | Command::Regions { path, .. } => Some(path),
-            Command::Project { .. } | Command::Sigdb { .. } => None,
+            Command::Project { .. } | Command::Sigdb { .. } | Command::Emulate(_) => None,
         }
     }
 
@@ -134,6 +153,8 @@ impl Command {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Выполнить одну выбранную функцию PE в ограниченной гостевой среде.
+    Emulate(emulate_cmd::Options),
     /// Перечислить найденные функции.
     Functions {
         /// Путь к PE-образу.
@@ -337,6 +358,9 @@ enum ProjectCommand {
         #[arg(value_parser = parse_addr)]
         addr: u64,
         name: String,
+        /// Файл образа: вместо пути, записанного в проекте.
+        #[arg(long)]
+        image: Option<String>,
     },
     /// Комментарий по адресу: `(image_id, rva)`. Пустой `text` — удалить.
     Comment {
@@ -345,6 +369,9 @@ enum ProjectCommand {
         #[arg(value_parser = parse_addr)]
         addr: u64,
         text: String,
+        /// Файл образа: вместо пути, записанного в проекте.
+        #[arg(long)]
+        image: Option<String>,
     },
     /// Undo последней правки.
     Undo { project: String },
@@ -367,64 +394,34 @@ fn parse_search_mode(s: &str) -> Result<vect_db::SearchMode, String> {
     s.parse()
 }
 
-/// ENG-12: журнал — `tracing` в stderr, фильтр из `RUST_LOG` (по умолчанию
-/// `warn`: stdout — вывод команды, stderr без `RUST_LOG` остаётся тихим).
-fn init_tracing() {
-    use std::io::IsTerminal as _;
-    use tracing_subscriber::EnvFilter;
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
-        .init();
-}
-
-/// ENG-11: паника — одной записью в stderr: поток, место, сообщение и
-/// бэктрейс (без `RUST_BACKTRACE`). Через `tracing`, если уровень `error`
-/// у цели `panic` включён, иначе прямо в stderr — `RUST_LOG=off` не должен
-/// прятать крах. Отмены salsa (`resume_unwind`) хук не видят.
-/// Копия того же хука — в `vectre-mcp` (`crates/vect-mcp/src/main.rs`).
-fn install_panic_hook() {
-    std::panic::set_hook(Box::new(|info| {
-        let payload = info.payload();
-        let msg = payload
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or("Box<dyn Any>");
-        let location = info.location().map_or_else(
-            || "<unknown>".into(),
-            |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
-        );
-        let thread = std::thread::current();
-        let thread = thread.name().unwrap_or("<unnamed>");
-        let backtrace = std::backtrace::Backtrace::force_capture();
-        if tracing::enabled!(target: "panic", tracing::Level::ERROR) {
-            tracing::error!(target: "panic", "thread '{thread}' panicked at {location}: {msg}\n{backtrace}");
-        } else {
-            eprintln!("thread '{thread}' panicked at {location}: {msg}\n{backtrace}");
-        }
-    }));
-}
-
 fn main() -> Result<()> {
-    init_tracing();
-    install_panic_hook();
+    vect_perf::own_libraries_only();
+    runtime::init_tracing();
+    runtime::install_panic_hook();
     vect_perf::set_build_from_env!();
     let cli = Cli::parse();
     cli.remember_region()?;
+    cli.allow_module_files()?;
+    let command = match cli.command {
+        Command::Emulate(options) => {
+            if cli.prof.is_some() || cli.perf {
+                bail!("--prof and --perf are not available for a standalone emulation run");
+            }
+            return runtime::run_emulation(options, cli.memory_ceiling);
+        }
+        command => command,
+    };
     let governor = memory::install(cli.memory_ceiling);
     // `--prof`: профайлер процесса с записью в файл; коллектор — фоновый:
     // без слива кольца потоков переполнились бы на первом же образе.
     let recording = cli.prof.as_deref().map(prof::Recording::start).transpose()?;
-    let perf = cli.perf.then(|| perf::Collector::start(cli.command.image_path()));
+    let perf = cli.perf.then(|| perf::Collector::start(command.image_path()));
     // RV-H 24: паника команды не должна терять профиль и отчёт — сначала
     // закрыть файл и напечатать отчёт, потом продолжить размотку.
     // MEM-1a: команда — на потоке со стеком анализа (`ANALYSIS_STACK`):
     // `signature` без прогрева рекурсирует по графу вызовов, а у главного
     // потока Windows 1 МиБ. Паника потока приходит в `join`, как раньше в
     // `catch_unwind`.
-    let command = cli.command;
     let outcome = std::thread::Builder::new()
         .name("vectre".into())
         .stack_size(vect_db::ANALYSIS_STACK)
@@ -466,6 +463,7 @@ fn main() -> Result<()> {
 
 fn run(command: Command) -> Result<()> {
     match command {
+        Command::Emulate(_) => bail!("standalone emulation must use its own governor"),
         Command::Functions { path, project } => functions(&path, project.as_deref()),
         Command::Cfg { path, addr } => cfg(&path, addr),
         Command::Xrefs { path, addr, project } => xrefs(&path, addr, project.as_deref()),
@@ -493,11 +491,11 @@ fn run(command: Command) -> Result<()> {
             ProjectCommand::Add { project, image, pdb } => {
                 project_add(&project, &image, pdb.as_deref())
             }
-            ProjectCommand::Rename { project, image_id, addr, name } => {
-                project_rename(&project, image_id, addr, &name)
+            ProjectCommand::Rename { project, image_id, addr, name, image } => {
+                project_rename(&project, image_id, addr, &name, image.as_deref())
             }
-            ProjectCommand::Comment { project, image_id, addr, text } => {
-                project_comment(&project, image_id, addr, &text)
+            ProjectCommand::Comment { project, image_id, addr, text, image } => {
+                project_comment(&project, image_id, addr, &text, image.as_deref())
             }
             ProjectCommand::Undo { project } => project_undo(&project),
         },

@@ -202,8 +202,9 @@ pub fn plain_function_name(db: &dyn Db, img: ImageInput, addr: u64) -> String {
 /// проектом на тысячи имён свёртка всех стоила каждому вызову MCP ~6 мс,
 /// а печати C и перекрёсткам нужны десятки адресов. Ответ — тот же, что у
 /// `fold_names(db, img, found, overlay).get(&addr)`: имя overlay, если оно
-/// непусто; адрес из `found` или с записью overlay — имя без overlay; иначе
-/// `None` (печать даёт `sub_{ADDR}`).
+/// непусто; адрес из `found` или с записью overlay — имя без overlay; адрес
+/// экспорта соседнего модуля папки дампа — его имя ([`crate::outside`], N3);
+/// иначе `None` (печать даёт `sub_{ADDR}`).
 pub struct FoldedNames<'a> {
     db: &'a dyn Db,
     img: ImageInput,
@@ -229,7 +230,11 @@ impl<'a> FoldedNames<'a> {
         match self.overlay.get(&addr.wrapping_sub(self.base)) {
             Some(n) if !n.is_empty() => return Some(n.clone()),
             Some(_) => {}
-            None if self.found.binary_search(&addr).is_err() => return None,
+            // N3: outside the image — a neighbour module's export name.
+            None if self.found.binary_search(&addr).is_err() => {
+                return crate::outside(self.db, self.img, addr)
+                    .and_then(|o| o.name().map(str::to_owned));
+            }
             None => {}
         }
         Some(plain_function_name(self.db, self.img, addr))

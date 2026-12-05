@@ -137,11 +137,11 @@ fn count(n: usize, lang: Lang, en: (&'static str, &'static str), ru: [&'static s
     format!("{} {}", group(n as u64, lang), noun(n, lang, en, ru))
 }
 
-fn functions(n: usize, lang: Lang) -> String {
+pub(crate) fn functions(n: usize, lang: Lang) -> String {
     count(n, lang, ("function", "functions"), ["функция", "функции", "функций"])
 }
 
-fn phase_name(p: Phase, lang: Lang) -> &'static str {
+pub(crate) fn phase_name(p: Phase, lang: Lang) -> &'static str {
     match (p, lang) {
         (Phase::Open, Lang::En) => "opening",
         (Phase::Open, Lang::Ru) => "открытие",
@@ -158,7 +158,7 @@ fn phase_name(p: Phase, lang: Lang) -> &'static str {
     }
 }
 
-fn reason(o: Outcome, lang: Lang) -> &'static str {
+pub(crate) fn reason(o: Outcome, lang: Lang) -> &'static str {
     match (o, lang) {
         (Outcome::Completed, Lang::En) => "completed",
         (Outcome::Completed, Lang::Ru) => "завершено",
@@ -175,7 +175,15 @@ fn reason(o: Outcome, lang: Lang) -> &'static str {
     }
 }
 
-fn source_name(k: SourceKey, lang: Lang) -> &'static str {
+pub(crate) fn kind_name(k: ImageKind, lang: Lang) -> &'static str {
+    match (k, lang) {
+        (ImageKind::Pe, _) => "PE",
+        (ImageKind::Dump, Lang::En) => "dump",
+        (ImageKind::Dump, Lang::Ru) => "дамп",
+    }
+}
+
+pub(crate) fn source_name(k: SourceKey, lang: Lang) -> &'static str {
     match (k, lang) {
         (SourceKey::Pdata, _) => ".pdata",
         (SourceKey::Pdb, _) => "PDB",
@@ -202,7 +210,7 @@ fn source_name(k: SourceKey, lang: Lang) -> &'static str {
     }
 }
 
-fn cpu_label(scope: CpuScope, lang: Lang) -> &'static str {
+pub(crate) fn cpu_label(scope: CpuScope, lang: Lang) -> &'static str {
     match (scope, lang) {
         (CpuScope::Pool, Lang::En) => "pool CPU",
         (CpuScope::Pool, Lang::Ru) => "CPU пула",
@@ -272,12 +280,7 @@ impl PerfReport {
                 }
                 let mut parts: Vec<String> = Vec::new();
                 if let Some(p) = &o.parsed {
-                    let kind = match (p.kind, lang) {
-                        (ImageKind::Pe, _) => "PE",
-                        (ImageKind::Dump, Lang::En) => "dump",
-                        (ImageKind::Dump, Lang::Ru) => "дамп",
-                    };
-                    parts.push(kind.to_owned());
+                    parts.push(kind_name(p.kind, lang).to_owned());
                     parts.push(match lang {
                         Lang::En => format!("{}-bit", p.bits),
                         Lang::Ru => format!("{} бит", p.bits),

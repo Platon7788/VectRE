@@ -18,7 +18,7 @@
 //!
 //! Харнесс — оракул 3 (`oracle3/mod.rs`): `decompile` → `cl /c /Od` → COFF →
 //! `remu64`, против той же функции образа в `remu64`. Сравнивается EAX.
-//! Секции образа мапятся рядом с объектом ([`run_coff_signature_with_pe`]): C читает
+//! Секции образа мапятся рядом с объектом ([`run_coff_with_pe`]): C читает
 //! глобалы образа по абсолютным адресам. Нет MSVC — тест сообщает и выходит.
 
 mod common;
@@ -27,10 +27,11 @@ mod oracle3;
 mod pe_fixture;
 
 use common::corpus::corpus_dir;
-use oracle3::physical::run_coff_signature_with_pe;
-use oracle3::{compile_od, emit_c_fn_name, find_msvc, load_coff, run_pe_function};
+use oracle3::{
+    compile_od, emit_c_fn_name, find_msvc, load_coff, run_coff_with_pe, run_pe_function,
+};
 use vect_db::queries::Function;
-use vect_db::{decompile, open};
+use vect_db::{decompile, open_with_pdb};
 use vect_symbols::pdb_functions;
 use vect_vir_interp::states::{DATA, State, states};
 
@@ -71,11 +72,12 @@ fn corpus_fn(bin: &str, name: &str) -> (Vec<u8>, u64) {
 /// Ответ — список расхождений (пусто — совпало везде) и напечатанный C.
 fn recompiled_mismatches(
     pe: &[u8],
+    pdb: Option<&[u8]>,
     addr: u64,
     bits: u32,
     inputs: &[Args],
 ) -> (Vec<String>, String) {
-    let (db, img) = open(pe).unwrap();
+    let (db, img) = open_with_pdb(pe, pdb).unwrap();
     let d = decompile(&db, img, Function::new(&db, addr));
     let text = d.value.text.clone();
     let obj = compile_od(&text, bits).unwrap_or_else(|e| panic!("cl:\n{text}\n{e}"));
@@ -84,24 +86,21 @@ fn recompiled_mismatches(
     let mut bad = Vec::new();
     for args in inputs {
         let st = seed_with(*args);
-        let ours = run_coff_signature_with_pe(
-            &coff,
-            entry,
-            bits,
-            &st,
-            &vect_db::signature(&db, img, Function::new(&db, addr)).value,
-            pe,
-        );
+        let ours = run_coff_with_pe(&coff, entry, bits, &st, pe);
         let orig = run_pe_function(pe, addr, bits, &st);
         match (ours, orig) {
-            (Ok((a, _)), Ok((b, _))) if a as u32 == b as u32 => {}
-            (Ok((a, _)), Ok((b, _))) => {
-                bad.push(format!("{args:x?}: C={:#x} образ={:#x}", a as u32, b as u32));
+            (Ok((a, da)), Ok((b, db))) if a as u32 == b as u32 && da == db => {}
+            (Ok((a, da)), Ok((b, db))) => {
+                let at = da.iter().zip(&db).position(|(x, y)| x != y);
+                bad.push(format!(
+                    "{args:x?}: C={:#x} образ={:#x}, данные: {at:x?}",
+                    a as u32, b as u32
+                ));
             }
             (a, b) => bad.push(format!(
                 "{args:x?}: C={} образ={}",
-                a.map(|(r, _)| format!("{:#x}", r as u32)).unwrap_or_else(|e| e),
-                b.map(|(r, _)| format!("{:#x}", r as u32)).unwrap_or_else(|e| e)
+                a.map(|(r, _)| format!("{:#x}", r as u32)).unwrap_or_else(|e| e.to_string()),
+                b.map(|(r, _)| format!("{:#x}", r as u32)).unwrap_or_else(|e| e.to_string())
             )),
         }
     }
@@ -109,7 +108,7 @@ fn recompiled_mismatches(
 }
 
 fn assert_recompiled_matches(pe: &[u8], addr: u64, bits: u32, inputs: &[Args], who: &str) {
-    let (bad, text) = recompiled_mismatches(pe, addr, bits, inputs);
+    let (bad, text) = recompiled_mismatches(pe, None, addr, bits, inputs);
     assert!(
         bad.is_empty(),
         "{who}: перекомпилированный C расходится с образом на {} из {} входов:\n{}\n{text}",
@@ -172,6 +171,21 @@ fn luas_hash_x86_o2_recompiled_c_matches_the_image() {
     }
     let (pe, addr) = corpus_fn("lua-x86-O2.exe", "luaS_hash");
     assert_recompiled_matches(&pe, addr, 32, &hash_inputs(), "luaS_hash@x86-O2");
+}
+
+/// With the PDB's types: what the declared struct does not name is an address
+/// computed from the parameter, in bytes — not in elements of the struct.
+#[test]
+fn a_struct_pointer_read_from_its_stack_slot_counts_bytes() {
+    if no_cl(32) {
+        return;
+    }
+    let bin = "lua-x86-Od.exe";
+    let (pe, addr) = corpus_fn(bin, "reprepstate");
+    let pdb = std::fs::read(corpus_dir().join("build").join(bin).with_extension("pdb")).unwrap();
+    let object = [vect_vir_interp::states::DATA + 0x100, 0, 0];
+    let (bad, text) = recompiled_mismatches(&pe, Some(&pdb), addr, 32, &[object]);
+    assert!(bad.is_empty(), "{}\n{text}", bad.join("\n"));
 }
 
 // ── Синтетика: классические ловушки выхода из SSA ─────────────────────────

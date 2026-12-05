@@ -293,16 +293,6 @@ fn c_goto_count(text: &str) -> usize {
     text.split_whitespace().filter(|w| *w == "goto").count()
 }
 
-fn err_class(e: &str) -> &'static str {
-    if e.contains("fuel exhausted") {
-        "fuel"
-    } else if e.contains("not mapped") || e.contains("unmapped") || e.contains("memory") {
-        "mem"
-    } else {
-        "other"
-    }
-}
-
 fn match_brace(s: &str, open: usize) -> usize {
     let mut depth = 0i32;
     for (i, c) in s[open..].char_indices() {

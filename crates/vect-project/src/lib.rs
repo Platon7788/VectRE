@@ -59,8 +59,8 @@ pub use index::{CheckedIndex, FunctionIndex, FunctionIndexRow, IndexCandidate, I
 pub use marks::{ListingBookmark, ListingMark, ListingMarks};
 pub use origin::{Edit, ItemKind, Owner, Refusal, UndoReport};
 pub use paths::{
-    annotation_key, annotation_va, canonical_path, input_annotation_key, is_share_or_device,
-    same_image_path,
+    annotation_key, annotation_va, canonical_path, input_annotation_key, same_image_path,
+    strip_verbatim_disk,
 };
 pub use sharing::{
     Held, PEER_WAIT, WAIT_FRESH, WAIT_POLL, WaitNotice, open_patiently, someone_waits,
@@ -170,6 +170,12 @@ pub enum Error {
     /// ([`PreparedImage::check_same_folder_key`]).
     #[error("{0}")]
     SameFolderOtherKey(String),
+    /// Действие над проектом — над хранилищем образца ([`samples`]).
+    #[error(
+        "this file is a sample's saved analysis, not a project: the sample's own one is cleared from \
+         the sample's menu in the hub, a copy of it can simply be deleted"
+    )]
+    SavedAnalysis,
     #[error("nothing to undo")]
     NothingToUndo,
     /// Запись в проект, открытый [`Project::open_read`].
@@ -308,13 +314,14 @@ impl ImageKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageRecord {
     pub id: u64,
+    /// Путь выбрал автор файла: до обращения к диску — `vect_perf::recorded_path`.
     pub path: PathBuf,
     pub kind: ImageKind,
     pub pdb: Option<PathBuf>,
     pub sha256: [u8; 32],
     /// RGN-3: ответ «база и разрядность» сырого региона (у прочих `None`).
     /// Чтение записи запоминает его для пути в процессе, если своего ответа
-    /// у процесса нет (`vect_image::remember_region_if_absent`): образ
+    /// у процесса нет (`vect_image::remember_recorded_region`): образ
     /// записи открывается по пути, как любой другой.
     pub region: Option<vect_image::RegionParams>,
 }
@@ -458,10 +465,16 @@ impl Project {
         Ok(Self { db: Db::Write(db), dir })
     }
 
-    /// Абсолютный путь из хранимого: относительный — от каталога `.vectre`.
+    /// Абсолютный путь из хранимого: относительный — от каталога `.vectre`,
+    /// `..` снимается по тексту. Путь выбрал автор файла: до обращения к диску
+    /// — `vect_perf::recorded_path`.
     fn resolve(&self, stored: &str) -> PathBuf {
         let p = Path::new(stored);
-        if p.is_absolute() || p.has_root() { p.to_path_buf() } else { self.dir.join(p) }
+        if p.is_absolute() || p.has_root() {
+            p.to_path_buf()
+        } else {
+            paths::lexical(&self.dir.join(p))
+        }
     }
 }
 

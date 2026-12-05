@@ -32,6 +32,7 @@ mod name_views;
 mod names_parity_test;
 mod opened;
 mod perf;
+mod project_delete;
 mod project_jobs;
 mod protocol;
 mod queue;
@@ -82,7 +83,7 @@ pub(crate) use chunk::doc_sections;
 pub(crate) use chunk_probe::ChunkProbe;
 pub(crate) use opened::open_job_image;
 pub(crate) use protocol::OwnerKey;
-pub use protocol::{Job, KnowledgeOp, ListingMarksOp, Msg, ProjectFileOp, StoreRead};
+pub use protocol::{Job, Kept, KnowledgeOp, ListingMarksOp, Msg, ProjectFileOp, StoreRead};
 #[cfg(test)]
 pub use queue::{JobPriority, job_priority};
 pub use seeds::SeedsOutcome;

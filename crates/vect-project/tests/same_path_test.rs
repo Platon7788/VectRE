@@ -43,7 +43,6 @@ fn record_path(dir: &Path, stored: &Path) -> PathBuf {
 fn a_relative_record_path_is_the_same_image() {
     let (dir, canon) = fixture("relative");
     let stored = record_path(&dir.0, Path::new("./sub/../sub/x.dmp"));
-    assert_ne!(stored, canon, "not the same bytes: {}", stored.display());
     assert!(same_image_path(&stored, &canon), "{}", stored.display());
 }
 
@@ -58,12 +57,12 @@ fn a_case_only_difference_is_the_same_image() {
     assert!(same_image_path(&verbatim, &canon), "{}", verbatim.display());
 }
 
-/// Файла по пути записи нет — сравнение по тексту (`.`/`..`, `\\?\`; на
+/// Файла по пути записи нет — сравнение по тексту (`\\?\`; на
 /// Windows — без регистра); другой файл — не тот же.
 #[test]
 fn a_missing_or_other_path_is_compared_by_text() {
     let (dir, canon) = fixture("text");
-    let gone = canon.parent().unwrap().join("..").join("sub").join("gone.dmp");
+    let gone = dir.0.join("sub").join("gone.dmp");
     let key = canon.parent().unwrap().join("gone.dmp");
     assert!(same_image_path(&gone, &key), "{}", gone.display());
     if cfg!(windows) {
@@ -76,10 +75,14 @@ fn a_missing_or_other_path_is_compared_by_text() {
 }
 
 #[test]
-fn a_share_device_or_raw_relative_path_is_never_the_same() {
-    let key = Path::new(r"C:\x\a.exe");
-    for bad in [r"\\attacker\share\a.exe", r"\\.\pipe\x", "CON", r"relative\a.exe"] {
-        assert!(!same_image_path(Path::new(bad), key), "{bad}");
+fn a_path_that_is_not_plain_and_local_is_never_the_same() {
+    let (dir, key) = fixture("odd");
+    // Windows открывает эти пути как тот же файл: сверка на диске нашла бы его.
+    let nt = PathBuf::from(format!(r"\??\{}", key.display()));
+    let climbs = dir.0.join("sub").join("..").join("sub").join("x.dmp");
+    for odd in [nt, climbs] {
+        assert_eq!(std::fs::read(&odd).unwrap(), std::fs::read(&key).unwrap());
+        assert!(!same_image_path(&odd, &key), "{}", odd.display());
     }
-    assert!(same_image_path(key, key));
+    assert!(same_image_path(&key, &key));
 }

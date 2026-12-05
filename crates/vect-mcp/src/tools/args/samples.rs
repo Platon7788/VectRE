@@ -78,8 +78,12 @@ pub struct SampleOut {
     pub sha256: Option<String>,
     /// `pe` или `minidump`; `null` — неизвестен.
     pub kind: Option<String>,
-    /// Файл есть на диске.
-    pub present: bool,
+    /// Файл есть на диске; `null` — не проверялось (`not_checked`).
+    pub present: Option<bool>,
+    /// Почему файл не проверялся: путь записан в чужом файле и ведёт не на
+    /// диск этой машины. Открыть такой образец может пользователь.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_checked: Option<String>,
     /// Индекс функций в проекте: `fresh` (совпадает с файлом), `stale`
     /// (файл другой), `none`; `null` — не проверялся.
     pub index_state: Option<String>,
@@ -123,6 +127,8 @@ pub struct StoredOut {
     pub seeds: usize,
     /// Решения об областях кода.
     pub regions: usize,
+    /// Кодовая страница, имена классов, маркеры и закладки.
+    pub other: usize,
     /// Сохранён индекс функций.
     pub function_index: bool,
 }

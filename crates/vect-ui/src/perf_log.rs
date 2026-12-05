@@ -1,22 +1,23 @@
 //! LOG-1: отчёты о времени анализа в программе — строка человеку на языке
-//! интерфейса в консоль (журнал, цель `vect_ui::perf`) и обе строки в
-//! `logs/perf.log` в каталоге приложения (там же, где автосохранение консоли
-//! и `panic-*.log`; переносная установка — рядом с программой).
-//! Файл пишется всегда, независимо от автосохранения консоли: он — журнал
-//! прогонов для сравнения версий. Ротация по [`PERF_LOG_CAP`]: `perf.log`
-//! и предыдущий `perf.1.log`, на диске не больше двух пределов.
+//! интерфейса в консоль (журнал, цель `vect_ui::perf`) и два файла в `logs`
+//! каталога приложения (там же, где автосохранение консоли и `panic-*.log`):
+//! `perf.log` для людей — отчёт блоком строк, и `perf-machine.log` —
+//! машинными строками, для сравнения прогонов разных версий.
+//! Файлы пишутся всегда, независимо от автосохранения консоли. Ротация у
+//! каждого по [`PERF_LOG_CAP`]: сам файл и предыдущий (`perf.1.log`).
 //!
 //! Машинную строку в консоль кладёт сам `vect_perf::publish` (цель
 //! `vect_perf`, фильтр кольца её пропускает).
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, PoisonError};
+
+use vect_perf::LocalTime;
 
 use crate::i18n::Locale;
 
-/// Предел `perf.log` — ~3 500 отчётов (машинная строка ~300 байт и строка
-/// человеку).
+/// Предел каждого файла — 2–3 тысячи отчётов.
 pub(crate) const PERF_LOG_CAP: u64 = 1 << 20;
 
 /// Язык строки человеку — язык интерфейса; App ставит его каждый кадр
@@ -39,46 +40,64 @@ pub(crate) fn lang_of(locale: Locale) -> vect_perf::Lang {
     }
 }
 
-/// Писатель `perf.log`: строки отчёта — сразу на поток публикации (фаза
-/// кончается раз в секунды, запись — сотни байт).
-pub(crate) struct PerfLog {
-    file: Mutex<Option<vect_perf::RotatingFile>>,
-    warned: AtomicBool,
+/// Писатель обоих файлов: отчёт — сразу на поток публикации (фаза кончается
+/// раз в секунды, запись — сотни байт).
+pub(crate) struct PerfLog(Mutex<Files>);
+
+struct Files {
+    people: Option<vect_perf::RotatingFile>,
+    machine: Option<vect_perf::RotatingFile>,
+    /// Когда запущена программа, пока этого нет в файле: блок о запуске
+    /// пишется с первым отчётом — язык интерфейса к нему уже известен.
+    started: Option<Option<LocalTime>>,
 }
 
 impl PerfLog {
-    /// Файл `dir/perf.log`; не открылся — пишем только в консоль (одно
-    /// предупреждение).
+    /// Файлы `dir/perf.log` и `dir/perf-machine.log`; какой не открылся — тот
+    /// не пишется (одно предупреждение).
     pub(crate) fn open(dir: &Path) -> Self {
-        let file = match vect_perf::RotatingFile::open(dir, "perf", PERF_LOG_CAP) {
+        let open = |stem| match vect_perf::RotatingFile::open(dir, stem, PERF_LOG_CAP) {
             Ok(f) => Some(f),
             Err(err) => {
-                tracing::warn!(error = %err, dir = %dir.display(), "perf.log not opened — timing reports go to the console only");
+                tracing::warn!(error = %err, dir = %dir.display(), "{stem}.log not opened — its timing reports go to the console only");
                 None
             }
         };
-        Self { file: Mutex::new(file), warned: AtomicBool::new(false) }
+        Self(Mutex::new(Files {
+            people: open("perf"),
+            machine: open("perf-machine"),
+            started: Some(LocalTime::now()),
+        }))
     }
 
-    /// Отчёт: строка человеку — в консоль, обе — в файл.
+    /// Отчёт: строка человеку — в консоль, блок и машинная строка — в файлы.
     pub(crate) fn write(&self, report: &vect_perf::PerfReport, lang: vect_perf::Lang) {
-        let human = report.human_line(lang);
-        tracing::info!(target: "vect_ui::perf", "{human}");
-        let machine = report.machine_line();
-        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(f) = file.as_mut()
-            && let Err(err) = f.append(&[&human, &machine])
-        {
-            *file = None;
-            if !self.warned.swap(true, Ordering::Relaxed) {
-                tracing::warn!(error = %err, "perf.log write failed — timing reports go to the console only");
-            }
-        }
+        tracing::info!(target: "vect_ui::perf", "{}", report.human_line(lang));
+        let mut files = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let start = files
+            .started
+            .take()
+            .map(|at| vect_perf::start_block("VectRE", &vect_perf::build_info(), at, lang));
+        let block = report.block(LocalTime::now(), lang);
+        // Строка блока кончается переводом строки: ещё один — пустая за ним.
+        let blocks: Vec<&str> = start.iter().chain([&block]).map(String::as_str).collect();
+        append(&mut files.people, &blocks);
+        append(&mut files.machine, &[&report.machine_line()]);
     }
 }
 
-/// Слушать отчёты процесса: консоль и `logs/perf.log` (зовётся из `run` —
-/// тесты `App` файлов рядом с тест-бинарником не пишут).
+/// Дописать; после ошибки файл больше не пишется.
+fn append(file: &mut Option<vect_perf::RotatingFile>, text: &[&str]) {
+    if let Some(f) = file
+        && let Err(err) = f.append(text)
+    {
+        tracing::warn!(error = %err, file = %f.path().display(), "write failed — timing reports go to the console only");
+        *file = None;
+    }
+}
+
+/// Слушать отчёты процесса (зовётся из `run` — тесты `App` файлов рядом с
+/// тест-бинарником не пишут).
 pub(crate) fn install() {
     let log = PerfLog::open(&crate::logs::default_logs_dir());
     vect_perf::add_listener(move |r| log.write(r, lang()));
@@ -105,19 +124,24 @@ mod tests {
     }
 
     #[test]
-    fn the_file_gets_both_lines_in_the_interface_language() {
+    fn people_get_blocks_and_scripts_get_lines() {
         let dir = std::env::temp_dir().join(format!("vect-ui-perf-log-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let log = PerfLog::open(&dir);
         log.write(&report(), lang_of(Locale::Ru));
         log.write(&report(), lang_of(Locale::En));
-        let text = std::fs::read_to_string(dir.join("perf.log")).expect("perf.log");
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 4, "{text}");
-        assert_eq!(lines[0], "kernel32.dll: открыт за 120 мс (2,0 КБ)");
-        assert!(lines[1].starts_with("perf v=5 phase=open image=kernel32.dll "), "{}", lines[1]);
-        assert_eq!(lines[2], "kernel32.dll: opened in 120 ms (2.0 KB)");
-        assert_eq!(lines[3], lines[1]);
+        let people = std::fs::read_to_string(dir.join("perf.log")).expect("perf.log");
+        let machine = std::fs::read_to_string(dir.join("perf-machine.log")).expect("machine");
         let _ = std::fs::remove_dir_all(dir);
+        let blocks: Vec<&str> = people.split_terminator("\n\n").collect();
+        let [start, ru, en] = blocks[..] else { panic!("{people}") };
+        assert!(start.starts_with("══ ") && start.contains("Запуск VectRE "), "{people}");
+        assert!(ru.contains(" ── kernel32.dll ── Открытие ──"), "{people}");
+        assert!(ru.contains("\n   Время            120 мс\n"), "{people}");
+        assert!(en.contains(" ── kernel32.dll ── Opening ──"), "{people}");
+        assert!(people.ends_with("\n\n") && !people.contains("perf v="), "{people}");
+        let lines: Vec<&str> = machine.lines().collect();
+        assert_eq!(lines.len(), 2, "{machine}");
+        assert!(lines[0].starts_with("perf v=5 phase=open image=kernel32.dll "), "{machine}");
     }
 }

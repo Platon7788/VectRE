@@ -244,9 +244,15 @@ pub(super) fn push_dump_meta(texts: &mut Vec<String>, meta: &vect_image::DumpMet
     if !meta.headerless_modules.is_empty() {
         let disk = meta.headerless_modules.iter().filter(|m| m.from_disk).count();
         let missing = meta.headerless_modules.len() - disk;
-        texts.push(format!(
-            "Module images   : {disk} read from disk, {missing} not found (no page in the dump)"
-        ));
+        texts.push(if meta.module_files {
+            format!(
+                "Module images   : {disk} read from disk, {missing} not found (no page in the dump)"
+            )
+        } else {
+            format!(
+                "Module images   : {missing} not read: no page in the dump, files not looked for"
+            )
+        });
     }
     let has_extras = meta.exception.is_some()
         || !meta.thread_ids.is_empty()

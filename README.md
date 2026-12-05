@@ -97,7 +97,8 @@ the CLI `vectre.exe` and the standalone MCP server `vectre-mcp.exe`.
   → «Где лежат файлы» shows the paths ([docs/files.md](docs/files.md)).
 - **CLI**: `cargo run --release --bin vectre -- functions <path-to-exe>` —
   prints the discovered function map. `vectre --help` shows every
-  subcommand.
+  subcommand. For a single bounded function run in a PE, see
+  [CLI emulation](docs/emulate.md).
 - **MCP inside the GUI** (`vectre-gui`): Settings → MCP → «MCP в GUI»
   (off by default) listens on `http://127.0.0.1:7392/mcp` with a token.
   «Копировать команду Claude Code» copies the connect command:

@@ -39,7 +39,8 @@ use std::sync::{Arc, OnceLock};
 use tokio_util::sync::CancellationToken;
 use vect_db::{Database, ImageInput, OpenError, PatchError};
 use vect_image::Image;
-use vect_project::{ImageKind, Project, is_share_or_device};
+use vect_perf::recorded_path::{asked_path, recorded_path};
+use vect_project::{ImageKind, Project};
 
 pub use api_mcp2::GuiActionFailure;
 pub use edits::Expect;
@@ -638,28 +639,23 @@ impl Workspace {
 }
 
 /// Ключ слота для [`Workspace::open_registered`]: канонический путь
-/// обычного локального файла. Сетевой путь и устройство отвергаются по
-/// тексту **до** `canon` (тот открыл бы файл — SMB с NTLM-ответом, вечное
-/// чтение `CON`); сетевой диск (`Z:` → `\\?\UNC\…`) и ссылка на устройство
-/// видны только в канонической форме — вторая проверка после. `canon` —
-/// параметр, чтобы тест видел, что до него не дошло.
+/// обычного локального файла. Прочее отвергается **до** `canon` (тот открыл бы
+/// файл — SMB с NTLM-ответом, вечное чтение `CON`); ссылка в сеть видна только
+/// в канонической форме — вторая проверка после. `canon` — параметр, чтобы
+/// тест видел, что до него не дошло.
 fn local_file_key(
     path: &Path,
     canon: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
 ) -> Result<PathBuf, OpenFailure> {
     let shown = path.to_string_lossy().into_owned();
     let not_a_file = || OpenFailure::NotAFile { path: shown.clone() };
-    if is_share_or_device(path) {
-        return Err(not_a_file());
-    }
+    let path = &*asked_path(path).map_err(|_| not_a_file())?;
     // RGN-1: папка дампа регионов (каталог или её манифест) — образ-каталог,
     // ключ слота — каталог: папка и манифест дают один образ.
     let folder = vect_image::snapshot_folder(path);
     let target = folder.as_deref().unwrap_or(path);
     let key = canon(target).unwrap_or_else(|_| target.to_path_buf());
-    if is_share_or_device(&key) {
-        return Err(not_a_file());
-    }
+    let key = recorded_path(&key).map_err(|_| not_a_file())?.to_path_buf();
     let meta = std::fs::metadata(&key)
         .map_err(|source| OpenFailure::Read { path: shown.clone(), source })?;
     if !(meta.is_file() || folder.is_some() && meta.is_dir()) {
@@ -668,13 +664,14 @@ fn local_file_key(
     Ok(key)
 }
 
-/// Путь `.vectre`, данный клиентом, — тот же файл? Пути клиента уже прошли
-/// [`is_share_or_device`], `canonicalize` на них безопасен.
-fn paths_eq(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => a == b,
-    }
+/// Путь `asked`, данный клиентом, — открытый файл `open`? До проверки
+/// ([`asked_path`]) сравнивается только текст.
+pub(crate) fn paths_eq(open: &Path, asked: &Path) -> bool {
+    let canonical = |asked: &Path| {
+        let asked = std::fs::canonicalize(&*asked_path(asked).ok()?).ok()?;
+        Some(std::fs::canonicalize(open).ok()? == asked)
+    };
+    open == asked || canonical(asked).unwrap_or(false)
 }
 
 #[cfg(test)]

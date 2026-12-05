@@ -105,10 +105,23 @@ impl Parser {
             .collect();
         for (name, d) in escapes {
             let Some(range) = self.escape_range(&name, d) else { continue };
-            let defs = range.map(|k| self.declare(&format!("{name}[{k}]"))).collect();
-            out.push(S::MemoryStore { reads: Vec::new(), defs, line: no });
+            let Some(&(low, first)) = self.passed_bytes.get(&name) else { continue };
+            let (start, end) = (first + range.start - low, first + range.end - low);
+            out.push(S::CalleeWrites(start..end));
         }
         out
+    }
+
+    /// Number the bytes of a just declared array that some call defines, one
+    /// after another: a call defines a range, however long the array is.
+    pub(super) fn number_passed_bytes(&mut self, name: &str) {
+        let passed = self.callee_escapes.values().flatten().filter(|(n, _)| n == name);
+        let ranges = passed.filter_map(|&(_, d)| self.escape_range(name, d));
+        let Some(range) = ranges.reduce(|a, b| a.start.min(b.start)..a.end) else { return };
+        self.passed_bytes.insert(name.to_owned(), (range.start, self.names.len()));
+        for k in range {
+            self.declare(&format!("{name}[{k}]"));
+        }
     }
 
     /// Bytes `[d, top - start)` of `name` that a call getting `&name[d]`
@@ -129,7 +142,8 @@ impl Parser {
         name_end: usize,
         line: u32,
     ) -> Option<(usize, Reads)> {
-        let size: usize = text[start..name_end].strip_prefix("__vect_frame_load")?.parse().ok()?;
+        let size = text[start..name_end].strip_prefix("__vect_frame_load")?;
+        let size: usize = size.trim_start_matches('f').parse().ok()?;
         let (end, args) = call(text, name_end)?;
         let [name, offset] = args.as_slice() else { return None };
         let bytes = self.frame_bytes(name, offset, size)?;
@@ -138,7 +152,8 @@ impl Parser {
 
     pub(super) fn frame_store(&mut self, text: &str, line: u32) -> Option<S> {
         let name_end = text.find('(')?;
-        let size: usize = text[..name_end].strip_prefix("__vect_frame_store")?.parse().ok()?;
+        let size = text[..name_end].strip_prefix("__vect_frame_store")?;
+        let size: usize = size.trim_start_matches('f').parse().ok()?;
         let (end, args) = call(text, name_end)?;
         if end != text.len() {
             return None;
@@ -233,6 +248,15 @@ fn statement_call_argument(line: &str, amp: usize, note: usize) -> bool {
     let body = text.trim_end();
     let body = body.strip_suffix("return;").map_or(body, str::trim_end);
     let Some(body) = body.strip_suffix(");") else { return false };
+    // `v = __vect_f64_to_bits(callee(…));`, `v = (uint64_t)memcpy(…);`: what
+    // the printer puts around a whole call (`c_print::callees`).
+    let value = body.split_once(" = ").map_or(body, |(_, rhs)| rhs).trim_start();
+    let value = value.strip_prefix("return ").unwrap_or(value);
+    let around = ["__vect_f64_to_bits(", "__vect_f32_to_bits(", "(uint64_t)mem", "(uint32_t)mem"];
+    let around = around.into_iter().find(|a| value.starts_with(a)).unwrap_or("");
+    let around = around.strip_suffix("mem").unwrap_or(around);
+    let body = if around.ends_with('(') { body.strip_suffix(')') } else { Some(body) };
+    let Some(body) = body else { return false };
     // The parenthesis opening the outermost call's argument list.
     let mut depth = 0usize;
     let mut open = None;
@@ -281,8 +305,9 @@ fn statement_call_argument(line: &str, amp: usize, note: usize) -> bool {
         callee = rhs.trim_start();
     }
     callee = callee.strip_prefix("return ").map_or(callee, str::trim_start);
+    callee = callee.strip_prefix(around).unwrap_or(callee);
     match callee.strip_prefix('(') {
-        // One parenthesized expression (`((void (*)())(v3))`): its first
+        // One parenthesized expression (`((void (*)(void))v3)`): its first
         // parenthesis closes at its last character.
         Some(_) => {
             let mut depth = 0usize;

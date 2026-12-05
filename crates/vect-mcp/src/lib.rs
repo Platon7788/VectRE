@@ -25,6 +25,7 @@ pub mod changes;
 pub mod check;
 pub mod credentials;
 pub mod discovery;
+pub mod folder_watch;
 pub mod help;
 pub mod http;
 pub mod inflight;

@@ -23,8 +23,18 @@ pub(super) enum EntryInit {
 }
 
 /// Flag slots of the lifter's register file (`regfile::FLAGS_BASE` = 128).
-const FLAG_NAMES: [(u64, &str); 7] =
-    [(128, "cf"), (129, "pf"), (130, "af"), (131, "zf"), (132, "sf"), (133, "of"), (134, "df")];
+const FLAG_NAMES: [(u64, &str); 10] = [
+    (128, "cf"),
+    (129, "pf"),
+    (130, "af"),
+    (131, "zf"),
+    (132, "sf"),
+    (133, "of"),
+    (134, "df"),
+    (224, "c0"),
+    (225, "c2"),
+    (226, "c3"),
+];
 
 /// C name of a register slot for the provider: `eax`, `xmm0`, `zf`.
 fn reg_name(abi: &Abi, slot: u64) -> String {
@@ -38,6 +48,11 @@ fn reg_name(abi: &Abi, slot: u64) -> String {
             .find(|&&(s, _)| s == slot)
             .map_or_else(|| format!("slot{slot}"), |&(_, n)| n.to_owned()),
     }
+}
+
+/// The function that gives register `slot` as it was on entry.
+pub(super) fn provider(abi: &Abi, slot: u64) -> String {
+    format!("__vect_entry_{}", reg_name(abi, slot))
 }
 
 pub(super) fn declare(p: &mut Printer, high: &HighFunc) {
@@ -79,7 +94,7 @@ pub(super) fn declare(p: &mut Printer, high: &HighFunc) {
         } else if slot == DF.offset {
             EntryInit::AbiZero
         } else {
-            let name = format!("__vect_entry_{}", reg_name(&p.abi, slot));
+            let name = provider(&p.abi, slot);
             if !providers.iter().any(|(n, _)| *n == name) {
                 let ty = if (128..144).contains(&slot) {
                     "uint8_t"

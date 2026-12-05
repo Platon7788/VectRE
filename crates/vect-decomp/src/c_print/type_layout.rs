@@ -287,15 +287,19 @@ pub(super) fn emit_defs(p: &mut Printer, ids: &[TypeId]) {
             p.invalid_types.insert(id);
         }
     }
-    if !ids.is_empty() {
-        p.write("#include <stddef.h>\n");
-    }
     for &id in ids {
         if let Some(a) = store.get(id).aggregate() {
             p.write(&format!("{} {};\n", kind(a.kind), p.type_tags[&id]));
         }
     }
     if !ids.is_empty() {
+        // Not `<stddef.h>`: MSVC's declares `_errno`, which the text may call
+        // and then declares itself.
+        p.write(
+            "#ifndef offsetof\n\
+             #define offsetof(type, field) ((uintptr_t)&((type *)0)->field)\n\
+             #endif\n",
+        );
         p.write("#pragma pack(push, 1)\n");
     }
     for id in ordered {

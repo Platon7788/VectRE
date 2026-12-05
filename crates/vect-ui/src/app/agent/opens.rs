@@ -145,7 +145,8 @@ impl App {
             self.agent.ready.push((req.env, fail(text)));
             return;
         };
-        self.open_project_sample(id);
+        let file = crate::app::recorded::NamedFile::opened(image.path.clone());
+        self.open_project_sample_named(id, Some(file));
         if !self.tab_open(id) {
             let text = format!("{shown}: the GUI did not open its tab in {place}");
             self.agent.ready.push((req.env, fail(text)));

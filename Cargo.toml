@@ -29,8 +29,8 @@ remu64 = { path = "../remu64/remu64" }
 # Типы из PDB придут через `pdb2` на стадии C.
 rdex   = { path = "../remu64/rdex", default-features = false }
 # Компоненты egui владельца (`../egui-custom-mods`): живой path-dep, как
-# `remu64` — не пинить ревизией и не править здесь. Их `egui = "0.37"`
-# сливается с нашим `=0.37.0` в один экземпляр.
+# `remu64` — не пинить ревизией и не править здесь. Их `egui = "0.38.0"`
+# сливается с нашим `0.38.0` в один экземпляр.
 egui-vtable = { path = "../egui-custom-mods/egui-vtable" }
 egui-vtree  = { path = "../egui-custom-mods/egui-vtree" }
 egui-window = { path = "../egui-custom-mods/egui-window" }
@@ -46,7 +46,7 @@ egui-listing = { path = "../egui-custom-mods/egui-listing" }
 # HOST-1: окно программы — общий хост (цикл winit, wgpu DX12 → WARP, темп
 # кадров, трей, DWM-рамка, пробуждения из потоков). Без умолчаний: трей,
 # доступность (AccessKit → UI Automation) и системные шрифты по требованию
-# (`fonts::install`, официальный провайдер egui 0.37) — явно.
+# (`fonts::install`, официальный провайдер egui 0.38) — явно.
 egui-host = { path = "../egui-custom-mods/egui-host", default-features = false, features = ["tray", "accesskit", "fonts"] }
 egui-tabs    = { path = "../egui-custom-mods/egui-tabs" }
 # UI-M1: главное меню в заголовке окна — данные вместо колбэков, «…» при
@@ -55,7 +55,7 @@ egui-menu    = { path = "../egui-custom-mods/egui-menu" }
 # UI-M2: левая рейка навигации (`Sidebar` в режиме `Mini`), тема — мост kit `nav`.
 egui-nav     = { path = "../egui-custom-mods/egui-nav" }
 # ICONS-1: значки Material Symbols Rounded (рейл, чипы, кнопки) — шрифт через
-# FontProvider egui 0.37 (переживает `set_fonts`), вместо egui_material_icons.
+# FontProvider egui 0.38 (переживает `set_fonts`), вместо egui_material_icons.
 egui-icons   = { path = "../egui-custom-mods/egui-icons" }
 # Менеджер шрифтов (`vect-theme::fonts`): какие шрифты встроены — фичи
 # зависимости у `vect-theme`; окно ставит набор через `HostConfig::fonts`.
@@ -116,15 +116,21 @@ vect-perf     = { path = "crates/vect-perf", default-features = false }
 # GUI (архитектура §11). Окно — `egui-host` (HOST-1), не eframe; wgpu и
 # egui-wgpu напрямую — только снимки без окна (`vect-ui`, `test-harness`),
 # те же версии, что у хоста.
-# `default_fonts`: в 0.37 не в умолчаниях egui — встроенные Ubuntu/Hack и
+# `default_fonts`: в 0.38 не в умолчаниях egui — встроенные Ubuntu/Hack и
 # egui-icons остаются хвостом за нашими Noto (vect-theme).
-egui       = { version = "0.37", features = ["default_fonts"] }
-egui-wgpu  = "0.37"
+egui       = { version = "0.38.0", features = ["default_fonts"] }
+egui-wgpu  = "0.38.0"
 wgpu       = "30"
-pollster   = "1.0.1"
+pollster   = "1.0.3"
 # Win32: окно сообщения, MG-7 (замок, канал), запись без замены; фичи — по
-# крейтам.
-windows-sys = "0.61"
+# крейтам. Линия 0.61 — та же, что у egui-host, egui-winit 0.38, tray-icon,
+# muda, rfd, tokio, mio, arboard и notify (2026-12-02): своя 0.101 дала бы
+# вторую копию windows-sys и windows-link, а `deny.toml` дубли запрещает.
+# Поднимать вместе с egui-host, когда апстрим перейдёт на новую линию.
+windows-sys = "0.61.2"
+# Корзина Windows (COM, `vect-ui::file_moves`). Та же линия, что у wgpu 30 и
+# accesskit: вторая копия — дубль в графе; поднимать вместе с ними.
+windows = "0.62.2"
 rfd = "0.18"
 # Снимки экрана UI без окна (`vect-ui`, фича `test-harness`, `cargo xtask
 # shots`): кадр, отрисованный wgpu в текстуру, — в PNG. Та же 0.18, что уже
@@ -132,7 +138,7 @@ rfd = "0.18"
 png = "0.18"
 # Process memory in measurement reports (tests of vect-db / vect-ui); `system` only. 0.40 is on `windows` 0.62 —
 # the same line as the rest of the graph (0.36 pulled a second, 0.61). 0.40: `System::new()` returns `Result`.
-sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 # Профайлер владельца (замена puffin): ядро `prof-core` в `../useful-lib`
 # (зоны, `sync::{Mutex, RwLock, Condvar}`, учёт памяти, `.prof`), панель
 # `egui-prof` в `../egui-custom-mods` (F11), обёртка аллокатора `prof-alloc`
@@ -167,7 +173,7 @@ rustc-hash = "2.1"
 foldhash   = "0.2"
 # CAS-1: значения кэша анализа — postcard (serde, устойчивый формат 1.x);
 # без умолчаний (`heapless`) — только `std`.
-postcard   = { version = "1.1", default-features = false, features = ["use-std"] }
+postcard   = { version = "1.2", default-features = false, features = ["use-std"] }
 # STR-UI: фильтр окна «Строки» (подстрока и регулярное выражение). Уже в
 # графе через `regex-automata` / `regex-syntax`.
 regex      = "1.13"
@@ -175,14 +181,14 @@ smallvec   = "1.16"
 # Единственный крейт, которому salsa виден, — `vect-db` (спек A4 §5.3).
 # 0.28.6: `cycle_initial` получает прошлое предварительное значение
 # (`Option<&Output>` третьим аргументом) — обработчики `vect-db` его не берут.
-salsa      = "0.28.6"
+salsa      = "0.28.7"
 # БД проекта (стадия D). salsa сюда не входит — только входы.
 # Линия 5.x, последняя стабильная: по решению владельца (2026-11-25) живая
 # схема `.vectre` — только родные типы redb 5 (`Option<&str>` с нишей `&str`,
 # схема 7). Файл старой схемы не открывается (2026-11-26): проект пересоздают.
 redb       = "5"
 clap       = { version = "4.6", features = ["derive"] }
-proptest   = { version = "1.11", default-features = false, features = ["std", "bit-set"] }
+proptest   = { version = "1.12", default-features = false, features = ["std", "bit-set"] }
 # Правда о функциях корпуса (стадия B0, задача 5): `pdb2` читает PDB, `sha2`
 # сверяет контрольную сумму тарбола lua в `xtask corpus`.
 pdb2       = "0.11.0"
@@ -193,7 +199,7 @@ egg        = "0.11"
 # `xtask split-verify` (SPLIT): элементы крейта до и после чистого переноса
 # по токенам. Прямой парсер — syn 3; syn 2 остаётся у proc-macro апстрима
 # (`deny.toml` skip); `full` — разбор всех видов элементов.
-syn        = { version = "3.0.6", features = ["full"] }
+syn        = { version = "3.0.10", features = ["full"] }
 quote      = "1.0.47"
 proc-macro2 = "1.0.107"
 petgraph   = "0.8.3"
@@ -208,7 +214,7 @@ petgraph   = "0.8.3"
 # -32601 «method not found» — как велит спецификация MCP; так и оставлено,
 # ответ держат `mirror_test` и `gui_mirror_test`.
 rmcp               = "3"
-tokio              = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
+tokio              = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
 tokio-util         = "0.7"
 axum               = "0.8"
 schemars           = "1.2"

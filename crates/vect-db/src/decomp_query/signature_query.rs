@@ -10,6 +10,10 @@ use vect_decomp::{Budget, Diagnostic, DiagnosticKind, Partial, Profile};
 use vect_ir::{OpCode, Operand, SsaFunc};
 
 use super::abi_of;
+use super::cycle_cap::{cap_cycle, cycle_capped, mark_capped};
+use super::import_slots::{
+    import_calls, import_slot_signature, slot_calls_of, slot_tails_of, thunk_transfers_of,
+};
 use super::local::local_signature;
 use super::transient::transient;
 use crate::cache::products::Sig;
@@ -45,8 +49,10 @@ pub fn signature<'db>(
 /// [`signature_initial`] даёт голову цикла `Signature::bottom` («ничего не
 /// известно»), а [`signature_cycle`] решает на каждой итерации, продолжать
 /// или обрывать. Потолок — `Budget::deterministic(Profile::Default).iterations`
-/// (32): он обязан сработать раньше собственного предела salsa
-/// (`MAX_ITERATIONS = 200`), который не оговорка, а паника.
+/// (32, [`Db::fixpoint_cap`]; ниже — только у базы
+/// [`crate::open_with_fixpoint_cap`], для тестов пометки потолка): он
+/// обязан сработать раньше собственного предела salsa (`MAX_ITERATIONS =
+/// 200`), который не оговорка, а паника.
 ///
 /// **Почему именно 32 — по замеру, а не на глаз.** Число итераций не
 /// зависит от размера образа: salsa крутит одну компоненту сильной
@@ -191,6 +197,9 @@ pub(crate) fn signature_compute<'db>(
     // Calls and tails into this function's own component under the fixed
     // point (`ReturnHints::recursive`): their bottom is the iteration's start.
     let mut recursive: Vec<u64> = Vec::new();
+    // A callee the iteration cap left optimistic ([`cycle_capped`]): this
+    // answer is computed from it.
+    let mut capped = false;
     for &(at, target) in calls.iter().chain(&facts.tails) {
         if let Some(region) = excluded_region(db, img, target) {
             into_excluded.push(region);
@@ -215,6 +224,7 @@ pub(crate) fn signature_compute<'db>(
             _ => false,
         };
         let sig = if local { local_signature(db, img, g) } else { signature_memo(db, img, g) };
+        capped |= cycle_capped(sig);
         // Every member the fixpoint computes, by the call graph — not by
         // `done`, which a member's own diagnostic clears at every iteration
         // ([`vect_decomp::in_fixpoint`]). A refused member's bottom is no
@@ -254,11 +264,28 @@ pub(crate) fn signature_compute<'db>(
         sig.ret_proof = sig.ret.map(|_| declared).into_iter().collect();
         return Partial::complete(sig);
     }
+    if let Some(mut sig) = super::outside_calls::outside_thunk(db, img, ssa) {
+        let declared = RetFact::own(entry, ProofRole::Declared, true);
+        sig.ret_proof = sig.ret.map(|_| declared).into_iter().collect();
+        return Partial::complete(sig);
+    }
     if let Some(i) = jump_thunk_signature(ssa, &callees) {
         let (at, g) = callees[i];
-        return thunk_of(g, at, partial_callee[i], entry);
+        let mut p = thunk_of(g, at, partial_callee[i], entry);
+        if capped {
+            mark_capped(&mut p, entry);
+        }
+        return p;
     }
     let fr = t.frame(db, img, f);
+    // N3: calls and tails into a neighbour module, by what the export's name
+    // declares — static tables, as an import's through its slot: no cycle.
+    let outside = super::outside_calls::outside_calls(db, img, f, ssa, &fr.value);
+    let callees: Vec<(u64, &Signature)> = callees
+        .iter()
+        .copied()
+        .chain(outside.iter().filter_map(|c| Some((c.at, c.signature.as_ref()?))))
+        .collect();
     // Whether the integer return is needed, over the callers' graph
     // (`ret_demand`, no signatures read), on x86 and x64 alike. Calls proven
     // to keep `eax`/`rax` (the /GS cookie check): the value before them
@@ -272,7 +299,8 @@ pub(crate) fn signature_compute<'db>(
     } else {
         Default::default()
     };
-    let (void_grounded, declared) = declared_leaves(db, img, ssa, &fr.value, &abi, &keeps);
+    let (void_grounded, declared) =
+        declared_leaves(db, img, ssa, &fr.value, &abi, &keeps, &outside);
     // x64: what the readers, behind the callers handing the result on too,
     // take of `rax` (`read_width`: no signature read either).
     let read_width = if abi.bits == 64 {
@@ -293,6 +321,11 @@ pub(crate) fn signature_compute<'db>(
             recursive
         },
         declared,
+        imports: super::outside_calls::with_outside_regs(
+            import_calls(db, img, ssa),
+            &outside,
+            abi.bits,
+        ),
     };
     let p = infer_signature_with(
         ssa,
@@ -341,6 +374,9 @@ pub(crate) fn signature_compute<'db>(
              {CALLERS_MAX} по адресу",
             all_callers.len()
         ));
+    }
+    if capped {
+        mark_capped(&mut p, entry);
     }
     excluded_note(
         &mut p,
@@ -436,7 +472,9 @@ fn kept_calls(
 /// are no signatures of the fixed point: no cycle — the local signature
 /// reads them too ([`super::local::local_facts`], `keeps` empty).
 ///
-/// A found callee is never grounded here, and asking would be wasted: its
+/// A direct call or jump to an import's `jmp [slot]` counts as one to the
+/// import where that is declared `void`. Any other found callee is never
+/// grounded here, and asking would be wasted: its
 /// result reaching this function's exit makes this function a caller that
 /// hands it on (`CallerSite::ret_lo` `Forwarded`), so the callee's own
 /// demand (`ret_demand`) is at most this function's — `Unused` only where
@@ -449,6 +487,7 @@ pub(super) fn declared_leaves(
     frame: &Frame,
     abi: &vect_decomp::Abi,
     keeps: &super::keeps::KeptCalls,
+    outside: &[super::outside_calls::OutsideCall],
 ) -> (Vec<u64>, Vec<(u64, vect_decomp::Return)>) {
     let tails: Vec<u64> = frame.tails.iter().map(|&(at, _)| at).collect();
     let leaves = exit_call_leaves(ssa, abi, &keeps.kept, &keeps.unproven, &tails);
@@ -463,6 +502,22 @@ pub(super) fn declared_leaves(
             Some(s) if s.ret.is_none() => void.push(at),
             Some(s) => declared.extend(s.ret.map(|r| (at, r))),
             None => {}
+        }
+    }
+    // N3: a neighbour's export called or tail-jumped to at an exit.
+    for c in outside {
+        let Some(s) = &c.signature else { continue };
+        let exit = if c.tail { tails.contains(&c.at) } else { leaves.binary_search(&c.at).is_ok() };
+        match s.ret {
+            _ if !exit => {}
+            None => void.push(c.at),
+            Some(r) => declared.push((c.at, r)),
+        }
+    }
+    let exits = |at: u64| leaves.binary_search(&at).is_ok() || tails.contains(&at);
+    for (at, slot) in thunk_transfers_of(db, img, ssa, &exits) {
+        if import_slot_signature(db, img, slot).is_some_and(|s| s.ret.is_none()) {
+            void.push(at);
         }
     }
     void.sort_unstable();
@@ -544,6 +599,11 @@ fn call_facts_compute<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -
     // `eax`/`rax` (the /GS cookie check), or may keep it as far as anyone
     // can prove, is forwarded (`CallerSite::ret_lo`).
     let keeps = kept_calls(db, img, f.entry(db), ssa, &abi, &calls);
+    // x64: tails into a target proven to write `rax` (`SiteHints::clobbering_tails`).
+    let clobbering_tails = match abi.bits {
+        64 => super::keeps::calls_clobbering(db, img, f.entry(db), &tails, abi.ret_int),
+        _ => Vec::new(),
+    };
     // x64: an import declared without a float first argument (`tmpfile`,
     // `clock`) takes no `xmm0` left for it (`CallerSite::ret_xmm`). A
     // declaration's empty list is `(void)`: a variadic one gives no
@@ -581,8 +641,12 @@ fn call_facts_compute<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -
         None => Vec::new(),
     };
     no_float_first.sort_unstable();
-    let hints =
-        SiteHints { kept: &keeps.kept, unproven: &keeps.unproven, no_float_first: &no_float_first };
+    let hints = SiteHints {
+        kept: &keeps.kept,
+        unproven: &keeps.unproven,
+        no_float_first: &no_float_first,
+        clobbering_tails: &clobbering_tails,
+    };
     let mut sites: Vec<(u64, CallerSite)> = calls
         .iter()
         .zip(caller_sites_kept(ssa, &fr.value, &abi, &ats, &hints))
@@ -623,7 +687,7 @@ fn signature_initial<'db>(
     Partial::complete(Signature::bottom(&abi_of(db, img)))
 }
 
-/// Шаг неподвижной точки: [`cap_cycle`] с потолком из профиля по умолчанию.
+/// Шаг неподвижной точки: [`cap_cycle`] с потолком базы ([`Db::fixpoint_cap`]).
 /// Подпись (`db`, `cycle`, прошлое значение, новое, входы) — как у
 /// `cycle_recover` в `salsa/tests/cycle.rs`.
 fn signature_cycle<'db>(
@@ -634,44 +698,7 @@ fn signature_cycle<'db>(
     _img: ImageInput,
     f: Function<'db>,
 ) -> Partial<Signature> {
-    let cap = Budget::deterministic(Profile::Default).iterations;
-    cap_cycle(last, value, cycle.iteration(), cap, f.entry(db))
-}
-
-/// Потолок итераций fixpoint'а: до `cap` — значение итерации, на `cap` и
-/// выше — прошлое значение с `BudgetExhausted` по адресу `addr`.
-///
-/// Отдельная `pub fn`, а не тело `signature_cycle`: потолок можно проверить
-/// тестом, не подбирая корпусу настоящий цикл длиной в тридцать две
-/// итерации.
-///
-/// **Идемпотентна, и это обязательное свойство, а не удобство.** salsa видит
-/// сходимость только тогда, когда `cycle_fn` вернёт значение, равное
-/// прошлому; вернув «прошлое + ещё одна диагностика» дважды подряд, запрос
-/// крутился бы до собственного предела salsa (`MAX_ITERATIONS = 200`), а тот
-/// не оговорка, а паника. Поэтому вторая запись `BudgetExhausted` не
-/// добавляется: обрыв на итерации `cap` даёт значение `X`, обрыв на `cap+1`
-/// — то же `X`, и цикл закрывается.
-pub fn cap_cycle<T: Clone>(
-    last: &Partial<T>,
-    value: Partial<T>,
-    iteration: u32,
-    cap: u32,
-    addr: u64,
-) -> Partial<T> {
-    if iteration < cap {
-        return value;
-    }
-    let mut v = last.clone();
-    if !v.diagnostics.iter().any(|d| d.kind == DiagnosticKind::BudgetExhausted) {
-        v.done = false;
-        v.push(Diagnostic {
-            kind: DiagnosticKind::BudgetExhausted,
-            addr,
-            message: format!("fixpoint по графу вызовов не сошёлся за {cap} итераций"),
-        });
-    }
-    v
+    cap_cycle(last, value, cycle.iteration(), db.fixpoint_cap(), f.entry(db))
 }
 
 /// Слепой `FrameUnbalanced` ядра — тот, который [`signature`] снимает: ядро
@@ -704,38 +731,6 @@ pub(super) fn direct_calls_of(ssa: &SsaFunc) -> impl Iterator<Item = (u64, u64)>
             _ => None,
         }
     })
-}
-
-/// `call [slot]` through a constant cell: `(call address, slot)` — the slot an
-/// import's signature is keyed by ([`crate::import_sig`]).
-pub(super) fn slot_calls_of(ssa: &SsaFunc) -> Vec<(u64, u64)> {
-    let loads = vect_decomp::high::slot_loads(ssa);
-    ssa.blocks
-        .iter()
-        .flat_map(|b| &b.ops)
-        .filter(|op| op.code == OpCode::CallInd)
-        .filter_map(|op| match op.inputs.first() {
-            Some(Operand::Value(v)) => loads.get(v).map(|&slot| (op.addr, slot)),
-            _ => None,
-        })
-        .collect()
-}
-
-/// `jmp [slot]` out of the function (a block without successors: an import
-/// tail call): `(jump address, slot)` — for the C printer
-/// (`CallTarget::Tail`) and, at an exit, for the return ([`declared_leaves`]).
-pub(super) fn slot_tails_of(ssa: &SsaFunc) -> Vec<(u64, u64)> {
-    let loads = vect_decomp::high::slot_loads(ssa);
-    ssa.blocks
-        .iter()
-        .filter(|b| b.succs.is_empty())
-        .flat_map(|b| &b.ops)
-        .filter(|op| op.code == OpCode::BranchInd)
-        .filter_map(|op| match op.inputs.first() {
-            Some(Operand::Value(v)) => loads.get(v).map(|&slot| (op.addr, slot)),
-            _ => None,
-        })
-        .collect()
 }
 
 /// A function whose whole body is `jmp [slot]` — an import thunk (the
@@ -815,13 +810,6 @@ fn thunk_of(
             ),
         },
     )
-}
-
-/// The signature of the import a slot names, from its declaration.
-pub(super) fn import_slot_signature(db: &dyn Db, img: ImageInput, slot: u64) -> Option<Signature> {
-    let token = crate::iat_query::iat_name(db, img, slot).ok()?.token;
-    let name = token.rsplit_once('!').map_or(token.as_str(), |(_, n)| n);
-    crate::import_sig::import_signature(name, img.parsed(db).bits())
 }
 
 #[cfg(test)]

@@ -7,6 +7,16 @@ use super::{CHECK_BITS, CheckSkip, UndefinedRead};
 enum Ev {
     Read(usize, u32),
     Def(usize, u32),
+    /// Bytes of a frame array, all declared.
+    Defs(usize, usize),
+}
+
+/// Set the bits `[start, end)`.
+fn set_range(bits: &mut [u64], start: usize, end: usize) {
+    for (w, word) in bits.iter_mut().enumerate().take(end.div_ceil(64)).skip(start / 64) {
+        let (lo, hi) = (start.saturating_sub(w * 64), end.min(w * 64 + 64) - w * 64);
+        *word |= (u64::MAX >> (64 - (hi - lo))) << lo;
+    }
 }
 
 #[derive(Default)]
@@ -86,6 +96,10 @@ impl Builder {
                 self.reads(reads);
                 let n = self.here();
                 self.nodes[n].evs.extend(defs.iter().map(|&d| Ev::Def(d, *line)));
+            }
+            S::CalleeWrites(defs) => {
+                let n = self.here();
+                self.nodes[n].evs.push(Ev::Defs(defs.start, defs.end));
             }
             S::Simple { reads, def, ends, line } => {
                 self.reads(reads);
@@ -270,8 +284,10 @@ pub(super) fn check(f: &Func) -> Result<Vec<UndefinedRead>, CheckSkip> {
     let transfer = |inn: &[u64], nd: &Node| {
         let mut s = inn.to_vec();
         for e in &nd.evs {
-            if let Ev::Def(d, _) = *e {
-                s[d / 64] |= 1 << (d % 64);
+            match *e {
+                Ev::Def(d, _) => s[d / 64] |= 1 << (d % 64),
+                Ev::Defs(start, end) => set_range(&mut s, start, end),
+                Ev::Read(..) => {}
             }
         }
         s
@@ -325,6 +341,7 @@ pub(super) fn check(f: &Func) -> Result<Vec<UndefinedRead>, CheckSkip> {
                         *e = (*e).min(line);
                     }
                 }
+                Ev::Defs(start, end) => set_range(&mut s, start, end),
                 Ev::Read(v, line) => {
                     let defined = s[v / 64] & (1 << (v % 64)) != 0;
                     if !defined || !f.declared[v] {

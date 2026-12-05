@@ -411,6 +411,23 @@ fn a_high_lane_load_is_no_load_of_the_low_lane() {
     assert_eq!(ret_with(32, &high_byte, &[], &demand(Demand::Unused)), None);
 }
 
+/// `if (x != y) *p = 0;` by `lahf; test ah, 44h`: the passes answer the test
+/// from `x` and `y`, and the byte of the flags is left in `ah` unread.
+#[test]
+fn the_flags_in_ah_are_no_result() {
+    let ssa = build(32, |a| {
+        let mut skip = a.create_label();
+        a.ucomisd(xmm1, xmm2)?;
+        a.lahf()?;
+        a.test(ah, 0x44)?;
+        a.jnp(skip)?;
+        a.mov(dword_ptr(edx), 0)?;
+        a.set_label(&mut skip)?;
+        a.ret()
+    });
+    assert_eq!(ret_with(32, &ssa, &[], &demand(Demand::Unused)), None);
+}
+
 #[test]
 fn x64_xmm0_values_that_are_no_own_evidence() {
     let hints =

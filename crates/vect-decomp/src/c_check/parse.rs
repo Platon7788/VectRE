@@ -36,6 +36,8 @@ pub(super) enum S {
         defs: Vec<usize>,
         line: u32,
     },
+    /// A call defines the frame bytes above an address it is given.
+    CalleeWrites(std::ops::Range<usize>),
     /// Простой оператор: чтения, затем определение; `ends` — дальше по
     /// этому пути управление не идёт (`return`, переход без возврата).
     Simple {
@@ -132,6 +134,8 @@ struct Parser {
     /// Frame array → the frame offset its declaration says it reaches
     /// ([`crate::c_check::FRAME_TOP`]).
     frame_tops: HashMap<String, i64>,
+    /// Array → the lowest byte some call defines, and that byte's number.
+    passed_bytes: HashMap<String, (usize, usize)>,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -163,6 +167,7 @@ pub(super) fn parse(text: &str) -> Result<Func, CheckSkip> {
         callee_writes: HashMap::new(),
         callee_escapes: HashMap::new(),
         frame_tops: HashMap::new(),
+        passed_bytes: HashMap::new(),
     };
     let mut entry_defs = Vec::new();
     for name in params(all[header]) {
@@ -198,7 +203,8 @@ pub(super) fn parse(text: &str) -> Result<Func, CheckSkip> {
         if let Some((name, size)) = frame_memory::array_declaration(raw) {
             let name = name.to_owned();
             p.declare(&name);
-            p.frame_arrays.insert(name, size);
+            p.frame_arrays.insert(name.clone(), size);
+            p.number_passed_bytes(&name);
             p.pos += 1;
             continue;
         }
@@ -232,8 +238,9 @@ fn float_param_entry(name: &str, init: &str, p: &Parser, entry_defs: &[usize]) -
         .strip_prefix('a')
         .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()));
     let float = format!("{name}_f");
+    let bits = |n: u32| init == format!("__vect_f{n}_to_bits({float})");
     is_param_name
-        && init == format!("__vect_f64_to_bits({float})")
+        && (bits(64) || bits(32))
         && p.index.get(&float).is_some_and(|i| entry_defs.contains(i))
 }
 

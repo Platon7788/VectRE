@@ -249,9 +249,8 @@ fn signatures_of_calls_x64_od_match_the_source() {
 /// `cdecl`.
 ///
 /// Уверенность соглашения — от вызывающего: `main` снимает аргументы сам,
-/// поэтому у всех, кого он зовёт, `Cdecl/Confirmed`; `zero` и сам `main`
-/// остаются гипотезой (`zero` никто не зовёт с очисткой — его аргументов
-/// нет вовсе, снимать нечего).
+/// поэтому у всех, кого он зовёт, `Cdecl/Confirmed`; `zero` остаётся
+/// гипотезой (аргументов нет вовсе, снимать нечего).
 #[test]
 fn x86_calls_are_all_cdecl_once_a_slot_wide_write_is_not_a_read() {
     let c = open_corpus("calls-x86-Od.exe");
@@ -272,7 +271,8 @@ fn x86_calls_are_all_cdecl_once_a_slot_wide_write_is_not_a_read() {
         assert_eq!(s.value.purge, 0, "{name}");
         assert_eq!(s.value.confirmed_count(), arity, "{name}: {:?}", s.value.params);
     }
-    assert_eq!(c.sig("main").value.convention_confidence, Confidence::Hypothesis);
+    // CRT's startup calls `main` and takes its arguments off the stack.
+    assert_eq!(c.sig("main").value.convention_confidence, Confidence::Confirmed);
 
     let two = c.sig("two");
     assert_eq!(two.value.params[0].loc, ParamLoc::Stack { offset: 4 });
@@ -1127,7 +1127,7 @@ fn an_indirect_call_through_the_iat_is_printed_by_import_name() {
             named += 1;
         }
         for slot in slots.keys() {
-            let raw = format!("((void (*)())(*(uint64_t *)({slot})))");
+            let raw = format!("))(*(uint64_t *){slot:#X})");
             assert!(!text.contains(&raw), "{addr:#x}: {raw}\n{text}");
         }
     }

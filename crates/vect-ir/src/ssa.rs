@@ -178,6 +178,9 @@ pub struct SsaFunc {
     /// CS-3: слоты, которые вызовы сохраняют (вне таблицы — порча по ABI);
     /// с ней построена SSA, с ней же её исполняют и выводят из SSA.
     pub call_keeps: CallKeeps,
+    /// Instruction addresses of the stores some load took its value from
+    /// directly, ascending: they may be there for nothing else.
+    pub spills: Vec<u64>,
 }
 
 impl SsaFunc {
@@ -191,6 +194,7 @@ impl SsaFunc {
             entry_addr,
             end,
             call_keeps: CallKeeps::default(),
+            spills: Vec::new(),
         }
     }
 

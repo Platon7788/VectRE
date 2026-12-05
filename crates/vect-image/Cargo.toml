@@ -7,6 +7,9 @@ authors.workspace      = true
 license.workspace      = true
 publish.workspace      = true
 
+[features]
+emulate = ["rdex/emulate"]
+
 [dependencies]
 rdex.workspace          = true
 # F24: вид для импортов с приложениями дампера — своя реализация
@@ -14,21 +17,23 @@ rdex.workspace          = true
 remu64.workspace        = true
 # Ключ сырого региона (RGN-3): SHA-256 над хешем файла и параметрами.
 sha2.workspace          = true
+# Разрядность процесса в манифесте папки дампа.
+serde.workspace         = true
+serde_json.workspace    = true
 thiserror.workspace     = true
 vect-analysis.workspace = true
+# N4: what an undecorated neighbour export frees, by its body (`ret N`).
+vect-disasm.workspace   = true
+vect-lift.workspace     = true
 # `Segment` карты памяти оракула 2 (`impl From<&Image> for ImageMap`).
 vect-vir-interp.workspace = true
+# Имя PDB из образа — обычное имя файла (`recorded_path`).
+vect-perf = { workspace = true, features = ["measure"] }
 
 [dev-dependencies]
 proptest.workspace = true
-# Тесты папки дампа собирают манифесты (JSON).
-serde_json.workspace = true
-# RGN-1 `snapshot_measure`: частные байты процесса до и после открытия папки.
-vect-perf = { workspace = true, features = ["measure"] }
-# Сквозной тест собирает `.text` руками и прогоняет его через анализ. Это тот
-# единственный крейт, что уже видит и `vect-image`, и `vect-analysis`
-# (последний уже в [dependencies]).
-vect-disasm.workspace = true
+# Сквозной тест собирает `.text` руками и прогоняет его через анализ
+# (`vect-analysis` и `vect-disasm` уже в [dependencies]).
 iced-x86 = { workspace = true, features = ["code_asm"] }
 
 [lints]

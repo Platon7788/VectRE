@@ -29,7 +29,7 @@ mod common;
 
 use common::corpus::corpus_pairs;
 use remu64::memory::{MemoryTrait, OwnedMemory};
-use remu64::{Engine, EngineMode, HookManager, Permission, Register as R};
+use remu64::{Engine, EngineMode, HookManager, Permission, Register as R, RunStop};
 use vect_db::queries::{Function, functions};
 use vect_decomp::signature::{
     Kept, KeptHow, LocalSummary, Proof, Signature, Summary, Written, summary_registers,
@@ -211,10 +211,13 @@ fn run(e: &mut Engine<OwnedMemory>, bits: u32, entry: u64, purge: u32) -> Option
     e.reg_write(R::RSP, sp);
     // Прерывание (`int 0x29` — `__fastfail`, `int3`, `syscall`) кончает путь:
     // за ним исполнитель пошёл бы дальше, а процесс — нет.
+    // Возврат — только `RunStop::Until` (remu64 сказал, что дошёл до
+    // RET_ADDR); `Stopped` от `Trap`, исчерпание топлива и любой будущий
+    // вариант — ранняя остановка: её регистры не результат.
     let mut trap = Trap;
-    e.emu_start_with_hooks(entry, RET_ADDR, 0, fuel(), &mut trap).ok()?;
-    if e.reg_read(R::RIP) != RET_ADDR {
-        return None;
+    match e.emu_start_with_reason(entry, RET_ADDR, 0, fuel(), &mut trap).ok()? {
+        RunStop::Until => assert_eq!(e.reg_read(R::RIP), RET_ADDR, "Until at {entry:#x}"),
+        _ => return None,
     }
     let ptr = if wide { 8 } else { 4 };
     let changed = summary_registers(&Abi::for_bits(bits))

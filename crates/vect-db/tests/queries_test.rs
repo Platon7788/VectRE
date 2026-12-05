@@ -7,9 +7,9 @@
 //! по счётчикам; и второй вызов запроса берётся из кэша, а не считается заново.
 
 use vect_analysis::{
-    LiftedFunc, NoReturnTargets, SelfTerminate, StackEffect, build_ssa_with_keeps,
-    infer_call_purges, is_current_process_import, is_noreturn_import, is_terminate_import,
-    lift_function, run_passes, stack_effect,
+    LiftedFunc, NoReturnTargets, SelfTerminate, StackEffect, apply_guard_calls,
+    build_ssa_with_keeps, infer_call_purges, is_current_process_import, is_noreturn_import,
+    is_terminate_import, jump_slot, lift_function, run_passes, stack_effect,
 };
 use vect_db::queries::{
     Function, bounds_by_start, call_purges, cfg, function_bounds, functions, vir_low, vir_ssa,
@@ -180,8 +180,15 @@ impl Direct {
     ) -> ImageHashMap<u64, u32> {
         let mut out = ImageHashMap::default();
         let (mut unknown, mut reshaping) = (Vec::new(), Vec::new());
+        // Снятие импорта по его объявлению — тоже вход (судят тесты
+        // `import_sig` и `import_purge`).
+        let declared = vect_db::queries::purge_sites(db, img, low).by_name;
+        out.extend(declared.iter().filter(|&(_, &p)| p != 0).map(|(&at, &p)| (at, p)));
         for (id, op) in low.ir.ops() {
             let at = low.ir.addr_of(id);
+            if declared.contains_key(&at) {
+                continue;
+            }
             if op.code == OpCode::CallInd {
                 unknown.push(at);
                 continue;
@@ -196,6 +203,10 @@ impl Direct {
             }
             let cfg = self.cfg(image, t.offset);
             let callee = lift_function(image, &self.dis, &cfg, lifter);
+            let guard = image.guard_slots_at(t.offset);
+            let callee = apply_guard_calls(callee, &guard.check, &guard.dispatch, &|at| {
+                jump_slot(image, image.bits(), at)
+            });
             let starts = |a: u64| cfg.block_at(a).is_some_and(|b| cfg.block(b).start == a);
             let tails = callee.ir.ops().any(|(_, o)| {
                 matches!(o.code, OpCode::Branch | OpCode::CBranch)
@@ -296,6 +307,11 @@ fn cfg_vir_low_and_vir_ssa_agree_with_the_cores_on_the_first_functions() {
             let expected_cfg = direct.cfg(image, entry);
             assert_eq!(cfg(&db, img, f), &expected_cfg, "{path}: cfg of {entry:#x}");
             let expected_low = lift_function(image, &direct.dis, &expected_cfg, &lifter);
+            let guard = image.guard_slots_at(entry);
+            let expected_low =
+                apply_guard_calls(expected_low, &guard.check, &guard.dispatch, &|at| {
+                    jump_slot(image, image.bits(), at)
+                });
             assert_eq!(vir_low(&db, img, f), &expected_low, "{path}: vir_low of {entry:#x}");
             // Таблица снятий (B1, задача 3b) — тот же вход у запроса и у ядра.
             let expected_purges = direct.purges(&db, img, image, &lifter, &expected_low, found);

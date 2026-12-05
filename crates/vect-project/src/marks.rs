@@ -1,8 +1,9 @@
 //! Схема 6: маркеры и закладки листинга (`egui-listing`: `M` — цвет и
 //! подпись строки, `Ctrl+B` — закладка, слоты `Ctrl+Alt+1..9`). Ключ —
 //! `(image_id, rva)`, как у комментариев; уходят вместе с образом
-//! ([`cascade`]). Журнала правок и происхождения у них нет: это пометки
-//! человека для навигации, не знания об образе — отмены виджет не ведёт.
+//! ([`cascade`]). Журнала правок и происхождения у них нет: отмены виджет не
+//! ведёт. Подписи пишет человек, поэтому с образом они переезжают и
+//! сохраняются, как прочие знания ([`samples::Knowledge::marks`]).
 
 use super::*;
 
@@ -50,6 +51,39 @@ pub(crate) fn cascade(txn: &WriteTransaction, image_id: u64) -> Result<(), Error
     marks.retain_in(image_range(image_id), |_, _| false).map_err(Error::from_redb)?;
     let mut bookmarks = txn.open_table(LISTING_BOOKMARKS).map_err(Error::from_redb)?;
     bookmarks.retain_in(image_range(image_id), |_, _| false).map_err(Error::from_redb)?;
+    Ok(())
+}
+
+/// Маркеры и закладки `from` — в образ `image_id` по правилу
+/// [`knowledge::fill`]. Слот, занятый в цели другой закладкой, не переходит
+/// (у слота один адрес) и считается в `kept`.
+pub(crate) fn import(
+    txn: &WriteTransaction,
+    image_id: u64,
+    from: &ListingMarks,
+    report: &mut ImportReport,
+) -> Result<(), Error> {
+    let mut marks = txn.open_table(LISTING_MARKS).map_err(Error::from_redb)?;
+    for (&rva, m) in &from.marks {
+        let value = (u32::from_be_bytes(m.rgba), m.label.as_str());
+        let put = knowledge::fill(&mut marks, (image_id, rva), value, &mut report.kept)?;
+        report.other += usize::from(put);
+    }
+    let mut bookmarks = txn.open_table(LISTING_BOOKMARKS).map_err(Error::from_redb)?;
+    let mut slots = BTreeMap::new();
+    for entry in bookmarks.range(image_range(image_id)).map_err(Error::from_redb)? {
+        let (k, v) = entry.map_err(Error::from_redb)?;
+        if let Some(slot) = v.value().0 {
+            slots.insert(slot, k.value().1);
+        }
+    }
+    for (&rva, b) in &from.bookmarks {
+        let slot = b.slot.filter(|&s| *slots.entry(s).or_insert(rva) == rva);
+        report.kept += usize::from(slot != b.slot);
+        let value = (slot, b.label.as_str());
+        let put = knowledge::fill(&mut bookmarks, (image_id, rva), value, &mut report.kept)?;
+        report.other += usize::from(put);
+    }
     Ok(())
 }
 

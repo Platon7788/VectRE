@@ -1,9 +1,9 @@
 //! CS-0 (VERIFY-1, VECT-F06): отказ подъёма в диагностике назван по адресу
 //! **своей** инструкции и каждый — не вход функции и не первый из N.
 //!
-//! clmods `0x6D9E6530` (KSA RC4) — восемь `packuswb xmm0, xmm0`
-//! (`66 0F 67 C0`), а `decompile`/`frame`/`signature` показывали один отказ
-//! по адресу входа. Здесь та же форма в синтетическом образе: N `packuswb`
+//! clmods `0x6D9E6530` (KSA RC4) — восемь `enter 0, 0`
+//! (`C8 00 00 00`), а `decompile`/`frame`/`signature` показывали один отказ
+//! по адресу входа. Здесь та же форма в синтетическом образе: N `enter`
 //! подряд за прологом.
 
 #[path = "helpers/pe_fixture.rs"]
@@ -13,16 +13,16 @@ use vect_db::queries::{Function, functions};
 use vect_db::{REFUSALS_SHOWN, decompile, frame, high, open, signature, structure, types};
 use vect_decomp::{Diagnostic, DiagnosticKind};
 
-const PACKUSWB: [u8; 4] = [0x66, 0x0F, 0x67, 0xC0];
+const ENTER: [u8; 4] = [0xC8, 0x00, 0x00, 0x00];
 
-/// `push ebp; mov ebp, esp; packuswb ×n; pop ebp; ret` и адреса `packuswb`.
+/// `push ebp; mov ebp, esp; enter ×n; pop ebp; ret` и адреса `enter`.
 fn image(n: usize) -> (Vec<u8>, u64, Vec<u64>) {
     let mut text = vec![0x55, 0x89, 0xE5];
     let base = pe_fixture::PREFERRED_BASE_32 + u64::from(pe_fixture::TEXT_RVA);
     let mut at = Vec::new();
     for _ in 0..n {
         at.push(base + text.len() as u64);
-        text.extend_from_slice(&PACKUSWB);
+        text.extend_from_slice(&ENTER);
     }
     text.extend_from_slice(&[0x5D, 0xC3]);
     (pe_fixture::x86().with_text(text).build(), base, at)
@@ -52,9 +52,9 @@ fn every_refusal_is_named_at_its_instruction() {
     for (name, done, got) in answers {
         assert!(!done, "{name}: refused lift is never complete");
         let addrs: Vec<u64> = got.iter().map(|r| r.0).collect();
-        assert_eq!(addrs, at, "{name}: one refusal per packuswb, at its own address: {got:?}");
+        assert_eq!(addrs, at, "{name}: one refusal per enter, at its own address: {got:?}");
         assert!(
-            got.iter().all(|r| r.1.to_lowercase().contains("packuswb")),
+            got.iter().all(|r| r.1.to_lowercase().contains("enter")),
             "{name}: the message names the instruction: {got:?}"
         );
     }

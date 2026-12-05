@@ -38,6 +38,8 @@ pub(super) struct OwnReturn {
     pub(super) hi_unsure: bool,
     /// The float's width is one only a tail target's `Hypothesis` gave.
     pub(super) float_guessed: bool,
+    /// Every exit leaves an own floating-point value.
+    pub(super) float_everywhere: bool,
 }
 
 /// The return the callers and the own evidence (`own`) decide together,
@@ -61,6 +63,7 @@ pub(super) fn decide(
         hi_kept,
         hi_unsure,
         float_guessed,
+        float_everywhere,
     } = own;
     let demand = hints.demand;
     // x86 `edx:eax`: вызывающие сильнее своих признаков и тут. Компилятор
@@ -126,14 +129,22 @@ pub(super) fn decide(
     let dword_only = abi.bits == 64 && !full_read && some_reader;
     // x64: a reader no operation is seen to take a width of — the call's
     // `rax` copied into the next call's argument register (an SSA call
-    // takes no register input), a walk cut short — is no evidence of four
+    // takes no register input), also handed to the caller's own exit
+    // beside a dword read, a walk cut short or missing a caller's site —
+    // is no evidence of four
     // bytes either: the hidden consumer may take all of `rax`. Without a
     // reader proven to read the low dword, and with every reader proven
     // so, no width is confirmed (`width_unproven`): `call G; mov rcx, rax;
     // call H` of a 32-bit `lea eax, ..` was `Int:4 Confirmed`.
-    let unseen = lo_readers().any(|c| !c.ret_full && !c.ret_dword)
+    // A reader taking the low dword itself and handing `rax` to its own
+    // exit (`int g() { int r = f(); if (r < 0) log(); return r; }`) proves
+    // the dword only with the walk over its own callers
+    // ([`ReturnHints::read_width`]) proving it too.
+    let walked_dword = hints.read_width == ReadWidth::Dword;
+    let dword_proven = |c: &CallerSite| c.ret_dword && (!c.ret_handed || walked_dword);
+    let unseen = lo_readers().any(|c| !c.ret_full && !dword_proven(c))
         || hints.read_width == ReadWidth::Unproven;
-    let dword_seen = lo_readers().any(|c| c.ret_dword) || hints.read_width == ReadWidth::Dword;
+    let dword_seen = lo_readers().any(|c| c.ret_dword) || walked_dword;
     let width_unproven = abi.bits == 64 && !full_read && (unseen || !dword_seen);
     let mut readers: Vec<RetFact> = Vec::new();
     if abi.bits == 64 {
@@ -141,7 +152,7 @@ pub(super) fn decide(
             readers.push(if c.ret_full {
                 RetFact::own(c.at, ProofRole::ReaderFull, true)
             } else {
-                RetFact::own(c.at, ProofRole::ReaderWidth, c.ret_dword)
+                RetFact::own(c.at, ProofRole::ReaderWidth, dword_proven(c))
             });
         }
         match hints.read_width {
@@ -272,6 +283,11 @@ pub(super) fn decide(
             };
             let confidence = if unproven { Confidence::Hypothesis } else { Confidence::Confirmed };
             Some(Return { kind, size, confidence })
+        }
+        // x86: the x87 stack is empty at a return without a result. An own
+        // value there is one; `eax` is what a callee left in it.
+        (None, Some(_), Some(size)) if abi.bits == 32 && float_everywhere => {
+            Some(Return { kind: ValueKind::Float, size, confidence: Confidence::Hypothesis })
         }
         (None, Some(size), _) => {
             Some(Return { kind: ValueKind::Int, size, confidence: Confidence::Hypothesis })

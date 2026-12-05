@@ -53,6 +53,8 @@ mod keys_windows;
 #[macro_use]
 mod keys_notices;
 #[macro_use]
+mod keys_emulate;
+#[macro_use]
 mod keys_heaps;
 #[macro_use]
 mod keys_edits;

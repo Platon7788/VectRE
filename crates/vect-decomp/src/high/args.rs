@@ -31,8 +31,17 @@ pub(super) fn arg_places(
         return Vec::new();
     };
     // x86: регистры (fastcall/thiscall: `this` в `ecx`), затем стек.
+    let call = sites.call_op(op.addr);
+    let left = |r| {
+        call.is_some_and(|call| {
+            passing::caller_frees(ssa, frame, sites, call)
+                && passing::own_value(ssa, abi, sites, call, r)
+        })
+    };
     let regs = site.placed_regs.iter().filter_map(|&(i, kind)| match kind {
-        ValueKind::Int => abi.fastcall_args.get(i).map(|&r| ArgPlace::Reg(r)),
+        ValueKind::Int => {
+            abi.fastcall_args.get(i).filter(|&&r| !left(r)).map(|&r| ArgPlace::Reg(r))
+        }
         ValueKind::Float => abi.float_args.get(i).map(|&r| ArgPlace::Reg(r)),
     });
     let stack =
@@ -69,10 +78,13 @@ pub(super) fn required_args(
     op: &SsaOp,
     sites: &SiteCtx,
 ) -> usize {
-    sites
-        .callee_key(ssa, op)
-        .and_then(|k| sites.callee(callees, k))
-        .map_or(usize::MAX, Signature::confirmed_count)
+    sites.callee_key(ssa, op).and_then(|k| sites.callee(callees, k)).map_or(usize::MAX, |sig| {
+        match sig.purge {
+            0 => sig.confirmed_count(),
+            // `ret N` takes away every one of them.
+            _ => sig.params.len(),
+        }
+    })
 }
 
 /// Стековое место — исходящий аргумент этой точки вызова по кадру
@@ -250,7 +262,7 @@ pub(super) fn operand_at_place(
         ArgPlace::Frame { offset, size } => {
             let (slot, private) = frame_slot(ssa, frame, abi, sites, offset, size);
             let crossable =
-                |at: u64| private && crate::frame_dead::above_arguments(frame, abi, at, offset);
+                |at: u64| private && passing::above_arguments(frame, abi, sites, at, offset);
             stored_at(ssa, frame, bi, oi, slot, private, &crossable, meter)
         }
         ArgPlace::Unknown => None,
@@ -326,7 +338,7 @@ fn stack_merge(
         return None;
     }
     let (slot, private) = frame_slot(ssa, frame, abi, sites, offset, size);
-    let crossable = |at: u64| private && crate::frame_dead::above_arguments(frame, abi, at, offset);
+    let crossable = |at: u64| private && passing::above_arguments(frame, abi, sites, at, offset);
     if !matches!(scan_block(ssa, frame, block, oi, slot, private, &crossable, meter), Scan::Clear) {
         return None;
     }
@@ -506,7 +518,9 @@ fn scan_block(
         if matches!(op.code, OpCode::Call | OpCode::CallInd) && crossable(op.addr) {
             continue;
         }
-        if matches!(op.code, OpCode::Call | OpCode::CallInd | OpCode::Intrinsic(_)) {
+        if matches!(op.code, OpCode::Call | OpCode::CallInd | OpCode::Intrinsic(_))
+            && !crate::precision::computes_float(op.code)
+        {
             return Scan::Blocked;
         }
         if op.code != OpCode::Store {
@@ -581,24 +595,36 @@ impl Builder<'_> {
                 let (ssa, frame, abi) = (self.ssa, self.frame, self.abi);
                 !placed_by_call(frame, abi, &self.sites, op.addr, p)
                     || leftover_register(ssa, abi, &self.sites, bi, oi, p, own(p))
-                    || (operand_at_place(ssa, frame, abi, bi, oi, p, &self.sites, &mut self.meter)
-                        .is_none()
-                        && merged_at_place(
-                            ssa,
-                            frame,
-                            abi,
-                            bi,
-                            oi,
-                            p,
-                            &self.sites,
-                            &mut self.meter,
-                        )
-                        .is_none())
+                    || !self.placed(bi, oi, p)
             })
         {
             places.pop();
         }
         places
+    }
+
+    /// Whether something puts a value into `place` before op `oi`.
+    pub(super) fn placed(&mut self, bi: usize, oi: usize, place: ArgPlace) -> bool {
+        let (ssa, frame, abi, sites) = (self.ssa, self.frame, self.abi, &self.sites);
+        operand_at_place(ssa, frame, abi, bi, oi, place, sites, &mut self.meter).is_some()
+            || merged_at_place(ssa, frame, abi, bi, oi, place, sites, &mut self.meter).is_some()
+            || self.all_placed(bi, oi, &self.words(place))
+    }
+
+    /// The stack words of an eight-byte argument, the high one first. x64 has
+    /// only the low one: of a four-byte argument the caller stores that much.
+    fn words(&self, place: ArgPlace) -> Vec<ArgPlace> {
+        let ArgPlace::Frame { offset, size: 8 } = place else { return Vec::new() };
+        let from = if self.abi.bits == 32 { &[4, 0][..] } else { &[0] };
+        from.iter()
+            .map(|at| ArgPlace::Frame { offset: offset.saturating_add(*at), size: 4 })
+            .collect()
+    }
+
+    /// Whether every one of `words` has its value; an argument without them
+    /// has none.
+    fn all_placed(&mut self, bi: usize, oi: usize, words: &[ArgPlace]) -> bool {
+        !words.is_empty() && words.iter().all(|&w| self.placed(bi, oi, w))
     }
 
     /// Register place `p` at op `oi` holds only the previous call's leftover
@@ -623,7 +649,14 @@ impl Builder<'_> {
         let Some(sig) =
             self.sites.callee_key(self.ssa, prev).and_then(|k| self.sites.callee(self.callees, k))
         else {
-            return false;
+            // Nobody knows the previous callee; the caller reads its `rax`,
+            // so that is what it returns.
+            let of_prev = self.sites.calls.get(&at).into_iter().flatten();
+            return slot != self.abi.ret_int
+                && of_prev.copied().any(|v| {
+                    self.ssa.values[v.index()].location == Location::Slot(self.abi.ret_int)
+                        && crate::signature::value_read(&self.sites, self.ssa, self.abi.ret_int, v)
+                });
         };
         let returned = sig.ret.map(|r| match r.kind {
             ValueKind::Int => Some(self.abi.ret_int),
@@ -707,6 +740,12 @@ impl Builder<'_> {
         }
         if let Some(var) = self.passed_on_param(bi, oi, place) {
             return (self.intern(ExprKind::Var(var)), true);
+        }
+        let words = self.words(place);
+        if self.all_placed(bi, oi, &words) {
+            let code = if words.len() == 2 { OpCode::Piece } else { OpCode::IntZExt };
+            let args = words.iter().map(|&w| self.intern_place(bi, oi, w).0).collect();
+            return (self.intern(ExprKind::Op { code, args, size: 8 }), true);
         }
         let addr = self.ssa.blocks[bi].ops[oi].addr;
         let id = VarId(self.vars.len() as u32);

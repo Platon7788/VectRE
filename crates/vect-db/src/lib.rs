@@ -88,9 +88,11 @@
 //! графе вызовов замыкает эту зависимость в цикл, поэтому запрос объявлен с
 //! неподвижной точкой (`cycle_fn`/`cycle_initial` salsa): голова цикла
 //! стартует с `Signature::bottom` и итерируется, пока значение не перестанет
-//! меняться. Потолок — `Budget::deterministic(Default).iterations` (32) в
-//! [`cap_cycle`]: он обязан сработать раньше собственного предела salsa
-//! (`MAX_ITERATIONS = 200`), потому что тот не оговорка, а паника. От
+//! меняться. Потолок — `Budget::deterministic(Default).iterations` (32,
+//! [`Db::fixpoint_cap`]; ниже — только у базы [`open_with_fixpoint_cap`],
+//! чтобы тест дошёл до него) в [`cap_cycle`]: он обязан сработать раньше
+//! собственного предела salsa (`MAX_ITERATIONS = 200`), потому что тот не
+//! оговорка, а паника. От
 //! сигнатур **вызывающих** запрос не зависит намеренно: иначе циклом стало
 //! бы каждое ребро графа, а одним fixpoint'ом — вся компонента связности;
 //! свидетельство вызывающих берётся из их SSA и кадров (`caller_site`),
@@ -131,10 +133,12 @@ mod data_map_query;
 mod data_query;
 mod decomp_query;
 mod diag_groups;
+mod exception_query;
 mod facts_query;
 mod find;
 mod fingerprint_query;
 mod frame_names;
+mod guard_query;
 mod heaps_query;
 mod hole_scan;
 mod iat_query;
@@ -148,6 +152,7 @@ mod listing_query;
 mod name_forms;
 mod names_query;
 pub mod oracle;
+mod outside_query;
 mod pages;
 mod pdb_query;
 mod perf_facts;
@@ -165,6 +170,7 @@ mod tail_stops;
 mod vtable_rows;
 mod warm;
 mod working_set;
+mod x87_query;
 
 pub use c_names_query::c_data_names;
 pub use cache::{
@@ -194,8 +200,8 @@ pub use data_query::{
 };
 pub use decomp_query::{
     CallFacts, FrameFacts, LocalFacts, REFUSALS_SHOWN, abi_of, call_facts, callee_reads,
-    caller_sites, cap_cycle, decompile, decompile_with_names, frame, frame_facts, high,
-    local_facts, local_signature, local_summary, signature, structure, summary,
+    caller_sites, cap_cycle, cycle_capped, decompile, decompile_with_names, frame, frame_facts,
+    high, local_facts, local_signature, local_summary, mark_capped, signature, structure, summary,
     transient_divergence, types,
 };
 pub use diag_groups::{
@@ -215,6 +221,9 @@ pub use iat_query::{
 };
 pub use iat_slots::{IatRow, IatSites, IatTable, iat_table};
 pub use image_query::{Import, imports};
+// An import's declaration by its name: the static table the analyses read
+// (the return-proof oracles read it as their input too).
+pub use import_sig::{import_signature, variadic_fixed_words};
 pub use layout_query::{
     LayoutItem, LayoutItems, LayoutKind, ModuleBase, SectionSpan, code_relocations,
     data_pointer_refs, image_diagnostics, layout_near, module_base_of, module_layout,
@@ -230,6 +239,7 @@ pub use names_query::{
     FoldedNames, RdexNames, export_names, fold_names, folded_function_name, import_slot_names,
     pdb_names, plain_function_name, plain_function_names, rdex_names,
 };
+pub use outside_query::{Outside, outside, outside_noreturn};
 pub use pages::{HALO, PAGE, Page, PageBytes, PageMap, PageSource, PatchError, patch};
 pub use pdb_query::{
     PdbStatus, open_path_with_sidecar, pdb_function_symbols, pdb_status, sidecar_pdb_for_image,
@@ -326,6 +336,9 @@ pub struct ImageInput {
     /// (`enable_cache`, сеттеры семян и областей, `patch`).
     #[returns(copy)]
     pub cache_epoch: Option<[u8; 32]>,
+    /// The code has diverged from the immutable PE used by rdex certificates.
+    #[returns(copy)]
+    pub(crate) code_patched: bool,
 }
 
 /// База, какой её видят запросы: salsa плюс карта страниц.
@@ -352,6 +365,18 @@ pub trait Db: salsa::Database {
 
     /// CAS-1: состояние кэша производного анализа базы (общее у клонов).
     fn cas(&self) -> &cache::CasState;
+
+    /// Потолок итераций неподвижной точки по графу вызовов — его сравнивает
+    /// [`cap_cycle`] в `signature` и `summary`: [`default_fixpoint_cap`] у
+    /// каждой базы, кроме открытой [`open_with_fixpoint_cap`].
+    fn fixpoint_cap(&self) -> u32;
+}
+
+/// Потолок итераций неподвижной точки по умолчанию —
+/// `Budget::deterministic(Default).iterations` (32).
+#[must_use]
+pub fn default_fixpoint_cap() -> u32 {
+    vect_decomp::Budget::deterministic(vect_decomp::Profile::Default).iterations
 }
 
 /// Единственная реализация [`Db`]. `Clone` — снимок для другого потока:
@@ -381,6 +406,10 @@ pub struct Database {
     l2_pending: Arc<AtomicUsize>,
     /// CAS-1: кэш производного анализа образа — общий у всех клонов.
     cas: Arc<cache::CasState>,
+    /// [`Db::fixpoint_cap`]: задан при создании базы и не меняется — salsa
+    /// не следит за полями базы, и смена после первого запроса оставила бы
+    /// мемо, посчитанные под прежним потолком.
+    fixpoint_cap: u32,
 }
 
 /// Сколько записей держит каждый буфер телеметрии, пока его не забрали.
@@ -445,6 +474,10 @@ impl Db for Database {
 
     fn cas(&self) -> &cache::CasState {
         &self.cas
+    }
+
+    fn fixpoint_cap(&self) -> u32 {
+        self.fixpoint_cap
     }
 }
 
@@ -564,7 +597,8 @@ impl OpenError {
 /// Байты sidecar `{path}.pdb`, если файл читается. Нет файла — `None`,
 /// не ошибка: [`types`] тогда выводит по High.
 pub fn sidecar_pdb(path: impl AsRef<Path>) -> Option<Vec<u8>> {
-    std::fs::read(path.as_ref().with_extension("pdb")).ok()
+    let pdb = path.as_ref().with_extension("pdb");
+    vect_perf::recorded_path::read_own(&pdb).ok()
 }
 
 /// Открыть образ: разобрать PE, завести базу, нарезать исполняемые секции на
@@ -585,7 +619,20 @@ pub fn open(file: &[u8]) -> Result<(Database, ImageInput), OpenError> {
 /// Открыть образ и, если даны, положить байты PDB во вход. Разбор TPI —
 /// в [`types`], не здесь: битый файл станет диагностикой, не `OpenError`.
 pub fn open_with_pdb(file: &[u8], pdb: Option<&[u8]>) -> Result<(Database, ImageInput), OpenError> {
-    build_database(Arc::new(Image::open(file)?), pdb)
+    build_database(Arc::new(Image::open(file)?), pdb, default_fixpoint_cap())
+}
+
+/// [`open`] с потолком неподвижной точки `cap` ([`Db::fixpoint_cap`]) вместо
+/// [`default_fixpoint_cap`] — чтобы потолок срабатывал на образе в
+/// несколько функций: корпус до него не доходит (наибольшая итерация 2 при
+/// 32), и без этого пометку потолка (`mark_capped` в `signature` и
+/// `summary`) не проверить ничем, кроме игрушечного кольца запросов.
+///
+/// Кэш производного анализа у такой базы не служит ([`enable_cache`] —
+/// [`CacheState::Unavailable`]): его ответы — ответы потолка по умолчанию,
+/// и ответ под другим потолком в него не пишется.
+pub fn open_with_fixpoint_cap(file: &[u8], cap: u32) -> Result<(Database, ImageInput), OpenError> {
+    build_database(Arc::new(Image::open(file)?), None, cap)
 }
 
 /// То же по пути. Дампу путь необходим: rdex отображает файл, а не читает
@@ -611,7 +658,7 @@ pub fn open_path_with(
     cancel: &vect_image::Cancel,
 ) -> Result<(Database, ImageInput), OpenError> {
     let _prof = prof_core::profile_scope!("db::open_path", "{}", path.display());
-    build_database(Arc::new(Image::open_path_with(path, cancel)?), pdb)
+    build_database(Arc::new(Image::open_path_with(path, cancel)?), pdb, default_fixpoint_cap())
 }
 
 /// B9b: обновить `user_seeds` образа — обёртка над salsa-сеттером, чтобы
@@ -641,6 +688,7 @@ pub fn set_region_policy(db: &mut Database, img: ImageInput, policy: Arc<[(u64, 
 fn build_database(
     image: Arc<Image>,
     pdb: Option<&[u8]>,
+    fixpoint_cap: u32,
 ) -> Result<(Database, ImageInput), OpenError> {
     let _prof = prof_core::profile_scope!("db::build_database", category = "db");
     let telemetry: Arc<Telemetry> = Default::default();
@@ -682,13 +730,14 @@ fn build_database(
         handles: Arc::new(()),
         l2_pending: Arc::default(),
         cas: Arc::default(),
+        fixpoint_cap,
     };
     // Одна копия: срез → `Arc<[u8]>` (не `to_vec` и ещё раз в `Arc`).
     let pdb = pdb.map(Arc::<[u8]>::from);
     // B9b: пустой user_seeds на старт — реальные P-семена придут через
     // set_user_seeds после чтения `.vectre` или на клик «Make function».
     let user_seeds: Arc<[u64]> = Arc::new([]);
-    let img = ImageInput::builder(image.clone(), pdb, user_seeds, Arc::new([]), None)
+    let img = ImageInput::builder(image.clone(), pdb, user_seeds, Arc::new([]), None, false)
         .parsed_durability(salsa::Durability::HIGH)
         .pdb_durability(salsa::Durability::HIGH)
         // user_seeds и region_policy — меняющиеся входы ImageInput;
@@ -697,6 +746,7 @@ fn build_database(
         .user_seeds_durability(CHANGING)
         .region_policy_durability(CHANGING)
         .cache_epoch_durability(CHANGING)
+        .code_patched_durability(CHANGING)
         .new(&db);
     db.cas.set_image(img);
     db.pages = Arc::new(PageMap::build(&db, &image)?);

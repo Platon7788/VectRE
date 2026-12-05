@@ -275,11 +275,16 @@ pub(crate) fn show(ui: &mut egui::Ui, f: &CFrame<'_>, pane: &mut CPane) -> CEven
     load_snapshot(f, pane, snap);
     refresh_layers(f, pane, snap);
     sync_listing_cursor(f, pane);
-    if pane.model.partial || pane.model.truncated.is_some() {
+    if pane.model.partial || pane.model.approximate || pane.model.truncated.is_some() {
         ui.horizontal_wrapped(|ui| {
             if pane.model.partial {
                 ui.label(
                     RichText::new(loc.t(Key::CPartial)).size(11.0).color(crate::theme::warn()),
+                );
+            }
+            if pane.model.approximate {
+                ui.label(
+                    RichText::new(loc.t(Key::CApproximate)).size(11.0).color(crate::theme::muted()),
                 );
             }
             if let Some(t) = pane.model.truncated {
@@ -390,10 +395,14 @@ fn load_snapshot(f: &CFrame<'_>, pane: &mut CPane, snap: &FunctionSnapshot) {
     }
     let same_function =
         pane.model.key.is_some_and(|k| (k.image_id, k.rva) == (key.image_id, key.rva));
-    // LST-1: текст C печатает имена для C (`Foo::bar`) — ими же и ссылки на
+    // LST-1: текст C печатает имена для C (`Foo::bar`) идентификаторами C
+    // (`Foo_bar`, C2: `vect_decomp::c_function_name`) — ими же и ссылки на
     // вызываемые и на саму функцию.
     let mode = f.view.name_display();
-    let c_name = |r: &crate::view::FunctionRow| vect_db::c_name(&r.name, mode).into_owned();
+    let c_name = |r: &crate::view::FunctionRow| {
+        vect_decomp::c_function_name(&vect_db::c_name(&r.name, mode))
+            .unwrap_or_else(|| format!("sub_{:X}", r.addr))
+    };
     let (addr, name) = f.view.current_row().map_or((0, String::new()), |r| (r.addr, c_name(r)));
     let callees = snap
         .xrefs_to

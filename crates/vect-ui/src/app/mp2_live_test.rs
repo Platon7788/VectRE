@@ -213,6 +213,8 @@ fn a_hub_move_into_an_open_project_brings_the_names_along() {
 fn hub_rename_and_delete_of_an_open_project_touch_only_its_tabs() {
     let Some(fx) = fixture("file-ops") else { return };
     let mut app = app();
+    // Удаляемому проекту есть куда сложить знания его образцов.
+    app.settings.application.artifacts_dir = fx.dir.join("kept").display().to_string();
     let a1 = open_record(&mut app, &fx.a, 1);
     let b1 = open_record(&mut app, &fx.b, 1);
     let (rva_a, _) = first_function(&app, a1);
@@ -231,7 +233,7 @@ fn hub_rename_and_delete_of_an_open_project_touch_only_its_tabs() {
     assert_eq!(on_disk(&b2).0, vec![((1, rva_b), "after_rename".to_owned())]);
     assert!(!fx.b.exists(), "nothing wrote to the old name");
 
-    let op = ProjectFileOp::Delete { path: b2.clone(), unreadable_ok: false, samples_dir: None };
+    let op = ProjectFileOp::Delete { path: b2.clone(), samples_dir: None };
     run_hub(&mut app, vec![project_hub::Action::File(op)]);
     assert!(!b2.exists(), "B is deleted");
     assert!(!app.tab_open(b1) && app.tab_open(a1));

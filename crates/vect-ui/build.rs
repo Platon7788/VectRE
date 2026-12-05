@@ -5,6 +5,7 @@
 fn main() {
     // LOG-1: коммит сборки (`VECTRE_COMMIT`) для отчёта о времени анализа.
     vect_perf::stamp::emit();
+    vect_perf::link_own_libraries_only();
     let ico = std::path::Path::new("../../app/VectRE.ico");
     let manifest = std::path::Path::new("../../app/VectRE.manifest");
     println!("cargo:rerun-if-changed={}", ico.display());

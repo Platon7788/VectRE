@@ -75,6 +75,8 @@ mod code_source;
 mod discovery;
 mod extent;
 pub mod fingerprint;
+mod frame_calls;
+mod guard_calls;
 mod lift_function;
 mod noreturn;
 mod noreturn_self;
@@ -87,6 +89,9 @@ pub mod scc;
 mod sp_effects;
 mod ssa_build;
 mod ssa_metrics;
+mod x87_calls;
+mod x87_helpers;
+mod x87_status;
 
 pub use cfg_recovery::{recover_cfg, recover_cfg_in, recover_cfg_until, recover_cfg_with};
 pub use code_source::CodeSource;
@@ -97,6 +102,8 @@ pub use discovery::{
     install_progress, installed_cancel,
 };
 pub use extent::{Extent, FunctionChunks, clamp_overlapping_bounds};
+pub use frame_calls::{FrameCallEffect, apply_frame_calls, has_frame_return};
+pub use guard_calls::{apply_guard_calls, jump_slot};
 pub use lift_function::{LiftedFunc, Refusal, lift_function};
 pub use noreturn::{
     AllReturn, CallExits, ExitSummary, NoReturnTargets, SummaryOf, direct_callee, exit_summary,
@@ -104,7 +111,10 @@ pub use noreturn::{
     summarize_until,
 };
 pub use noreturn_self::{SelfTerminate, is_current_process_import, is_terminate_import};
-pub use passes::{eliminate_dead, fold_conditions, fold_slices, propagate_copies, run_passes};
+pub use passes::{
+    eliminate_dead, fold_conditions, fold_relations, fold_slices, forward_spills, join_branches,
+    propagate_copies, run_passes,
+};
 pub use prologue::{hole_starts, seedless_starts};
 pub use purge::{
     OwnExits, OwnRets, StackEffect, TAIL_CHAIN_MAX, inherit_effect, own_exits, stack_effect,
@@ -114,3 +124,6 @@ pub use purge_infer::{InferredPurges, PurgeKind, infer_call_purges};
 pub use sp_effects::{CallSpEffects, SpShift, apply_call_sp_effects};
 pub use ssa_build::{SsaBuildError, build_ssa, build_ssa_with_keeps, build_ssa_with_purges};
 pub use ssa_metrics::{FlagMetrics, flag_metrics};
+pub use x87_calls::apply_x87_calls;
+pub use x87_helpers::apply_x87_helpers;
+pub use x87_status::apply_x87_status;

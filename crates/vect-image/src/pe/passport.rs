@@ -5,8 +5,9 @@ use std::path::Path;
 
 use super::Image;
 use crate::seeds::{SeedEntry, SeedKind, merge_seeds};
-use crate::snapshot::MANIFEST_NAME;
-use crate::snapshot::passport::{Passport, collect, of_module_file};
+use crate::snapshot::neighbours::Neighbours;
+use crate::snapshot::passport::{FolderRead, Passport, collect, of_module_file};
+use crate::snapshot::{MANIFEST_NAME, has_manifest};
 
 impl Image {
     /// Добавить затравки паспорта к семенам образа. Адрес, который уже
@@ -68,7 +69,7 @@ impl Image {
     /// семенах ([`Self::seed_entries_with`], строка — в
     /// [`Self::seed_diagnostics_with`]).
     pub(super) fn with_module_passport(mut self, path: &Path) -> Self {
-        let in_folder = path.parent().is_some_and(|f| f.join(MANIFEST_NAME).is_file());
+        let in_folder = path.parent().is_some_and(has_manifest);
         if in_folder && let Some(m) = self.modules.first() {
             self.seeds.module_file = Some((path.to_path_buf(), m.base, m.size));
         }
@@ -85,8 +86,25 @@ impl Image {
     }
 
     /// Затравки паспорта PE-файла из папки дампа (ленивое чтение).
-    pub(super) fn module_passport(&self) -> Option<Passport> {
+    pub(super) fn module_passport(&self) -> Option<&Passport> {
+        self.module_folder()?.passport.as_ref()
+    }
+
+    /// N1: the other modules of the dump folder this PE file was taken from
+    /// ([`Neighbours`]), read with the passport's one open of the folder, at
+    /// the first question. Empty for any other image: a PE file without a
+    /// dump manifest beside it, or one the manifest does not list at its base.
+    pub fn neighbours(&self) -> &Neighbours {
+        static NONE: std::sync::OnceLock<Neighbours> = std::sync::OnceLock::new();
+        match self.module_folder() {
+            Some(f) => &f.neighbours,
+            None => NONE.get_or_init(Neighbours::default),
+        }
+    }
+
+    fn module_folder(&self) -> Option<&FolderRead> {
         let (path, base, size) = self.seeds.module_file.as_ref()?;
-        of_module_file(path, *base, *size)
+        let bits = self.bits();
+        Some(self.seeds.folder.get_or_init(|| of_module_file(path, *base, *size, bits)))
     }
 }

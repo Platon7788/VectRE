@@ -1,0 +1,146 @@
+//! Observed exception metadata is a C comment, not a reconstructed edge.
+
+use super::{Diagnostic, DiagnosticKind, Printer};
+
+pub(super) mod projection;
+
+/// One memory operation of an independently proved x86 EH registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CBookkeeping {
+    /// Originating machine instruction.
+    pub pc: u64,
+    /// Expected access of width four.
+    pub access: CBookkeepingAccess,
+}
+
+/// Kind of an exact proved bookkeeping access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CBookkeepingAccess {
+    /// A frame-relative store.
+    FrameStore(i64),
+    /// A store to the x86 exception head.
+    HeadStore,
+    /// A frame-relative load.
+    FrameLoad(i64),
+    /// A load from the x86 exception head.
+    HeadLoad,
+}
+
+/// Observed C++ exception metadata for the C view of one function.
+#[derive(Debug)]
+pub enum CExceptionNotes {
+    /// Catch edges are not part of the structured normal flow.
+    Try {
+        /// Observed state intervals in metadata order.
+        blocks: Vec<CTryBlock>,
+        /// Intervals not shown in this view.
+        omitted: usize,
+    },
+    /// No catches: the metadata only describes unwind actions.
+    Cleanup {
+        /// Observed cleanup action entry addresses.
+        entries: Vec<u64>,
+        /// Action entries not shown in this view.
+        omitted: usize,
+        /// Exact accesses, empty unless the normal-path proof succeeded.
+        bookkeeping: Vec<CBookkeeping>,
+    },
+    /// An identified metadata table could not be read.
+    Unreadable,
+}
+
+/// One v3 try interval. These are state numbers, not code ranges.
+#[derive(Debug)]
+pub struct CTryBlock {
+    /// First and last try states (inclusive).
+    pub states: (i32, i32),
+    /// Last catch state.
+    pub catch_high: i32,
+    /// Observed clauses in metadata order.
+    pub catches: Vec<CCatch>,
+    /// Clauses not shown in this view.
+    pub omitted: usize,
+}
+
+/// One reported catch entry.
+#[derive(Debug)]
+pub struct CCatch {
+    /// Absolute entry address of the catch funclet.
+    pub entry: u64,
+    /// Whether this is a catch-all.
+    pub catch_all: bool,
+    /// Observed continuation addresses, not necessarily exhaustive.
+    pub continuations: Vec<u64>,
+    /// Observed continuations not shown in this view.
+    pub omitted: usize,
+}
+
+pub(super) fn emit(p: &mut Printer<'_>, notes: &CExceptionNotes, addr: u64) {
+    let message = match notes {
+        CExceptionNotes::Try { blocks, omitted } => {
+            p.write(
+                "/* C++ EH: try/catch is not reconstructed; the C below follows normal flow. */\n",
+            );
+            for block in blocks.iter().take(8) {
+                let (low, high) = block.states;
+                let last = block.catch_high;
+                p.write(&format!(
+                    "/* C++ EH: try states {low}..={high}; last catch state {last}. */\n"
+                ));
+                for clause in block.catches.iter().take(8) {
+                    emit_catch(p, clause);
+                }
+                let more = block.omitted.saturating_add(block.catches.len().saturating_sub(8));
+                if more > 0 {
+                    p.write(&format!("/* C++ EH: {more} more catch entries. */\n"));
+                }
+            }
+            let more = omitted.saturating_add(blocks.len().saturating_sub(8));
+            if more > 0 {
+                p.write(&format!("/* C++ EH: {more} more try intervals. */\n"));
+            }
+            "x86 C++ EH: try/catch не восстановлен; показан обычный поток."
+        }
+        CExceptionNotes::Cleanup { entries, omitted, .. } => {
+            p.write("/* C++ EH: on exception, cleanup entries below; unwinding is not reconstructed. */\n");
+            for entry in entries.iter().take(16) {
+                p.write(&format!("/* C++ EH: cleanup funclet {entry:#x}. */\n"));
+            }
+            let omitted = omitted.saturating_add(entries.len().saturating_sub(16));
+            if omitted > 0 {
+                p.write(&format!("/* C++ EH: {omitted} more cleanup entries. */\n"));
+            }
+            "x86 C++ EH: действия раскрутки известны, исключительный поток не восстановлен."
+        }
+        CExceptionNotes::Unreadable => {
+            p.write("/* C++ EH: exception metadata unreadable; no exceptional flow is shown. */\n");
+            "x86 C++ EH: метаданные исключений не прочитаны."
+        }
+    };
+    p.diagnostics.push(Diagnostic {
+        kind: DiagnosticKind::ExceptionFlow,
+        addr,
+        message: message.to_owned(),
+    });
+}
+
+fn emit_catch(p: &mut Printer<'_>, clause: &CCatch) {
+    use std::fmt::Write as _;
+    let kind = if clause.catch_all { "catch-all" } else { "typed catch" };
+    let entry = clause.entry;
+    let mut line = format!("/* C++ EH: {kind} entry {entry:#x}");
+    if clause.continuations.is_empty() {
+        line.push_str("; continuation not determined");
+    } else {
+        line.push_str("; observed continuation");
+        for next in clause.continuations.iter().take(4) {
+            let _ = write!(line, " {next:#x}");
+        }
+        let more = clause.omitted.saturating_add(clause.continuations.len().saturating_sub(4));
+        if more > 0 {
+            let _ = write!(line, " and {more} more");
+        }
+    }
+    line.push_str(". */\n");
+    p.write(&line);
+}

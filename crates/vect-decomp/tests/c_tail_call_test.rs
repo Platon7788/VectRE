@@ -246,7 +246,7 @@ fn an_x86_tail_jump_hands_on_its_untouched_stack_parameters_and_takes_the_result
         "{:?}",
         high.blocks
     );
-    assert_eq!(high.tail_arg_stores.len(), 1, "{:?}", high.tail_arg_stores);
+    assert_eq!(high.silent_stores.len(), 1, "{:?}", high.silent_stores);
     simplify(&mut high, &mut Meter::new(budget())).unwrap();
     let st = build_structure(&high, Some(&ssa), None, budget()).value;
     let c = emit_c(&high, &st, &sig, code.base, 32, None);
@@ -298,7 +298,7 @@ fn a_tail_argument_store_into_a_slot_read_elsewhere_stays() {
         h.blocks.iter().flat_map(|b| &b.stmts).filter(|s| matches!(s, Stmt::Store { .. })).count()
     };
     assert_eq!(stores(&high), 2, "{:?}", high.blocks);
-    assert!(high.tail_arg_stores.is_empty(), "{:?}", high.tail_arg_stores);
+    assert!(high.silent_stores.is_empty(), "{:?}", high.silent_stores);
     simplify(&mut high, &mut Meter::new(budget())).unwrap();
     let st = build_structure(&high, Some(&ssa), None, budget()).value;
     let c = emit_c(&high, &st, &sig, code.base, 32, None);

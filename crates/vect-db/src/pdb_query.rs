@@ -21,7 +21,9 @@ pub fn validate_pdb(image: &vect_image::Image, bytes: Option<&[u8]>) -> PdbStatu
             .pdb_key()
             .map_err(|e| format!("PDB linkage: {e}"))?
             .ok_or("PDB linkage unavailable: image has no supported RSDS identity")?;
-        if !identity.matches(&rsds.guid, rsds.age) {
+        // One rule, rdex's: GUID exact, information age not older than the
+        // image's, DBI linker age exact when recorded.
+        if !rsds.matches_pdb_identity(identity.guid, identity.info_age, identity.linker_age) {
             return Err(format!(
                 "PDB GUID/age mismatch: image {:02x?}/{}; PDB {:02x?}/{} (DBI {:?})",
                 rsds.guid, rsds.age, identity.guid, identity.info_age, identity.linker_age
@@ -110,7 +112,8 @@ pub fn sidecar_pdb_for_image(path: &std::path::Path, image: &vect_image::Image) 
     }
     let mut rejected = None;
     for candidate in candidates {
-        if let Ok(bytes) = std::fs::read(candidate) {
+        // Имя выбрал автор образа: ссылка под ним может вести на сервер.
+        if let Ok(bytes) = vect_perf::recorded_path::read_own(&candidate) {
             if validate_pdb(image, Some(&bytes)) == PdbStatus::Accepted {
                 return Some(bytes);
             }
@@ -129,5 +132,5 @@ pub fn open_path_with_sidecar(
 ) -> Result<(crate::Database, ImageInput), crate::OpenError> {
     let image = Arc::new(vect_image::Image::open_path_with(path, cancel)?);
     let pdb = sidecar_pdb_for_image(path, &image);
-    crate::build_database(image, pdb.as_deref())
+    crate::build_database(image, pdb.as_deref(), crate::default_fixpoint_cap())
 }

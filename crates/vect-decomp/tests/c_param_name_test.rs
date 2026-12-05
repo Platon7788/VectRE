@@ -391,7 +391,7 @@ fn a_reassigned_parameter_variable_keeps_its_slot_unbound() {
     tree.root = Some(tree.intern(Region::Leaf(id)));
     let c = emit_c(&h, &tree, &sig, 0x40_1000, 32, None);
     let t = &c.text;
-    let first = t.lines().find(|l| l.contains("sub_402000(")).expect(t);
+    let first = t.lines().find(|l| l.contains("  sub_402000(")).expect(t);
     assert!(first.contains("(s4)"), "{t}");
     let refused = c.diagnostics.iter().any(|d| {
         d.kind == DiagnosticKind::Refusal && d.message.contains("параметру присваивается")

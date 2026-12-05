@@ -150,8 +150,7 @@ fn deleting_a_project_keeps_its_samples_knowledge_in_their_stores() {
     let mut app = app_with_store(&dir);
     app.phase = Phase::Main;
     app.project_open = true;
-    let op =
-        ProjectFileOp::Delete { path: project.clone(), unreadable_ok: false, samples_dir: None };
+    let op = ProjectFileOp::Delete { path: project.clone(), samples_dir: None };
     app.project_modal.exec_for_test(vec![project_hub::Action::File(op)]);
     app.drive_hub();
     let done = app.locale().t(Key::KnowledgeExportedProject).split('«').next().unwrap().to_owned();
@@ -177,11 +176,7 @@ fn deleting_a_project_keeps_its_samples_knowledge_in_their_stores() {
 
 /// Удаление проекта шагом хаба, ожидание конца плана.
 fn delete_via_hub(app: &mut App, project: &Path) {
-    let op = ProjectFileOp::Delete {
-        path: project.to_path_buf(),
-        unreadable_ok: false,
-        samples_dir: None,
-    };
+    let op = ProjectFileOp::Delete { path: project.to_path_buf(), samples_dir: None };
     app.project_modal.exec_for_test(vec![project_hub::Action::File(op)]);
     app.drive_hub();
     pump(app, &|a| {
@@ -190,24 +185,16 @@ fn delete_via_hub(app: &mut App, project: &Path) {
     });
 }
 
-/// NOMIGR-R #7: хранилище образца старого формата — удаление проекта с
-/// этим образцом отказывает словами хранилища (очистить сохранённый
-/// анализ, не «пересоздать проект»), хранилище байт в байт то же;
-/// «Очистить сохранённый анализ» образца проекта (не свободного) его
-/// убирает, и следующее удаление кладёт знания проекта в новое хранилище.
+/// NOMIGR-R #7: хранилище образца старого формата знаний не принимает: проект
+/// удаляется, а тост говорит словами хранилища (очистить сохранённый анализ, не
+/// «пересоздать проект»), что его имена остались в корзине; хранилище байт в байт
+/// то же. «Очистить сохранённый анализ» образца проекта его убирает.
 #[test]
-fn an_old_store_refuses_the_project_delete_in_store_terms_until_it_is_cleared() {
+fn an_old_store_is_named_when_its_project_is_deleted() {
     let dir = vect_perf::app_dir::for_tests();
-    let project = dir.join("keeps.vectre");
-    let img = dir.join("old.dmp");
-    std::fs::write(&img, b"MDMP\0\x06").unwrap();
+    let (project, img, _) = project_with_named(&dir, "old.dmp", b"MDMP\0\x06");
     let prepared = vect_project::prepare_image(&img, None).unwrap();
     let sha = prepared.sha256();
-    {
-        let p = Project::create(&project).unwrap();
-        let id = p.add_prepared(&prepared).unwrap();
-        p.rename_function(id, 0x4000, "kept").unwrap();
-    }
     let store = samples::store_path(&dir.join("samples"), &sha);
     drop(samples::ensure(&store, &prepared).unwrap());
     vect_project::set_schema_for_tests(&store, 6, false).unwrap();
@@ -217,14 +204,15 @@ fn an_old_store_refuses_the_project_delete_in_store_terms_until_it_is_cleared() 
     app.phase = Phase::Main;
     app.project_open = true;
     delete_via_hub(&mut app, &project);
-    let texts = app.toasts.texts().join("\n");
-    assert!(texts.contains("the saved analysis of «old.dmp» is not usable"), "{texts}");
+    assert!(!project.exists());
+    let texts = app.toasts.texts().join("; ");
+    assert!(texts.contains("«old.dmp»: its saved analysis is not usable"), "{texts}");
     assert!(texts.contains("clear the saved analysis"), "{texts}");
     assert!(!texts.contains("recreate the project"), "a store is not a project: {texts}");
-    assert!(project.exists(), "not deleted: its knowledge has nowhere to go");
     assert_eq!(std::fs::read(&store).unwrap(), bytes, "the old store is byte-identical");
 
     // Образец проекта — не свободный: хранилище находится по sha.
+    crate::file_moves::bin_double::restore(&project);
     app.toasts = ToastState::default();
     app.clear_stored(&img, &sha);
     let cleared = app.locale().t(Key::StoreCleared).to_owned();
@@ -232,7 +220,7 @@ fn an_old_store_refuses_the_project_delete_in_store_terms_until_it_is_cleared() 
     assert!(!store.exists());
 
     delete_via_hub(&mut app, &project);
-    assert!(!project.exists(), "deleted once the old store is cleared");
+    assert!(!project.exists());
     assert!(app.shutdown());
     let names = read(&store, |p| p.sample_knowledge().unwrap().names);
     assert_eq!(names.get(&0x4000).map(String::as_str), Some("kept"));
@@ -302,7 +290,7 @@ fn project_with_named(dir: &Path, name: &str, magic: &[u8]) -> (PathBuf, PathBuf
 #[test]
 fn detaching_a_sample_whose_store_is_old_keeps_the_record_and_its_names() {
     let dir = vect_perf::app_dir::for_tests();
-    let (project, img, record) = project_with_named(&dir, "old.dmp", b"MDMP ");
+    let (project, img, record) = project_with_named(&dir, "old.dmp", b"MDMP\0\x07");
     let prepared = vect_project::prepare_image(&img, None).unwrap();
     let store = samples::store_path(&dir.join("samples"), &prepared.sha256());
     drop(samples::ensure(&store, &prepared).unwrap());
@@ -332,7 +320,7 @@ fn detaching_a_sample_whose_store_is_old_keeps_the_record_and_its_names() {
 #[test]
 fn a_failed_export_keeps_the_record() {
     let dir = vect_perf::app_dir::for_tests();
-    let (project, _img, record) = project_with_named(&dir, "stuck.dmp", b"MDMP ");
+    let (project, _img, record) = project_with_named(&dir, "stuck.dmp", b"MDMP\0\x08");
     std::fs::write(dir.join("samples"), b"not a directory").unwrap();
 
     let mut app = app_with_store(&dir);
@@ -366,7 +354,7 @@ fn store_with_name(dir: &Path, img: &Path, name: &str, extra: Option<&str>) -> P
 /// NOMIGR-R3 #1: в хранилище на том же адресе уже другое имя — импорт его
 /// не перезаписывает, и удаление записи потеряло бы имя проекта: уход
 /// образца в свободные отказывает с числом таких адресов, запись и её имя
-/// остаются, тост говорит, сколько значений не заменено.
+/// остаются.
 #[test]
 fn detaching_with_other_values_in_the_store_keeps_the_record() {
     let dir = vect_perf::app_dir::for_tests();
@@ -379,9 +367,7 @@ fn detaching_with_other_values_in_the_store_keeps_the_record() {
     detach_via_hub(&mut app, &project, record);
     let status = app.project_modal.status_text().unwrap_or_default().to_owned();
     assert!(status.contains("is not detached"), "the step failed: {status}");
-    assert!(status.contains("already holds other values at 1 address"), "{status}");
-    let kept = app.locale().t(Key::KnowledgeExportKept).replace("{kept}", "1");
-    assert!(toasts_contain(&mut app, &kept), "{:?}", app.toasts.texts());
+    assert!(status.contains("already holds 1 other value"), "{status}");
     assert!(app.shutdown());
     let names = read(&project, |p| {
         assert_eq!(p.images().unwrap().len(), 1, "the record stays");

@@ -135,6 +135,11 @@ pub struct SeedEntry {
     pub kind: SeedKind,
 }
 
+/// Фраза строки «читатель семян отказал целиком»: по ней
+/// `vect_db::diagnostic_level` даёт уровень Error и строке без кода, и
+/// строке, чей код реестр знает и как `Degraded`.
+pub const SEEDS_REFUSED: &str = "seeds refused";
+
 /// Семена образа + причины отказа rdex-читателей директорий. По
 /// возрастанию адреса, без дублей по `addr`.
 ///
@@ -149,8 +154,13 @@ pub struct SeedEntry {
 ///      unwind actions; wave 6 task 3, VectRE item 10b).
 ///
 /// `HandlerNames` строится один раз на образ (`resolve` каждого scope-
-/// table вызывает его через closure). Отказ любого из трёх источников —
-/// строка в `refused`, диагностика склеивается в одну строку.
+/// table вызывает его через closure). Отказ любого из трёх источников и
+/// предупреждения rdex (`Degraded`: `PE0031`, `PE0032` «покрытие
+/// C++-обработчиков неизвестно» и др.) — своя строка поля `refused`
+/// каждое: уровень показа берётся из кода строки по реестру rdex
+/// (`vect_db::diagnostic_level`) — `Degraded` предупреждение, `Refused`
+/// отказ (Q1, владелец 2026-12-02), отказ читателя целиком —
+/// [`SEEDS_REFUSED`].
 ///
 /// R8: scope- и C++-семена идут через `_with`-двери rdex с пробой `cancel`;
 /// поднятая проба — [`Cancelled`], без частичного списка. Таблицы
@@ -163,14 +173,14 @@ pub(crate) fn seeds_of_pe(
 ) -> Result<Read<SeedEntry>, Cancelled> {
     let pe = parsed.image();
     let mut items: Vec<SeedEntry> = Vec::new();
-    let mut refused: Vec<String> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
     // 1) Loader tables (TLS, Guard*, SafeSEH).
     match entry_points_with_diagnostics(pe) {
         Ok((seeds, diagnostics)) => {
             append_seeds(&mut items, seeds);
-            append_diagnostic_lines(&mut refused, &diagnostics);
+            append_diagnostic_lines(&mut lines, &diagnostics);
         }
-        Err(e) => refused.push(format!("seeds: {e:#}")),
+        Err(e) => lines.push(format!("loader table {SEEDS_REFUSED}: {e:#}")),
     }
     cancel.check()?;
     // 2) Scope handlers + 3) C++ funclets. Оба resolver'а идут через
@@ -194,14 +204,14 @@ pub(crate) fn seeds_of_pe(
             Some(all)
         }
         Err(e) => {
-            refused.push(format!("scope/cxx seeds: import directory: {e}"));
+            lines.push(format!("scope and C++ {SEEDS_REFUSED}: import directory: {e}"));
             None
         }
     };
     let exports = match &dirs.exports {
         Ok(v) => Some(v),
         Err(e) => {
-            refused.push(format!("scope/cxx seeds: export directory: {e}"));
+            lines.push(format!("scope and C++ {SEEDS_REFUSED}: export directory: {e}"));
             None
         }
     };
@@ -214,29 +224,26 @@ pub(crate) fn seeds_of_pe(
     if have_pdata && let (Some(imports), Some(exports)) = (imports, exports) {
         let names = HandlerNames::new(pe, &imports, exports);
         let resolve = |va: u64| names.resolve(va);
-        // Отказ scope_seeds/cxx_seeds на конкретной функции обычно —
-        // битый UNWIND_INFO у одной записи .pdata (типичный кейс —
-        // синтетические фикстуры pe_fixture::x64 с unwind_info=0). Он
-        // не отменяет ни bounds (bounds уже прочёл директорию), ни
-        // seed'ы обхода: тихо пропускаем такой источник. Успешные
-        // seeds — сливаем в общий пул, notes-диагностика — в общий
-        // refused как обычно.
+        // Одна запись .pdata с битым UNWIND_INFO — отказ читателя целиком:
+        // ни одного funclet-а всего образа этого рода. Прочее (границы,
+        // семена обхода) остаётся, но потеря — строкой: без неё образ
+        // выглядел бы прочитанным полностью (SYNC-FIX).
         let options = cancel.read_options();
         match scope_seeds_from_parsed_with(parsed, &resolve, &options) {
             Ok((seeds, diagnostics)) => {
                 append_seeds(&mut items, seeds);
-                append_diagnostic_lines(&mut refused, &diagnostics);
+                append_diagnostic_lines(&mut lines, &diagnostics);
             }
             Err(e) if is_cancelled(&e) => return Err(Cancelled),
-            Err(_) => {}
+            Err(e) => lines.push(format!("scope {SEEDS_REFUSED}: {e:#}")),
         }
         match cxx_seeds_from_parsed_with(parsed, &resolve, &options) {
             Ok((seeds, diagnostics)) => {
                 append_seeds(&mut items, seeds);
-                append_diagnostic_lines(&mut refused, &diagnostics);
+                append_diagnostic_lines(&mut lines, &diagnostics);
             }
             Err(e) if is_cancelled(&e) => return Err(Cancelled),
-            Err(_) => {}
+            Err(e) => lines.push(format!("C++ {SEEDS_REFUSED}: {e:#}")),
         }
     }
     // Стабильная сортировка (IMG-4): из семян с одним адресом остаётся
@@ -244,8 +251,7 @@ pub(crate) fn seeds_of_pe(
     // затем C++ funclets, — а не какое придётся.
     items.sort_by_key(|s| s.addr);
     items.dedup_by_key(|s| s.addr);
-    let refused = (!refused.is_empty()).then(|| refused.join("; "));
-    Ok(Read { items, refused })
+    Ok(Read { items, refused: lines })
 }
 
 /// Push each rdex [`Seed`] into `items` as a [`SeedEntry`], mapping
@@ -287,14 +293,19 @@ fn seed_kind_of(kind: EntryKind) -> Option<SeedKind> {
     })
 }
 
-fn append_diagnostic_lines(refused: &mut Vec<String>, diagnostics: &Diagnostics) {
+/// Строки диагностики читателя семян rdex, дословно (`PE0032: …`): код в
+/// начале строки — по нему `vect_db::diagnostic_level` берёт уровень из
+/// реестра rdex. `Degraded` (`PE0032` — обработчик без имени и узнаваемой
+/// формы, покрытие C++-funclet-ов неизвестно) — предупреждение: семена
+/// прочитаны, но не все; `Refused` — отказ. `Note` — телеметрия
+/// (PE0064-scan-summary и пр.); её не поднимаем, чтобы не спамить баннер
+/// каждого образа.
+fn append_diagnostic_lines(lines: &mut Vec<String>, diagnostics: &Diagnostics) {
     for entry in &diagnostics.entries {
-        // `Note` — телеметрия (PE0064-scan-summary и пр.); в отказы UI
-        // не поднимаем, чтобы не спамить баннер каждого образа.
         if matches!(entry.severity, Severity::Note) {
             continue;
         }
-        refused.push(entry.to_string());
+        lines.push(entry.to_string());
     }
 }
 
@@ -305,9 +316,8 @@ fn append_diagnostic_lines(refused: &mut Vec<String>, diagnostics: &Diagnostics)
 /// внутри своей функции), `Vtt` (данные) и `Unknown` (rdex сама
 /// сомневается) сюда не попадают: seed внутрь чужой функции роняет
 /// corpus_gate с «invented function» (проверено на lua-x64-O2, 300+
-/// таких кандидатов из jump-таблиц). Причина refuse от rdex — одной
-/// строкой в `refused`, тем же способом, что у [`seeds_of_pe`] и
-/// `bounds_of_pe`. Не x86/x64 — пусто без ошибки (rdex сам вернёт
+/// таких кандидатов из jump-таблиц). Что сказала rdex — строки `refused`,
+/// как у [`seeds_of_pe`]. Не x86/x64 — пусто без ошибки (rdex сам вернёт
 /// `PointerTablesError::UnsupportedMachine`, а нам того же значения
 /// ноль лишних сит).
 ///
@@ -339,7 +349,7 @@ pub(crate) fn pointer_table_seeds_of_pe(
         // без exception directory вовсе) — `pointer_tables` без
         // функций-опоры даёт слишком широкие результаты и роняет
         // PE0065 в diagnostics. Тихо пусто.
-        _ => return Ok(Read { items: Vec::new(), refused: None }),
+        _ => return Ok(Read { items: Vec::new(), refused: Vec::new() }),
     };
     let options = cancel.table_options();
     let (tables, diagnostics) =
@@ -349,7 +359,7 @@ pub(crate) fn pointer_table_seeds_of_pe(
             Err(e) => {
                 return Ok(Read {
                     items: Vec::new(),
-                    refused: Some(format!("pointer_tables: {e:?}")),
+                    refused: vec![format!("pointer table {SEEDS_REFUSED}: {e}")],
                 });
             }
         };
@@ -391,8 +401,7 @@ pub(crate) fn pointer_table_seeds_of_pe(
     // `Note` entries (e.g. `PE0064` — the pointer_tables scan summary,
     // always emitted) are internal telemetry and would otherwise flood
     // Image::diagnostics on every open. We report only the loud ones.
-    let loud = fold_repeats(diagnostics.entries.iter().filter(|e| e.severity != Severity::Note));
-    let refused = if loud.is_empty() { None } else { Some(loud.join("; ")) };
+    let refused = fold_repeats(diagnostics.entries.iter().filter(|e| e.severity != Severity::Note));
     Ok(Read { items, refused })
 }
 
@@ -466,6 +475,24 @@ mod tests {
         assert!(fold_repeats(std::iter::empty()).is_empty());
     }
 
+    /// Q1 (владелец 2026-12-02): `PE0032` — `Degraded`, строка дословно с
+    /// кодом впереди (уровень warn по реестру rdex), не отказ; `Note`
+    /// не поднимается.
+    #[test]
+    fn degraded_handler_coverage_is_a_coded_line_and_notes_stay_quiet() {
+        let mut diagnostics = Diagnostics::new();
+        diagnostics.push(Refusal::new(Severity::Note, "pdata", "scan summary", "PE0064"));
+        diagnostics.push(Refusal::new(
+            Severity::Degraded,
+            "C++ handlers",
+            "2 handler(s) of 5 function(s) not classified",
+            "PE0032",
+        ));
+        let mut lines = Vec::new();
+        append_diagnostic_lines(&mut lines, &diagnostics);
+        assert_eq!(lines, ["PE0032: 2 handler(s) of 5 function(s) not classified"]);
+    }
+
     #[test]
     fn seed_entry_is_copy_and_small() {
         fn is_copy<T: Copy>() {}
@@ -496,7 +523,7 @@ mod tests {
         let read = pointer_table_seeds_of_pe(&dirs.parsed(&pe), &dirs, &Cancel::none())
             .expect("no probe, no cancel");
         assert!(
-            read.refused.is_none(),
+            read.refused.is_empty(),
             "pointer_table_seeds refused on fptr-x64-Od: {:?}",
             read.refused
         );

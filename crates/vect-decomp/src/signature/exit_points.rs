@@ -105,94 +105,6 @@ pub(super) fn restores(
     false
 }
 
-/// x86: whether `v` (a version of the 32-bit register `reg`) is the value
-/// restored from its slot `Saved { reg }` ([`restores`]) behind the slot's
-/// rebuild — a write of the 32-bit name assembles the 8-byte slot as
-/// `Piece(SubPiece(old, 4), new)` (R15), whose architectural value is the
-/// low half, as the summary follows it (`KeptHow::Restored`): `pop edx` is
-/// such a `Piece` of the load.
-pub(super) fn restores_low(
-    ssa: &SsaFunc,
-    frame: &Frame,
-    defs: &[Option<(usize, usize)>],
-    v: ValueId,
-    reg: Varnode,
-    ptr: u16,
-) -> bool {
-    let mut cur = v;
-    for _ in 0..ssa.values.len() {
-        if restores(ssa, frame, defs, cur, reg) || reloads_entry(ssa, frame, defs, cur, reg, ptr) {
-            return true;
-        }
-        let Some(op) = def_op(ssa, defs, cur) else { return false };
-        let at = |i: usize| op.inputs.get(i).and_then(as_value);
-        let next = match op.code {
-            OpCode::Copy => at(0),
-            OpCode::Piece => at(1),
-            OpCode::SubPiece
-                if ssa.values[cur.index()].size == ptr
-                    && matches!(op.inputs.get(1), Some(Operand::Const { value: 0, .. })) =>
-            {
-                at(0)
-            }
-            _ => None,
-        };
-        match next {
-            Some(n) => cur = n,
-            None => return false,
-        }
-    }
-    false
-}
-
-/// Whether `v` loads back a frame slot every store into which is the entry
-/// value of `reg` (its low `ptr` bytes): `push edx; ..; pop edx` of a
-/// volatile register, which the frame names no `Saved` slot (that is a
-/// callee-saved register's) — the value is the entry value all the same.
-fn reloads_entry(
-    ssa: &SsaFunc,
-    frame: &Frame,
-    defs: &[Option<(usize, usize)>],
-    v: ValueId,
-    reg: Varnode,
-    ptr: u16,
-) -> bool {
-    let Some(op) = def_op(ssa, defs, v).filter(|op| op.code == OpCode::Load) else {
-        return false;
-    };
-    let known = |a: Option<ValueId>| match a.and_then(|a| frame.rel.get(a.index()).copied()) {
-        Some(Rel::Known(k)) => Some(k),
-        _ => None,
-    };
-    let Some(k) = known(op.inputs.first().and_then(as_value)) else { return false };
-    if ssa.values[v.index()].size != ptr || slot_at(frame, k).is_none() {
-        return false;
-    }
-    // The entry value of `reg`: itself, or (x86) its low `ptr` bytes.
-    let entry = |x: ValueId| {
-        is_entry_of(ssa, x, reg)
-            || def_op(ssa, defs, x).is_some_and(|d| {
-                d.code == OpCode::SubPiece
-                    && matches!(d.inputs.get(1), Some(Operand::Const { value: 0, .. }))
-                    && d.inputs.first().and_then(as_value).is_some_and(|i| is_entry_of(ssa, i, reg))
-            })
-    };
-    let span = i64::from(ptr);
-    let mut stores = 0usize;
-    for st in ssa.blocks.iter().flat_map(|b| &b.ops).filter(|o| o.code == OpCode::Store) {
-        let Some(at) = known(st.inputs.first().and_then(as_value)) else { continue };
-        let val = st.inputs.get(1).and_then(as_value);
-        let width = val.map_or(span, |x| i64::from(ssa.values[x.index()].size));
-        if at < k + span && k < at + width {
-            if at != k || !val.is_some_and(entry) {
-                return false;
-            }
-            stores += 1;
-        }
-    }
-    stores > 0
-}
-
 /// Не возвращает ли функция управление — по форме её выходов.
 pub(super) fn noreturn(ssa: &SsaFunc, frame: &Frame, meter: &mut Meter) -> Result<bool, Exhausted> {
     if !frame.tails.is_empty() {
@@ -213,12 +125,12 @@ pub(super) fn noreturn(ssa: &SsaFunc, frame: &Frame, meter: &mut Meter) -> Resul
         // Последняя инструкция блока, а не последняя операция: за `Call`
         // построитель кладёт ещё сдвиг SP с тем же адресом.
         let Some(last) = b.ops.last().map(|op| op.addr) else { return Ok(false) };
-        let ends_in_call = b
-            .ops
-            .iter()
-            .rev()
-            .take_while(|op| op.addr == last)
-            .any(|op| matches!(op.code, OpCode::Call | OpCode::CallInd | OpCode::Intrinsic(_)));
+        let ends_in_call =
+            b.ops.iter().rev().take_while(|op| op.addr == last).any(|op| match op.code {
+                OpCode::Call | OpCode::CallInd => true,
+                OpCode::Intrinsic(id) => vect_lift::x86::is_trap(id),
+                _ => false,
+            });
         if !ends_in_call {
             return Ok(false);
         }

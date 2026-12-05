@@ -90,6 +90,24 @@ impl Printer<'_> {
         }
     }
 
+    /// Replace `old`, which stands at `m` on the last line, with `new`.
+    pub(super) fn replace_at(&mut self, m: Mark, old: &str, new: &str) -> bool {
+        if self.truncated || !self.text[m.at..].starts_with(old) {
+            return false;
+        }
+        self.text.replace_range(m.at..m.at + old.len(), new);
+        let after = m.col + old.len() as u32;
+        let moved =
+            |col: u32| if col < after { col } else { col - after + m.col + new.len() as u32 };
+        for s in self.spans[m.spans..].iter_mut().filter(|s| s.line == m.line) {
+            (s.col_start, s.col_end) = (moved(s.col_start), moved(s.col_end));
+        }
+        for s in self.symbols[m.symbols..].iter_mut().filter(|s| s.line == m.line) {
+            (s.col_start, s.col_end) = (moved(s.col_start), moved(s.col_end));
+        }
+        true
+    }
+
     /// Тип и форма текста, который напечатал текущий уровень
     /// [`emit_expr`].
     pub(super) fn set_out(&mut self, ty: CTy, shape: Shape) {

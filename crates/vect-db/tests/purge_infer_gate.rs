@@ -41,7 +41,6 @@ use common::corpus::*;
 use vect_analysis::{PurgeKind, infer_call_purges};
 use vect_db::ImageInput;
 use vect_db::queries::{Function, functions, purge_sites, vir_low};
-use vect_ir::ImageHashMap;
 
 /// Нижняя граница доли доказанных среди спрятанных на корпусе x86: замер
 /// 2026-11-10 — 4013 из 9435 (42.5 %).
@@ -101,9 +100,7 @@ fn measure(db: &vect_db::Database, img: ImageInput, name: &str) -> Tally {
         unknown.sort_unstable();
         let hidden = sites.by_body.len();
         t.hidden += hidden;
-        let Some(got) =
-            infer_call_purges(low, &ImageHashMap::default(), &unknown, &sites.reshaping)
-        else {
+        let Some(got) = infer_call_purges(low, &sites.by_name, &unknown, &sites.reshaping) else {
             t.no_answer += hidden;
             continue;
         };

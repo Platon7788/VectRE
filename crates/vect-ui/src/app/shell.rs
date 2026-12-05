@@ -213,6 +213,7 @@ impl App {
         self.show_search(ui, tokens);
         self.show_sample_offer(ui, tokens);
         self.show_rename(ui);
+        self.show_emulation(ui.ctx());
         drop(tool_windows);
         {
             let ctx = ui.ctx().clone();
@@ -269,6 +270,9 @@ impl App {
                             &project,
                             store.as_deref(),
                         );
+                    }
+                    (ConfirmKind::RecordedPath { sample, path, .. }, choice) => {
+                        self.recorded_choice(&ctx, sample, path, choice);
                     }
                     _ => {}
                 }

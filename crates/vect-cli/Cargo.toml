@@ -16,6 +16,7 @@ path = "src/main.rs"
 # `CodeSource`). `vect-disasm` — тестам: они зовут ядра напрямую, чтобы
 # сверить с тем, что отдаёт база.
 [dependencies]
+rdex.workspace          = true
 vect-analysis.workspace = true
 vect-lift.workspace     = true
 vect-ir.workspace       = true
@@ -26,7 +27,7 @@ vect-project.workspace  = true
 # подкоманд: магическая константа протухла бы от пересборки корпуса.
 vect-symbols.workspace  = true
 # База образа: `project rename` переводит PDB VA в RVA overlay-ключа.
-vect-image.workspace    = true
+vect-image = { workspace = true, features = ["emulate"] }
 anyhow.workspace        = true
 clap.workspace          = true
 # ENG-11/12: журнал и хук паники в stderr.

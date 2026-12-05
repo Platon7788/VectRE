@@ -137,23 +137,12 @@ fn a_minidump_fixture_yields_mapped_bytes_without_copying_the_file() {
     assert_no_image_lines(image.diagnostics());
 }
 
-/// Строки диагностики о единственном модуле фикстуры без заголовков и без
-/// файла на этой машине: сводка (EXT-1) и ответ поиска rdex о модуле — того
-/// же, которым искал вид (F15, R27): где искал, первым — путь из дампа. За
-/// ним — хранилища `_NT_SYMBOL_PATH`, если переменная задана у того, кто
-/// гоняет тест, поэтому хвост списка не сверяется.
+/// Строка диагностики о единственном модуле фикстуры без заголовков: он не
+/// прочитан, и файл его не искали. Что отвечает поиск — `minidump_disk_test`.
 fn assert_no_image_lines(diag: &[String]) {
-    assert_eq!(diag.len(), 2, "{diag:?}");
-    assert_eq!(
-        diag[0],
-        "1 module(s) have no page of their headers in the dump and no matching image on this \
-         machine (the recorded path, then _NT_SYMBOL_PATH's local stores) — not read: app.exe"
-    );
-    let head = format!(
-        "module image of app.exe at {MODULE_BASE:#x} not read from disk: no file on this \
-         machine matches the dump's record of C:\\app.exe (PE0070; searched: C:\\app.exe"
-    );
-    assert!(diag[1].starts_with(&head) && diag[1].ends_with(')'), "{}", diag[1]);
+    assert_eq!(diag.len(), 1, "{diag:?}");
+    let head = "1 module(s) have no page of their headers in the dump — not read: app.exe. ";
+    assert!(diag[0].starts_with(head) && diag[0].contains("not looked for"), "{}", diag[0]);
 }
 
 #[test]
@@ -740,6 +729,7 @@ fn a_module_without_pages_in_the_dump_is_read_from_its_image_on_disk() {
         &[(window_at, &window)],
         &[(base, pe_fixture::SIZE_OF_IMAGE, &path), (gone, 0x2000, r"C:\nowhere\gone.dll")],
     ));
+    vect_image::allow_module_files(&dump.0).expect("the dump is read");
     let image = Image::open_path(&dump.0).expect("the dump opens");
 
     // Байты: заголовки и `.text` — из файла, окно — из дампа.

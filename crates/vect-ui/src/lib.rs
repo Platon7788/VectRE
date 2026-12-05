@@ -29,6 +29,7 @@ mod diagnostics_window;
 mod dialogs;
 mod event_loop;
 mod export;
+mod file_moves;
 mod graph;
 #[cfg(any(test, feature = "test-harness"))]
 pub mod harness;
@@ -89,6 +90,11 @@ mod pe_fixture;
 #[cfg(test)]
 #[path = "../../vect-image/tests/common/minidump.rs"]
 mod minidump_fixture;
+
+/// Ссылка, которую правило путей не пропускает.
+#[cfg(all(test, windows))]
+#[path = "../../vect-perf/tests/common/odd_link.rs"]
+mod odd_link;
 
 use std::path::PathBuf;
 

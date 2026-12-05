@@ -52,6 +52,9 @@ pub enum DiagnosticKind {
     /// [`crate::undefined_reads`]). Сообщение называет каждое имя и
     /// причину; такой ответ не бывает полным.
     UndefinedRead,
+    /// The machine may compute with more bits than the printed C
+    /// ([`crate::precision()`]).
+    Precision,
 }
 
 /// Одна диагностическая запись: род, адрес и человекочитаемое пояснение.

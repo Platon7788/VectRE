@@ -43,17 +43,19 @@ pub(crate) fn copy_items(
     items
 }
 
-/// Показать меню; `false` — закрыто (кликом мимо или выбором пункта).
+/// Вернуть `(меню открыто, выбран запуск функции)`.
 /// `export` — таблица, которую пункт «Экспорт…» (UI-6) отдаст в файл.
 pub(crate) fn show(
     ui: &Ui,
     menu: &mut NameMenu,
     items: &[(&'static str, String)],
     export: Option<(crate::i18n::Locale, crate::export::Target)>,
-) -> bool {
+    emulate_label: Option<&str>,
+) -> (bool, bool) {
     let set = std::mem::take(&mut menu.fresh).then_some(egui::SetOpenCommand::Bool(true));
     let mut copy = None;
     let mut exported = false;
+    let mut execute = false;
     let shown = crate::overlay::menu_at(
         ui,
         egui::Id::unique(("vect_name_menu", menu.addr)),
@@ -70,13 +72,17 @@ pub(crate) fn show(
                 ui.separator();
                 exported = crate::export::ui::menu_item(ui, loc, target);
             }
+            if let Some(label) = emulate_label {
+                ui.separator();
+                execute = ui.button(label).clicked();
+            }
         },
     );
-    let picked = copy.is_some() || exported;
+    let picked = copy.is_some() || exported || execute;
     if let Some(text) = copy {
         ui.ctx().copy_text(text);
     }
-    shown.is_some() && !picked
+    (shown.is_some() && !picked, execute)
 }
 
 #[cfg(test)]

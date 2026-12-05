@@ -18,6 +18,7 @@ mod plan;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use vect_perf::recorded_path::plain_file_name;
 use vect_project::ImageKind;
 
 use super::SamplesPeek;
@@ -74,7 +75,7 @@ pub enum Op {
         from: PathBuf,
         to: PathBuf,
     },
-    /// Удалить файл `.vectre`; его семплы становятся свободными. Список
+    /// Файл `.vectre` — в корзину; его семплы становятся свободными. Список
     /// семплов проекта должен быть прочитан (RV-H 11): иначе нечего
     /// освобождать, и семплы пропали бы вместе с файлом.
     DeleteProject(PathBuf),
@@ -96,7 +97,7 @@ pub enum Op {
 }
 
 impl Op {
-    /// Правка стирает данные: файл проекта или аннотации семпла в проекте
+    /// Правка убирает данные с места: файл проекта (в корзину) или аннотации семпла в проекте
     /// (имена, комментарии — `remove_image` чистит их каскадом). Перенос в
     /// другой проект (`Attach` из `Src::Stored`) аннотации везёт с собой
     /// (RV-D 14) — не стирает.
@@ -354,7 +355,7 @@ pub fn project_file_name(input: &str) -> Result<String, NameError> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Err(NameError::BadChars);
     }
-    if vect_project::is_share_or_device(Path::new(name)) {
+    if plain_file_name(name).is_none() {
         return Err(NameError::Reserved);
     }
     if name.chars().count() > 120 {

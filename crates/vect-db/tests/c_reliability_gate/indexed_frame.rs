@@ -20,7 +20,6 @@ use super::*;
 fn witness(name: &str, bits: u32, pe: &[u8], entries: &[u64], inputs: &[(u32, u32)]) {
     let (db, img) = open(pe).unwrap();
     let mut c = String::new();
-    let mut sig = None;
     for &entry in entries {
         let function = Function::new(&db, entry);
         let s = signature(&db, img, function);
@@ -29,9 +28,8 @@ fn witness(name: &str, bits: u32, pe: &[u8], entries: &[u64], inputs: &[(u32, u3
         assert!(query.done, "{name} {entry:#x}: {:?}\n{}", query.diagnostics, query.value.text);
         c.push_str(&query.value.text);
         c.push('\n');
-        sig = Some(s.value.clone());
     }
-    let (sig, entry) = (sig.unwrap(), *entries.last().unwrap());
+    let entry = *entries.last().unwrap();
     for opt in ["/Od", "/O2"] {
         let coff = load_coff(
             &compile_opt(&c, bits, opt).unwrap_or_else(|e| panic!("{name} {opt}: {e}\n{c}")),
@@ -44,7 +42,7 @@ fn witness(name: &str, bits: u32, pe: &[u8], entries: &[u64], inputs: &[(u32, u3
             seed.gp[2] = u64::from(x);
             let original = run_pe_function(pe, entry, bits, &seed)
                 .unwrap_or_else(|e| panic!("{name}: original i={i} x={x:#x}: {e}"));
-            let compiled = oracle3::physical::run_coff_signature(&coff, at, bits, &seed, &sig)
+            let compiled = oracle3::run_coff(&coff, at, bits, &seed)
                 .unwrap_or_else(|e| panic!("{name} {opt} i={i} x={x:#x}: {e}\n{c}"));
             assert_eq!(compiled.0 as u32, original.0 as u32, "{name} {opt} i={i} x={x:#x}\n{c}");
         }
@@ -336,9 +334,7 @@ fn msvc_x86_o2_a_pushed_argument_between_a_folded_index_and_the_saves() {
     let (text, f, g) = f_and_g(&SRC.replace("CONV", ""));
     let pe = pe_fixture::x86().with_text(text).build();
     refuses_index("MSVC 32 /O2 pushed argument cdecl", &pe, &[ENTRY32 + g, ENTRY32 + f]);
-    // `__stdcall` decorates `g` as `_g@8`.
-    let (text, at) = functions(&SRC.replace("CONV", "__stdcall"), &["f", "g@8"]);
-    let (f, g) = (at[0], at[1]);
+    let (text, f, g) = f_and_g(&SRC.replace("CONV", "__stdcall"));
     // The shape this witnesses: a callee-saved register and then an
     // argument pushed before the indexed `esp` read.
     let mut decoder = iced_x86::Decoder::with_ip(32, &text[f as usize..], 0, 0);
@@ -391,7 +387,7 @@ fn msvc_x86_o2_one_slot_pushed_for_calls_in_two_blocks() {
     let pe = pe_fixture::x86().with_text(text).build();
     let entries = [ENTRY32 + at[1], ENTRY32 + at[2], ENTRY32 + at[3], ENTRY32 + at[0]];
     witness("MSVC 32 /O2 pushes in two blocks cdecl", 32, &pe, &entries, &inputs);
-    let (text, at) = functions(&SRC.replace("CONV", "__stdcall"), &["f", "g@8", "h@4", "k@4"]);
+    let (text, at) = functions(&SRC.replace("CONV", "__stdcall"), &["f", "g", "h", "k"]);
     let f = at[0];
     // The shape this witnesses: a push before the conditional branch, and
     // after it a call followed by a push — no cleanup between.

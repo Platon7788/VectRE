@@ -38,7 +38,8 @@ pub const ANALYZER_BUILD: &str = env!("VECTRE_ANALYZER_BUILD");
 
 /// Формат эпохи: меняется — все эпохи другие. 3 (F25): в эпохе
 /// `rdex::facts::PRODUCER_DIGEST`, `ANALYZER_BUILD` — без исходников rdex.
-const EPOCH_FORMAT: &[u8] = b"vectre-cas-epoch/3\n";
+/// 4 (N2): в ключе образа — дайджест таблиц экспорта соседей папки дампа.
+const EPOCH_FORMAT: &[u8] = b"vectre-cas-epoch/4\n";
 
 /// Сколько последних декомпиляций держит эпоха (спек §9.5).
 pub const DECOMPILES_KEPT: usize = 4096;
@@ -168,7 +169,7 @@ fn image_digest(db: &Database, img: ImageInput) -> [u8; 32] {
         image.entry_point(),
         image.sections(),
         image.modules(),
-        image.dump_meta().map(|m| &m.headerless_modules),
+        image.dump_meta().map(|m| (m.module_files, &m.headerless_modules)),
         image.region(),
         image.open_seeds(),
     );
@@ -180,7 +181,12 @@ fn image_digest(db: &Database, img: ImageInput) -> [u8; 32] {
         .module_passport_manifest()
         .map(|m| std::fs::read(m).map_or([0xFF; 32], |b| digest(&[&b])))
         .unwrap_or([0; 32]);
-    digest(&[layout.as_bytes(), &pdb, &passport])
+    // N2: what lies outside the image (`crate::outside`) — the export tables
+    // of the dump folder's other modules, by the digest of what was read.
+    // Reading them is the price of the key: a changed neighbour must not keep
+    // the answers that used its declarations.
+    let neighbours = image.neighbours().digest();
+    digest(&[layout.as_bytes(), &pdb, &passport, &neighbours])
 }
 
 /// Версии продуктов одной строкой (часть эпохи).
@@ -221,6 +227,17 @@ pub fn enable_cache(
 ) -> CacheState {
     if db.cas.patched.load(Ordering::Relaxed) {
         return CacheState::Patched;
+    }
+    // Ответы кэша — ответы потолка неподвижной точки по умолчанию
+    // (`open_with_fixpoint_cap`).
+    if db.fixpoint_cap != crate::default_fixpoint_cap() {
+        let state = CacheState::Unavailable(format!(
+            "fixpoint cap {} is not the default {}",
+            db.fixpoint_cap,
+            crate::default_fixpoint_cap()
+        ));
+        db.cas.set_state(state.clone());
+        return state;
     }
     let binding = Binding { cache, identity, image: image_digest(db, img) };
     *db.cas.binding.write().unwrap_or_else(PoisonError::into_inner) = Some(binding);
@@ -266,6 +283,9 @@ pub(crate) fn on_patch(db: &mut Database) {
     use salsa::Setter as _;
     db.cas.patched.store(true, Ordering::Relaxed);
     let Some(img) = db.cas.img.get().copied() else { return };
+    if !img.code_patched(db) {
+        img.set_code_patched(db).to(true);
+    }
     if img.cache_epoch(db).is_some() {
         img.set_cache_epoch(db).to(None);
         db.cas.set_state(CacheState::Patched);

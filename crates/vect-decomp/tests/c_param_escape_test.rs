@@ -255,16 +255,15 @@ fn x86_a_branch_selected_parameter_address_is_honest() {
     honest(&c);
 }
 
-/// The C ends `vN = (uint32_t)(vM + operand); return vN;` — the returned
-/// sum of a local and `operand`, whatever the locals are numbered.
+/// The C ends `return (uint32_t)(vM + operand);` — the sum of a local and
+/// `operand`, whatever the local is numbered.
 fn returns_sum_with(text: &str, operand: &str) -> bool {
     let local =
         |s: &str| s.strip_prefix('v').is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    lines.windows(2).any(|w| {
-        let Some((dst, src)) = w[0].split_once(" = (uint32_t)(") else { return false };
-        let Some(lhs) = src.strip_suffix(&format!(" + {operand});")) else { return false };
-        local(dst) && local(lhs) && w[1] == format!("return {dst};")
+    text.lines().any(|l| {
+        let sum = l.trim().strip_prefix("return (uint32_t)(");
+        let lhs = sum.and_then(|s| s.strip_suffix(&format!(" + {operand});")));
+        lhs.is_some_and(local)
     })
 }
 

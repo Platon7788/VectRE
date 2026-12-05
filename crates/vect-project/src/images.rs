@@ -13,7 +13,16 @@ impl Project {
 
     /// Записать подготовленный образ ([`prepare_image`]) — одна короткая
     /// транзакция, без чтения файла образа.
+    ///
+    /// Сырой регион без ответа «база и разрядность» — отказ: такую запись не
+    /// прочитать.
     pub fn add_prepared(&self, image: &PreparedImage) -> Result<u64, Error> {
+        if image.kind == ImageKind::Region && image.region.is_none() {
+            return Err(Error::MissingPath(format!(
+                "{}: the base and bitness of this raw region are not known",
+                image.path
+            )));
+        }
         let txn = self.write()?;
         let kind = image.kind.record_text(image.region);
         let id = insert_image(&txn, &image.path, &kind, image.pdb.as_deref(), &image.sha256)?;
@@ -21,8 +30,37 @@ impl Project {
         Ok(id)
     }
 
-    /// Всё, что проект знает об образе: запись, имена, комментарии, seed'ы и
-    /// сохранённый индекс функций — для переноса в другой проект
+    /// Файл образа `image_id` теперь — `image`: записывается его путь. Только то
+    /// же содержимое: знания образа — о нём.
+    ///
+    /// # Errors
+    /// Нет образа; у файла другое содержимое.
+    pub fn relocate_image(&self, image_id: u64, image: &PreparedImage) -> Result<(), Error> {
+        let record = self
+            .image(image_id)?
+            .ok_or_else(|| Error::MissingPath(format!("image id {image_id}")))?;
+        if record.sha256 != image.sha256 {
+            return Err(Error::MissingPath(format!(
+                "{}: other contents than image #{image_id} of the project",
+                image.path
+            )));
+        }
+        // PDB, лежавший рядом с прежним файлом, — не особый.
+        let pdb = record.pdb.filter(|pdb| *pdb != record.path.with_extension("pdb"));
+        let pdb = pdb.as_deref().map(path_utf8).transpose()?;
+        let kind = record.kind.record_text(record.region);
+        let txn = self.write()?;
+        samples::refuse_store(&txn)?;
+        {
+            let mut table = txn.open_table(IMAGES).map_err(Error::from_redb)?;
+            let row = (image.path.as_str(), kind.as_str(), pdb, record.sha256.as_slice());
+            table.insert(image_id, row).map_err(Error::from_redb)?;
+        }
+        txn.commit().map_err(Error::from_redb)
+    }
+
+    /// Всё, что проект знает об образе: запись, знания человека
+    /// ([`samples::Knowledge`]) и сохранённый индекс функций — для переноса в другой проект
     /// ([`Self::import_image`]). Журнал undo не переносится: это история
     /// правок этого проекта. Нет образа — [`Error::MissingPath`].
     pub fn export_image(&self, image_id: u64) -> Result<ImageBundle, Error> {
@@ -40,9 +78,7 @@ impl Project {
             pdb: record.pdb.as_deref().map(path_utf8).transpose()?.map(str::to_owned),
             sha256: record.sha256,
             region: record.region,
-            names: self.names_of_image(image_id)?,
-            comments: self.comments_of_image(image_id)?,
-            seeds: self.user_functions_of_image(image_id)?,
+            knowledge: self.image_knowledge(image_id)?,
             index,
         })
     }
@@ -56,15 +92,15 @@ impl Project {
         let id = insert_image(&txn, &bundle.path, &kind, bundle.pdb.as_deref(), &bundle.sha256)?;
         {
             let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
-            for (rva, name) in &bundle.names {
+            for (rva, name) in &bundle.knowledge.names {
                 overlay.insert((id, *rva), name.as_str()).map_err(Error::from_redb)?;
             }
             let mut comments = txn.open_table(COMMENTS).map_err(Error::from_redb)?;
-            for (rva, text) in &bundle.comments {
+            for (rva, text) in &bundle.knowledge.comments {
                 comments.insert((id, *rva), text.as_str()).map_err(Error::from_redb)?;
             }
             let mut seeds = txn.open_table(USER_FUNCTIONS).map_err(Error::from_redb)?;
-            for rva in &bundle.seeds {
+            for rva in &bundle.knowledge.seeds {
                 seeds.insert((id, *rva), 1u8).map_err(Error::from_redb)?;
             }
             // Штамп индекса — sha256 записи, размер/mtime файла и seed'ы: всё
@@ -74,6 +110,8 @@ impl Project {
                 table.insert(id, index.as_str()).map_err(Error::from_redb)?;
             }
         }
+        // Образ новый: занятых мест нет, отчёт не нужен.
+        knowledge::import(&txn, id, &bundle.knowledge, &mut ImportReport::default())?;
         txn.commit().map_err(Error::from_redb)?;
         Ok(id)
     }
@@ -83,8 +121,12 @@ impl Project {
     /// Id не переиспользуется (`meta.next_image_id`).
     ///
     /// Missing `image_id` → [`Error::MissingPath`].
+    ///
+    /// Из хранилища образца запись не уходит: оно — сохранённый анализ, не
+    /// проект.
     pub fn remove_image(&self, image_id: u64) -> Result<(), Error> {
         let txn = self.write()?;
+        samples::refuse_store(&txn)?;
         {
             let mut table = txn.open_table(IMAGES).map_err(Error::from_redb)?;
             if table.remove(image_id).map_err(Error::from_redb)?.is_none() {
@@ -129,7 +171,7 @@ impl Project {
 
     /// Запись `images` из строки таблицы. RGN-3: ответ сырого региона
     /// запоминается для пути в процессе, если своего у процесса ещё нет
-    /// (`vect_image::remember_region_if_absent`) — открытие образа записи по
+    /// (`vect_image::remember_recorded_region`) — открытие образа записи по
     /// пути (вкладка, MCP, CLI) берёт его. Процесс держит один ответ на
     /// путь: тот же файл, открытый с другим ответом раньше, остаётся с ним
     /// (хеш файла тогда не сойдётся с записью — предупреждение «файл
@@ -145,7 +187,7 @@ impl Project {
         let (kind, region) = ImageKind::parse(kind)?;
         let path = self.resolve(stored_path);
         if let Some(p) = region {
-            vect_image::remember_region_if_absent(&path, p);
+            vect_image::remember_recorded_region(&path, p);
         }
         Ok(ImageRecord { id, path, kind, pdb: pdb.map(|p| self.resolve(p)), sha256, region })
     }
@@ -178,6 +220,21 @@ impl PreparedImage {
             _ => None,
         };
         Ok(Self { path: path_utf8(path)?.to_owned(), kind, pdb: None, sha256, region })
+    }
+
+    /// Образ записи `record` другого файла (проекта) — целиком как записан: файл
+    /// образа не нужен (перенесён, диск отключён).
+    ///
+    /// # Errors
+    /// Путь не UTF-8.
+    pub fn of_record(record: &ImageRecord) -> Result<Self, Error> {
+        Ok(Self {
+            path: path_utf8(&record.path)?.to_owned(),
+            kind: record.kind,
+            pdb: record.pdb.as_deref().map(path_utf8).transpose()?.map(str::to_owned),
+            sha256: record.sha256,
+            region: record.region,
+        })
     }
 
     /// RGN-3: ответ сырого региона; у прочих `None`.
@@ -230,7 +287,7 @@ impl PreparedImage {
 /// (см. [`canonical_path`]). Проект не нужен — звать до его открытия.
 ///
 /// Сетевой путь или устройство здесь не отвергается — это политика
-/// вызывающего ([`is_share_or_device`]); UI может добавлять образы с
+/// вызывающего (`vect_perf::recorded_path`); UI может добавлять образы с
 /// сетевого диска осознанно.
 ///
 /// # Errors
@@ -300,9 +357,7 @@ pub struct ImageBundle {
     pdb: Option<String>,
     sha256: [u8; 32],
     region: Option<vect_image::RegionParams>,
-    pub names: BTreeMap<u64, String>,
-    pub comments: BTreeMap<u64, String>,
-    pub seeds: Vec<u64>,
+    pub knowledge: samples::Knowledge,
     /// Сохранённый индекс функций со штампом, как лежит.
     index: Option<String>,
 }
@@ -333,6 +388,7 @@ fn insert_image(
     pdb: Option<&str>,
     sha256: &[u8; 32],
 ) -> Result<u64, Error> {
+    samples::refuse_store(txn)?;
     let mut table = txn.open_table(IMAGES).map_err(Error::from_redb)?;
     let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
     let stored_next = meta.get(KEY_NEXT_IMAGE_ID).map_err(Error::from_redb)?.map(|v| v.value());
@@ -376,7 +432,7 @@ fn cascade_delete(txn: &WriteTransaction, image_id: u64) -> Result<(), Error> {
     origin::cascade(txn, image_id, &seqs)
 }
 
-fn path_utf8(path: &Path) -> Result<&str, Error> {
+pub(crate) fn path_utf8(path: &Path) -> Result<&str, Error> {
     path.to_str().ok_or_else(|| Error::NotAnImage(format!("path is not UTF-8: {}", path.display())))
 }
 

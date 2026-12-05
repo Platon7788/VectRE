@@ -14,7 +14,8 @@ use rdex::facts::{
 };
 
 /// Bytes the callee pops on x86 for an import named `name`; `None` when the
-/// name does not settle it.
+/// name does not settle it. An undecorated one is settled by its declaration
+/// ([`crate::import_signature`]).
 #[must_use]
 pub fn import_purge(name: &str) -> Option<u32> {
     if name.starts_with('?') {
@@ -24,7 +25,7 @@ pub fn import_purge(name: &str) -> Option<u32> {
             _ => None,
         };
     }
-    stdcall_suffix(name)
+    stdcall_suffix(name).or_else(|| Some(crate::import_signature(name, 32)?.purge))
 }
 
 /// `_Name@N` / `Name@N` (`__stdcall`): the callee pops `N`. `@Name@N` is

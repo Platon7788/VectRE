@@ -87,6 +87,10 @@ fn local_facts_compute<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) 
     let signature = match (&t.ssa, thunk) {
         (_, Some(sig)) => sig,
         (Ok(ssa), None) => {
+            // N3: a neighbour's declaration is a static table too.
+            let outside = super::outside_calls::outside_calls(db, img, f, ssa, &fr.value);
+            let callees: Vec<(u64, &Signature)> =
+                outside.iter().filter_map(|c| Some((c.at, c.signature.as_ref()?))).collect();
             // Import declarations are no neighbours' signatures (static
             // tables by the IAT name, L1): the local signature reads them as
             // the full one does — a member read locally (a component over
@@ -99,11 +103,17 @@ fn local_facts_compute<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) 
                 &fr.value,
                 &abi,
                 &Default::default(),
+                &outside,
             );
             let hints = ReturnHints {
                 demand: Demand::from_sites(&[]),
                 void_grounded,
                 declared,
+                imports: super::outside_calls::with_outside_regs(
+                    super::import_slots::import_calls(db, img, ssa),
+                    &outside,
+                    abi.bits,
+                ),
                 ..Default::default()
             };
             with_frame_diagnostics(
@@ -111,7 +121,7 @@ fn local_facts_compute<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) 
                     ssa,
                     &fr.value,
                     &abi,
-                    &[],
+                    &callees,
                     &[],
                     &hints,
                     Budget::deterministic(Profile::Default),

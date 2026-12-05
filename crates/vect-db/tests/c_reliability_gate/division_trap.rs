@@ -27,7 +27,6 @@ fn x86_a_division_nobody_reads_still_traps() {
     let pe = pe_fixture::x86().with_text(a.assemble(ENTRY32).unwrap()).build();
     let (db, img) = open(&pe).unwrap();
     let function = Function::new(&db, ENTRY32);
-    let sig = signature(&db, img, function);
     let query = decompile(&db, img, function);
     assert!(query.done, "{:?}\n{}", query.diagnostics, query.value.text);
     let c = &query.value.text;
@@ -41,7 +40,7 @@ fn x86_a_division_nobody_reads_still_traps() {
         seed.gp[1] = u64::from(dividend);
         seed.gp[2] = u64::from(divisor);
         let original = run_pe_function(&pe, ENTRY32, 32, &seed);
-        let compiled = oracle3::physical::run_coff_signature(&coff, entry, 32, &seed, &sig.value);
+        let compiled = oracle3::run_coff(&coff, entry, 32, &seed);
         if divisor == 0 {
             assert!(original.is_err(), "the machine traps on {dividend} / 0: {original:?}");
             assert!(compiled.is_err(), "the C must trap on {dividend} / 0: {compiled:?}\n{c}");
@@ -75,7 +74,6 @@ fn x86_a_constant_divisor_over_a_junk_upper_word_still_traps() {
     let pe = pe_fixture::x86().with_text(a.assemble(ENTRY32).unwrap()).build();
     let (db, img) = open(&pe).unwrap();
     let function = Function::new(&db, ENTRY32);
-    let sig = signature(&db, img, function);
     let query = decompile(&db, img, function);
     let c = &query.value.text;
     let cases = [(7u32, 5u32), (7, 3), (7, 2), (7, 0), (u32::MAX, 0)];
@@ -100,7 +98,7 @@ fn x86_a_constant_divisor_over_a_junk_upper_word_still_traps() {
         seed.gp[1] = u64::from(dividend);
         seed.gp[2] = u64::from(upper);
         let original = run_pe_function(&pe, ENTRY32, 32, &seed);
-        let compiled = oracle3::physical::run_coff_signature(&coff, entry, 32, &seed, &sig.value);
+        let compiled = oracle3::run_coff(&coff, entry, 32, &seed);
         assert_eq!(
             original.is_err(),
             compiled.is_err(),

@@ -12,6 +12,8 @@ publish.workspace      = true
 # (отпечаток функции, проход по образу) — rdex K7 → SIG-1.
 [dependencies]
 vect-cas.workspace   = true
+# Пути и имена из чужих файлов (`recorded_path`).
+vect-perf = { workspace = true, features = ["measure"] }
 # Записи пакетов — JSONL в zstd: чистый Rust (zstd — C), уже в графе.
 ruzstd     = { version = "0.9.1", default-features = false, features = ["std"] }
 serde.workspace      = true

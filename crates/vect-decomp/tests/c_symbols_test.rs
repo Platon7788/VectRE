@@ -73,9 +73,12 @@ fn every_name_with_an_address_has_a_span_over_exactly_its_bytes() {
     assert_eq!(
         got,
         vec![
-            ("Foo::bar", Symbol::Function(ENTRY)),
-            ("TArray<int>::Add", Symbol::Function(CALLEE)),
-            ("KERNEL32!CreateFileW", Symbol::Import(SLOT)),
+            // The declarations, then the function.
+            ("TArray_int_Add", Symbol::Function(CALLEE)),
+            ("KERNEL32_CreateFileW", Symbol::Import(SLOT)),
+            ("Foo_bar", Symbol::Function(ENTRY)),
+            ("TArray_int_Add", Symbol::Function(CALLEE)),
+            ("KERNEL32_CreateFileW", Symbol::Import(SLOT)),
         ],
         "{}",
         d.text
@@ -90,9 +93,9 @@ fn no_symbol_span_past_the_print_cap() {
     assert!(d.symbols.len() < full.symbols.len(), "{}", d.text);
     for s in &d.symbols {
         let want = match s.symbol {
-            Symbol::Function(ENTRY) => "Foo::bar",
-            Symbol::Function(_) => "TArray<int>::Add",
-            Symbol::Import(_) => "KERNEL32!CreateFileW",
+            Symbol::Function(ENTRY) => "Foo_bar",
+            Symbol::Function(_) => "TArray_int_Add",
+            Symbol::Import(_) => "KERNEL32_CreateFileW",
         };
         assert_eq!(text_of(&d, s.line, s.col_start, s.col_end), want);
     }
@@ -172,4 +175,26 @@ fn an_unread_call_result_prints_the_call_as_a_statement() {
     let d = printed(&h, None);
     assert!(!d.text.contains("v7"), "{}", d.text);
     assert!(d.text.contains("v9 = "), "{}", d.text);
+}
+
+/// C2: a name is printed as a C identifier — `Foo::bar` as `Foo_bar`, with
+/// the readable name in a comment over its declaration; a keyword, a name
+/// starting with a digit or one shaped like the printer's own (`v3`) gets a
+/// mark of its own.
+#[test]
+fn every_name_prints_as_a_c_identifier() {
+    use vect_decomp::c_function_name;
+    assert_eq!(c_function_name("Foo::bar").as_deref(), Some("Foo_bar"));
+    assert_eq!(c_function_name("TArray<int>::Add").as_deref(), Some("TArray_int_Add"));
+    assert_eq!(c_function_name("Foo::~Foo").as_deref(), Some("Foo_dtor_Foo"));
+    assert_eq!(c_function_name("int").as_deref(), Some("int_"));
+    assert_eq!(c_function_name("v3").as_deref(), Some("v3_"));
+    assert_eq!(c_function_name("??0FString@@QAE@PB_W@Z").as_deref(), Some("f_0FString_QAE_PB_W_Z"));
+    assert_eq!(c_function_name("plain_name").as_deref(), Some("plain_name"));
+    assert_eq!(c_function_name("::"), None);
+
+    let d = printed(&func(1), None);
+    assert!(d.text.contains("/* Foo::bar */\n"), "{}", d.text);
+    assert!(d.text.contains("/* TArray<int>::Add */\n"), "{}", d.text);
+    assert!(!d.text.contains("::Add("), "{}", d.text);
 }

@@ -209,45 +209,57 @@ fn named_bytes(abi: &Abi, slot: Varnode) -> u64 {
 /// ([`demanded_bytes`]). Any other slice is a real read of its own bytes
 /// (`mov eax, ecx`: `SubPiece(rcx#0, 0)` reads bytes 0..4).
 struct Carry {
-    /// By value index: every use is input 0 (`hi`) of a slot-assembling
-    /// `Piece`.
+    /// By value index: every use keeps the value where it was in the slot —
+    /// input 0 (`hi`) of a slot-assembling `Piece`, or input 1 of the inner
+    /// `Piece` of a write to `ah`.
     edge_only: Vec<bool>,
+    /// By value index: every use is input 1 (`lo`) of a slot-assembling
+    /// `Piece`: a write to `ah` is `Piece(upper, Piece(ah, al))`.
+    low_only: Vec<bool>,
 }
 
 impl Carry {
     fn of(ssa: &SsaFunc) -> Carry {
-        let mut edge_only = vec![true; ssa.values.len()];
-        for b in &ssa.blocks {
-            for phi in &b.phis {
-                for &(_, a) in &phi.args {
-                    if let Some(e) = edge_only.get_mut(a.index()) {
-                        *e = false;
-                    }
-                }
-            }
-            for op in &b.ops {
-                let slot_piece = assembles_slot(ssa, op);
-                for (i, input) in op.inputs.iter().enumerate() {
-                    if let Operand::Value(v) = *input
-                        && !(slot_piece && i == 0)
-                        && let Some(e) = edge_only.get_mut(v.index())
-                    {
-                        *e = false;
-                    }
+        let mut carry = Carry {
+            edge_only: vec![true; ssa.values.len()],
+            low_only: vec![true; ssa.values.len()],
+        };
+        let ops = || ssa.blocks.iter().flat_map(|b| &b.ops);
+        for &(_, a) in ssa.blocks.iter().flat_map(|b| &b.phis).flat_map(|phi| &phi.args) {
+            carry.edge_only[a.index()] = false;
+            carry.low_only[a.index()] = false;
+        }
+        for op in ops() {
+            let slot_piece = assembles_slot(ssa, op);
+            for (i, input) in op.inputs.iter().enumerate() {
+                if let Operand::Value(v) = input {
+                    carry.low_only[v.index()] &= slot_piece && i == 1;
                 }
             }
         }
-        Carry { edge_only }
+        for op in ops() {
+            let kept = match (assembles_slot(ssa, op), carry.transparent_piece(ssa, op)) {
+                (true, _) => Some(0),
+                (false, true) => Some(1),
+                (false, false) => None,
+            };
+            for (i, input) in op.inputs.iter().enumerate() {
+                if let Operand::Value(v) = input {
+                    carry.edge_only[v.index()] &= kept == Some(i);
+                }
+            }
+        }
+        carry
+    }
+
+    fn transparent_piece(&self, ssa: &SsaFunc, op: &SsaOp) -> bool {
+        op.code == OpCode::Piece
+            && (assembles_slot(ssa, op) || op.output.is_some_and(|o| self.low_only[o.index()]))
     }
 
     fn transparent(&self, ssa: &SsaFunc, op: &SsaOp) -> bool {
-        match op.code {
-            OpCode::Piece => assembles_slot(ssa, op),
-            OpCode::SubPiece => {
-                op.output.is_some_and(|o| self.edge_only.get(o.index()).copied().unwrap_or(false))
-            }
-            _ => false,
-        }
+        self.transparent_piece(ssa, op)
+            || (op.code == OpCode::SubPiece && op.output.is_some_and(|o| self.edge_only[o.index()]))
     }
 }
 

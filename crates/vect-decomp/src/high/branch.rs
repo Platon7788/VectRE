@@ -155,36 +155,15 @@ impl Builder<'_> {
             &frame_places,
             self.escape_floor,
         );
-        self.tail_arg_stores.extend(folded);
+        self.silent_stores.extend(folded);
+        self.type_call(op.addr, Some(&sig), &places);
         Some(Stmt::Call { target: call, args, ret: None, addr: op.addr })
     }
 
     /// Whether the value at `place` before op `oi` is known: a reaching
     /// definition, or the function's own parameter passed on untouched.
     fn resolves(&mut self, bi: usize, oi: usize, place: ArgPlace) -> bool {
-        args::operand_at_place(
-            self.ssa,
-            self.frame,
-            self.abi,
-            bi,
-            oi,
-            place,
-            &self.sites,
-            &mut self.meter,
-        )
-        .is_some()
-            || args::merged_at_place(
-                self.ssa,
-                self.frame,
-                self.abi,
-                bi,
-                oi,
-                place,
-                &self.sites,
-                &mut self.meter,
-            )
-            .is_some()
-            || self.passed_on_param(bi, oi, place).is_some()
+        self.placed(bi, oi, place) || self.passed_on_param(bi, oi, place).is_some()
     }
 
     /// The integer argument registers the function writes before the jump

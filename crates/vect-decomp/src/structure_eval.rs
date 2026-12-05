@@ -7,7 +7,8 @@
 //! невзятом преемнике: исполняется выбранная ветка, write-through — как High.
 //! `Region::JumpInd` (и `Region::Return`): цель = `start` преемника текущего
 //! High-блока — переход, как [`crate::eval_high`]; иначе `Stop::Left`.
-//! `Switch.dispatch` — Assigns таблицы до руки (не терминатор); в C их нет.
+//! `Switch.dispatch` — Assigns таблицы до руки (не терминатор); в C —
+//! только нужные рукам.
 
 use vect_ir::BlockId;
 use vect_vir_interp::{InterpError, Machine, Stop};
@@ -449,7 +450,7 @@ impl Walker<'_, '_> {
         // *bodies* into the matched arm.
         if let Some((_, body)) = cases.iter().find(|(arm, _)| arm_hit(arm, v, size, signed)) {
             // High: table-block Assigns (lea rcx=ImageBase) then BranchInd
-            // dest. Print ignores `dispatch` so C does not load the PE table;
+            // dest. Print keeps only what arms read, so C loads no PE table;
             // eval runs those Assigns, then the structured arm — the arm C
             // prints (RV-H H1c: before, eval followed the table's own jump
             // as High and never ran table arms). An arm the builder could

@@ -13,6 +13,8 @@ publish.workspace      = true
 redb.workspace      = true
 # RGN-1: папка дампа — образец-каталог: распознать и посчитать её ключ.
 vect-image.workspace = true
+# Пути и имена из чужих файлов (`recorded_path`).
+vect-perf = { workspace = true, features = ["measure"] }
 sha2.workspace      = true
 thiserror.workspace = true
 serde.workspace      = true

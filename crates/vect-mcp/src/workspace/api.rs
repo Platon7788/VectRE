@@ -44,7 +44,7 @@ impl Workspace {
         let by_name = open
             .file_stem()
             .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(asked.trim()));
-        if by_name || (!vect_project::is_share_or_device(as_path) && paths_eq(&open, as_path)) {
+        if by_name || paths_eq(&open, as_path) {
             return Ok(open);
         }
         Err(ProjectFailure::Gui(format!(

@@ -1,40 +1,51 @@
 //! Statements and regions of the printed C: the header, the locals, the
 //! region tree, its leaves and labels.
+use super::convention::Convention;
 use super::*;
 
 pub(super) fn emit_header(p: &mut Printer, high: &HighFunc, sig: &Signature, addr: u64) {
+    p.name_comment(Symbol::Function(addr));
+    emit_prototype(p, high, sig, addr);
+    p.write(" {\n");
+    convention::entry_params(p, high, sig);
+    fp::float_param_bits(p, sig);
+}
+
+/// `T name(params)`, as the function is defined.
+pub(super) fn emit_prototype(p: &mut Printer, high: &HighFunc, sig: &Signature, addr: u64) {
     let ret_ty = control::return_type(sig, &p.abi);
     p.ret_ty = sig.ret.map(|_| ret_ty.clone());
-    p.write(&ret_ty);
-    p.write(" ");
+    p.write(&format!("{ret_ty} {}", p.own_convention.keyword()));
     let name = p.func_name(addr);
     p.write_symbol(&name, Symbol::Function(addr));
     p.write("(");
-    for (i, param) in sig.params.iter().enumerate() {
-        if i > 0 {
+    let mut first = true;
+    let own = p.own_convention;
+    for param in sig.params.iter().filter(|q| !convention::is_entry(own, q)) {
+        if !std::mem::take(&mut first) {
             p.write(", ");
-        }
-        let ty = if let Some(&sid) = p.param_ty.get(&param.index) {
-            struct_ptr_ty(p, sid)
-        } else {
-            match high.vars.iter().find(|v| match v.origin {
-                VarOrigin::Param { index } => index == param.index,
-                _ => false,
-            }) {
-                Some(v) => c_type(v.hint, &p.abi),
-                None => c_type(TypeHint::Unknown { size: param.size }, &p.abi),
+            if param.index == 1 && own == Convention::Thiscall {
+                p.write("uint32_t edx, ");
             }
-        };
+        }
         if fp::float_param(p, param) {
-            p.write(&format!("double a{}_f", param.index));
+            let ty = if param.size == 4 { "float" } else { "double" };
+            p.write(&format!("{ty} {}", fp::header_name(p, param)));
             continue;
         }
-        p.write(&ty);
-        p.write(" ");
-        p.write(&format!("a{}", param.index));
+        let ty = param_type(p, high, param);
+        p.write(&format!("{ty} a{}", param.index));
     }
-    p.write(") {\n");
-    fp::float_param_bits(p, sig);
+    p.write(")");
+}
+
+pub(super) fn param_type(p: &Printer, high: &HighFunc, param: &crate::signature::Param) -> String {
+    if let Some(&sid) = p.param_ty.get(&param.index) {
+        return struct_ptr_ty(p, sid);
+    }
+    let own = VarOrigin::Param { index: param.index };
+    let var = high.vars.iter().find(|v| v.origin == own);
+    c_type(var.map_or(TypeHint::Unknown { size: param.size }, |v| v.hint), &p.abi)
 }
 
 pub(super) fn emit_locals(p: &mut Printer, high: &HighFunc) {
@@ -52,7 +63,10 @@ pub(super) fn emit_locals(p: &mut Printer, high: &HighFunc) {
             continue;
         }
         p.write("    ");
-        p.write(&c_type(v.hint, &p.abi));
+        match fp::type_of(p, &name) {
+            Some(ty) => p.write(ty),
+            None => p.write(&c_type(v.hint, &p.abi)),
+        }
         p.write(" ");
         p.write(&name);
         environment::initialize(p, v);
@@ -93,11 +107,8 @@ pub(super) fn emit_region(
             p.indent(indent);
             let line = p.line;
             let col_start = p.col;
-            p.write(if invert { "if (!" } else { "if " });
-            emit_paren(p, high, cond);
-            if invert {
-                p.write(")");
-            }
+            p.write("if ");
+            emit_condition(p, high, cond, invert);
             p.push_span(line, col_start, Vec::new(), Some(cond));
             p.write(" {\n");
             emit_region(p, high, st, then, indent + 1);
@@ -109,6 +120,8 @@ pub(super) fn emit_region(
             }
             p.write("}\n");
         }
+        Region::While { cond, body } | Region::DoWhile { cond, body }
+            if loops::emit(p, high, st, cond, body, indent) => {}
         Region::While { cond, body } => {
             p.indent(indent);
             let line = p.line;
@@ -156,7 +169,7 @@ pub(super) fn emit_region(
         }
         Region::Switch { val, ref cases, default, dispatch } => {
             if let Some(d) = dispatch {
-                emit_dispatch_copies(p, high, d, indent);
+                dispatch::emit(p, high, d, val, indent);
             }
             emit_switch(p, high, st, val, cases, default, indent);
         }
@@ -292,8 +305,15 @@ pub(super) fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: 
                     p.write("\n");
                     continue;
                 }
-                if !try_emit_typed_mem(p, high, *addr, *size, false) {
-                    if let Some(offset) = frame_slot(high, *addr, *class, &p.abi) {
+                let slot = frame_slot(high, *addr, *class, &p.abi);
+                let floats = match slot {
+                    Some(offset) => p.floats.contains_key(&slot_c_name(offset)),
+                    None => fp::is_value(p, high, *val, *size),
+                };
+                if slot.is_none() && floats {
+                    fp::memory(p, high, *addr, *size, false);
+                } else if !try_emit_typed_mem(p, high, *addr, *size, Access::INTEGER_WRITE) {
+                    if let Some(offset) = slot {
                         p.write(&slot_c_name(offset));
                     } else if !data_names::emit_cell(p, high, *addr, *size) {
                         p.write("*(");
@@ -303,7 +323,11 @@ pub(super) fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: 
                     }
                 }
                 p.write(" = ");
-                emit_top(p, high, *val);
+                if floats {
+                    fp::emit_moved(p, high, *val, *size);
+                } else {
+                    emit_top(p, high, *val);
+                }
                 p.write(";");
                 p.push_span(line, col_start, vec![*addr_insn], Some(*val));
                 p.write("\n");
@@ -312,65 +336,17 @@ pub(super) fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: 
                 p.indent(indent);
                 let line = p.line;
                 let col_start = p.col;
-                let printed_ret = ret.filter(|v| !p.unread_rets.contains(v));
-                if let Some(v) = printed_ret {
+                let ret = ret.filter(|v| !p.unread_rets.contains(v));
+                if let Some(v) = ret {
                     p.write(&var_c_name(&high.vars[v.index()]));
                     p.write(" = ");
                 }
-                let tail = matches!(target, CallTarget::Tail(_) | CallTarget::TailInd(_));
+                let tail = target.is_tail();
                 if tail && p.ret_ty.is_some() {
                     p.write("return ");
                 }
-                match target {
-                    CallTarget::Direct(a) | CallTarget::Tail(a) => {
-                        let name = p.func_name(*a);
-                        p.write_symbol(&name, Symbol::Function(*a));
-                    }
-                    // Косвенный вызов (IAT, виртуальный, указатель на функцию)
-                    // — обычный оператор листа (DEC-4): приведение целиком в
-                    // скобках, иначе C вызвал бы само число и привёл результат.
-                    CallTarget::Indirect(e) | CallTarget::TailInd(e) => {
-                        if let Some((slot, name)) = p.import_name(high, *e) {
-                            p.write_symbol(name, Symbol::Import(slot));
-                        } else {
-                            // The pointer's return type is the value the
-                            // call yields here: the assigned variable, the
-                            // function's own result for a tail call, else
-                            // nothing.
-                            let fty = match printed_ret {
-                                Some(v) => c_type(high.vars[v.index()].hint, &p.abi),
-                                None if tail => p.ret_ty.clone().unwrap_or_else(|| "void".into()),
-                                None => "void".into(),
-                            };
-                            p.write(&format!("(({fty} (*)())("));
-                            emit_expr(p, high, *e);
-                            p.write("))");
-                        }
-                    }
-                }
-                p.write("(");
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        p.write(", ");
-                    }
-                    p.call_arg = true;
-                    emit_top(p, high, *a);
-                    p.call_arg = false;
-                    // Адрес локала уходит в вызов: по пометке проверка
-                    // считает байты `[d, верх)` массива определёнными после
-                    // вызова (`c_check::parse::frame_memory`, CS-0).
-                    if stack_address(high, *a, &p.abi).is_some() {
-                        let note =
-                            match high.callee_writes.iter().find(|w| (w.0, w.1) == (*addr, i)) {
-                                Some(&(.., n)) => {
-                                    format!(" {}{n} bytes */", crate::c_check::WRITTEN_BY_CALLEE)
-                                }
-                                None => " /* may be written by callee */".to_owned(),
-                            };
-                        p.write(&note);
-                    }
-                }
-                p.write(");");
+                callees::emit(p, high, callees::Call { target, args, ret, addr: *addr });
+                p.write(";");
                 if tail && p.ret_ty.is_none() {
                     p.write(" return;");
                 }
@@ -378,32 +354,6 @@ pub(super) fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: 
                 p.write("\n");
             }
             Stmt::Branch { .. } | Stmt::Return { .. } | Stmt::JumpInd { .. } => {}
-        }
-    }
-}
-
-/// Блок таблицы `switch` сам не печатается (адрес таблицы образа — не C).
-/// Копии выхода из SSA в нём (вход φ рук — значение, определённое здесь)
-/// печатаются перед `switch` вместе с присваиваниями блока, которые эти
-/// копии читают: блок исполняется ровно перед рукой.
-pub(super) fn emit_dispatch_copies(p: &mut Printer, high: &HighFunc, d: BlockId, indent: u32) {
-    let Some(block) = high.block(d) else { return };
-    let mut needed: HashSet<VarId> = HashSet::new();
-    let mut keep = vec![false; block.stmts.len()];
-    for (i, s) in block.stmts.iter().enumerate().rev() {
-        let Stmt::Assign { dst, src, .. } = s else { continue };
-        let copy = matches!(high.expr(*src), ExprKind::Var(_));
-        if !copy && !needed.contains(dst) {
-            continue;
-        }
-        keep[i] = true;
-        let mut used = HashSet::new();
-        mark_expr_print_vars(high, *src, &p.abi, &mut used);
-        needed.extend(used);
-    }
-    for (i, s) in block.stmts.iter().enumerate() {
-        if let (true, Stmt::Assign { dst, src, addr }) = (keep[i], s) {
-            emit_assign(p, high, *dst, *src, *addr, indent);
         }
     }
 }
@@ -428,16 +378,20 @@ pub(super) fn emit_assign(
         }
         return;
     }
-    p.last_src.insert(dst, src);
     p.indent(indent);
     let line = p.line;
     let col_start = p.col;
-    p.write(&var_c_name(var));
-    p.write(" = ");
-    emit_top(p, high, src);
+    let start = p.mark();
+    // An instruction without a result is an assignment in High alone.
+    if !matches!(high.expr(src), ExprKind::Op { code: OpCode::Intrinsic(_), size: 0, .. }) {
+        p.write(&var_c_name(var));
+        p.write(" = ");
+    }
+    fp::emit_assigned(p, high, &var_c_name(var), src);
     p.write(";");
     p.push_span(line, col_start, vec![addr], Some(src));
     p.write("\n");
+    p.last_assign = Some((dst, start, p.text.len()));
 }
 
 /// Условие цикла в скобках: ненулевая константа — `(1)`. Бесконечный
@@ -448,6 +402,48 @@ pub(super) fn emit_loop_cond(p: &mut Printer, high: &HighFunc, cond: ExprId) {
     match high.expr(cond) {
         ExprKind::Const { value, size } if const_in_width(*value, *size) != 0 => p.write("(1)"),
         _ => emit_paren(p, high, cond),
+    }
+}
+
+/// The opposite of a comparison: `a >= b` for `a < b`.
+pub(super) fn emit_opposite(p: &mut Printer, high: &HighFunc, id: ExprId) -> bool {
+    if fp::emit_truth(p, high, id, true) {
+        return true;
+    }
+    let ExprKind::Op { code, args, size } = high.expr(id) else { return false };
+    let sign = match code {
+        OpCode::IntEqual => "!=",
+        OpCode::IntNotEqual => "==",
+        OpCode::IntLess | OpCode::IntSLess => ">=",
+        OpCode::IntLessEqual | OpCode::IntSLessEqual => ">",
+        _ => return false,
+    };
+    if semantic::needs_boundary(high, *code, args, *size) {
+        return false;
+    }
+    emit_bin(p, high, sign, args, *size, false, is_signed_code(*code));
+    true
+}
+
+/// A condition, or its opposite, in parentheses. Two negations are none.
+pub(super) fn emit_condition(p: &mut Printer, high: &HighFunc, cond: ExprId, opposite: bool) {
+    if let ExprKind::Op { code: OpCode::BoolNot, args, .. } = high.expr(cond)
+        && opposite
+    {
+        return emit_paren(p, high, args[0]);
+    }
+    if !opposite {
+        return emit_paren(p, high, cond);
+    }
+    let m = p.mark();
+    if !emit_opposite(p, high, cond) {
+        p.write("!");
+        emit_paren(p, high, cond);
+        p.last_out.1 = Shape::Other;
+    }
+    if p.last_out.1 != Shape::Paren {
+        p.insert_at(m, "(");
+        p.write(")");
     }
 }
 

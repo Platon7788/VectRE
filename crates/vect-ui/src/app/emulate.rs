@@ -1,0 +1,377 @@
+//! A single explicit guest call, on the immutable PE the user has open.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+use egui_modal::Modal;
+use rdex::facts::{BudgetResource, ProbeEnding, probe_from_flag};
+use vect_image::Image;
+use vect_image::emulate::{
+    Convention, MAX_ARGUMENTS, MAX_STEPS, Outcome, Refusal, Request, parse_argument, run_image,
+};
+
+use super::App;
+use crate::i18n::{Key, Locale};
+
+#[cfg(test)]
+mod tests;
+
+const MODAL: &str = "vect_emulate_function";
+const MAX_INPUT_BYTES: usize = 132 * 1024;
+
+#[derive(Clone)]
+struct Target {
+    id: u64,
+    entry: u64,
+    image: Arc<Image>,
+}
+
+struct Dialog {
+    target: Target,
+    abi: Convention,
+    steps: u64,
+    arguments: String,
+    invalid: Option<String>,
+    result: Option<Completion>,
+}
+
+enum Completion {
+    Answer(Result<Outcome, Refusal>),
+    WorkerFailed,
+}
+
+struct Job {
+    target: Target,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<Result<Outcome, Refusal>>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Emulation {
+    dialog: Option<Dialog>,
+    inflight: Option<Job>,
+}
+
+impl App {
+    fn emulation_image(&self, image_id: u64, entry: u64) -> Option<&Arc<Image>> {
+        let tab = self.view.images().iter().find(|tab| tab.image_id == image_id)?;
+        if tab.kind != vect_project::ImageKind::Pe {
+            return None;
+        }
+        let image = self.slot_images.get(&image_id)?;
+        if image.is_region() || image.pe().is_none() || !image.is_executable(entry) {
+            return None;
+        }
+        Some(image)
+    }
+
+    pub(super) fn can_open_emulation(&self, image_id: u64, entry: u64) -> bool {
+        self.emulation.inflight.is_none() && self.emulation_image(image_id, entry).is_some()
+    }
+
+    pub(crate) fn open_emulation(&mut self, image_id: u64, entry: u64) -> bool {
+        if self.emulation.inflight.is_some() {
+            return false;
+        }
+        let Some(image) = self.emulation_image(image_id, entry).cloned() else { return false };
+        let abi = if image.bits() == 64 { Convention::Win64 } else { Convention::Cdecl };
+        self.emulation.dialog = Some(Dialog {
+            target: Target { id: image_id, entry, image },
+            abi,
+            steps: MAX_STEPS,
+            arguments: String::new(),
+            invalid: None,
+            result: None,
+        });
+        true
+    }
+
+    pub(super) fn show_emulation(&mut self, ctx: &egui::Context) {
+        if let Some(dialog) = &self.emulation.dialog {
+            let target = &dialog.target;
+            if !self
+                .emulation_image(target.id, target.entry)
+                .is_some_and(|image| Arc::ptr_eq(image, &target.image))
+            {
+                self.emulation.close_dialog();
+            }
+        }
+        self.emulation.poll();
+        let loc = self.locale();
+        self.emulation.show(ctx, loc);
+    }
+}
+
+impl Emulation {
+    pub(super) fn close_dialog(&mut self) {
+        self.dialog = None;
+        self.request_cancel();
+    }
+
+    pub(super) fn forget_image(&mut self, id: u64) {
+        if self.dialog.as_ref().is_some_and(|dialog| dialog.target.id == id) {
+            self.close_dialog();
+        }
+    }
+
+    fn request_cancel(&self) {
+        if let Some(job) = &self.inflight {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn poll(&mut self) {
+        let Some(job) = &self.inflight else { return };
+        let completion = match job.rx.try_recv() {
+            Ok(answer) => Completion::Answer(answer),
+            Err(TryRecvError::Disconnected) => Completion::WorkerFailed,
+            Err(TryRecvError::Empty) => return,
+        };
+        if let Some(dialog) = &mut self.dialog
+            && dialog.target.id == job.target.id
+            && dialog.target.entry == job.target.entry
+            && Arc::ptr_eq(&dialog.target.image, &job.target.image)
+        {
+            dialog.result = Some(completion);
+        }
+        self.inflight = None;
+    }
+
+    fn start(&mut self, ctx: &egui::Context, loc: Locale) {
+        if self.inflight.is_some() {
+            return;
+        }
+        let Some(dialog) = self.dialog.as_mut().filter(|dialog| dialog.result.is_none()) else {
+            return;
+        };
+        let request = match dialog.request(loc) {
+            Ok(request) => request,
+            Err(message) => {
+                dialog.invalid = Some(message);
+                return;
+            }
+        };
+        let target = dialog.target.clone();
+        let image = Arc::clone(&target.image);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let probe = probe_from_flag(Arc::clone(&cancel));
+        let (tx, rx) = mpsc::channel();
+        let repaint = ctx.clone();
+        match std::thread::Builder::new().name("vectre-emulate".into()).spawn(move || {
+            let answer = run_image(&image, request, Some(probe));
+            let _ = tx.send(answer);
+            repaint.request_repaint();
+        }) {
+            Ok(_) => self.inflight = Some(Job { target, cancel, rx }),
+            Err(_) => dialog.result = Some(Completion::WorkerFailed),
+        }
+    }
+
+    fn show(&mut self, ctx: &egui::Context, loc: Locale) {
+        let Some(dialog) = &mut self.dialog else { return };
+        let running = self.inflight.is_some();
+        let cancelling =
+            self.inflight.as_ref().is_some_and(|job| job.cancel.load(Ordering::Relaxed));
+        let mut open = true;
+        let mut run = false;
+        let mut cancel = false;
+        let mut close = false;
+        let _ = Modal::new(MODAL)
+            .theme(crate::theme::modal_theme())
+            .title(loc.t(Key::EmulateTitle))
+            .width(510.0)
+            .close_button(!running)
+            .open(&mut open)
+            .show(ctx, |ui, _| {
+                ui.monospace(
+                    loc.t(Key::EmulateSource)
+                        .replace("{address}", &format!("{:#x}", dialog.target.entry)),
+                );
+                ui.label(loc.t(Key::EmulateHelp));
+                ui.separator();
+                if let Some(result) = &dialog.result {
+                    show_result(ui, loc, result);
+                } else if running {
+                    ui.label(loc.t(if cancelling {
+                        Key::EmulateCancelling
+                    } else {
+                        Key::EmulateRunning
+                    }));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                } else {
+                    dialog.form(ui, loc);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if running {
+                        cancel = ui
+                            .add_enabled(!cancelling, egui::Button::new(loc.t(Key::EmulateCancel)))
+                            .clicked();
+                    } else {
+                        if dialog.result.is_none() {
+                            run = ui.button(loc.t(Key::EmulateRun)).clicked();
+                        }
+                        close = ui.button(loc.t(Key::EmulateClose)).clicked();
+                    }
+                });
+            });
+        if running && (cancel || !open) {
+            self.request_cancel();
+        } else if close || !open {
+            self.close_dialog();
+        } else if run {
+            self.start(ctx, loc);
+        }
+    }
+}
+
+impl Dialog {
+    fn argument_widget_id(&self) -> egui::Id {
+        egui::Id::unique(("vect-emulate-arguments", self.target.id, self.target.entry))
+    }
+
+    fn request(&self, loc: Locale) -> Result<Request, String> {
+        if self.arguments.len() > MAX_INPUT_BYTES {
+            return Err(loc.t(Key::EmulateInputSize).into());
+        }
+        let lines = self.arguments.lines().map(str::trim_start).filter(|line| !line.is_empty());
+        let mut args = Vec::new();
+        for (i, line) in lines.enumerate() {
+            if i == MAX_ARGUMENTS {
+                return Err(loc.t(Key::EmulateArgCount).into());
+            }
+            args.push(parse_argument(line).map_err(|_| {
+                loc.t(Key::EmulateBadArgument).replace("{n}", &(i + 1).to_string())
+            })?);
+        }
+        let request =
+            Request { entry: self.target.entry, abi: Some(self.abi), args, steps: self.steps };
+        request.validate().map_err(|why| why.to_string())?;
+        Ok(request)
+    }
+
+    fn form(&mut self, ui: &mut egui::Ui, loc: Locale) {
+        ui.horizontal(|ui| {
+            ui.label(loc.t(Key::EmulateAbi));
+            let choices = if self.target.image.bits() == 64 {
+                &[(Convention::Win64, "Win64")][..]
+            } else {
+                &[
+                    (Convention::Cdecl, "cdecl"),
+                    (Convention::Stdcall, "stdcall"),
+                    (Convention::Fastcall, "fastcall"),
+                    (Convention::Thiscall, "thiscall"),
+                ][..]
+            };
+            for &(abi, label) in choices {
+                if ui.radio_value(&mut self.abi, abi, label).changed() {
+                    self.invalid = None;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(loc.t(Key::EmulateSteps));
+            if ui.add(egui::DragValue::new(&mut self.steps).range(1..=MAX_STEPS)).changed() {
+                self.invalid = None;
+            }
+        });
+        ui.label(loc.t(Key::EmulateArgs));
+        let input_id = self.argument_widget_id();
+        if ui
+            .add(
+                egui::TextEdit::multiline(&mut self.arguments)
+                    .id(input_id)
+                    .code_editor()
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY)
+                    // Keep one overflow character so pasting an oversized input
+                    // cannot silently change it into a different argument.
+                    .char_limit(MAX_INPUT_BYTES + 1)
+                    .hint_text(loc.t(Key::EmulateArgsHelp)),
+            )
+            .changed()
+        {
+            self.invalid = None;
+        }
+        if let Some(why) = &self.invalid {
+            ui.colored_label(crate::theme::warn(), why);
+        }
+    }
+}
+
+fn show_result(ui: &mut egui::Ui, loc: Locale, result: &Completion) {
+    match result {
+        Completion::Answer(Ok(Outcome::Returned { register, value, steps, buffers })) => {
+            ui.strong(loc.t(Key::EmulateReturned));
+            ui.monospace(format!("{register} = {value:#x}"));
+            instructions(ui, loc, *steps);
+            if !buffers.is_empty() {
+                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                    for buffer in buffers {
+                        ui.label(
+                            loc.t(Key::EmulateBuffer)
+                                .replace("{n}", &buffer.argument.to_string())
+                                .replace("{shown}", &buffer.bytes.len().to_string())
+                                .replace("{len}", &buffer.len.to_string()),
+                        );
+                        let mut hex = String::new();
+                        for byte in &buffer.bytes {
+                            let _ = write!(hex, "{byte:02x} ");
+                        }
+                        ui.monospace(hex.trim_end());
+                    }
+                });
+            }
+        }
+        Completion::Answer(Ok(Outcome::Stopped { ending, steps })) => {
+            ui.strong(loc.t(Key::EmulateStopped));
+            match ending {
+                ProbeEnding::BudgetExhausted { at, resource, limit, spent, .. } => {
+                    ui.label(loc.t(match resource {
+                        BudgetResource::Instructions => Key::EmulateStepLimit,
+                        BudgetResource::WallTime => Key::EmulateWallLimit,
+                        BudgetResource::Calls => Key::EmulateCallLimit,
+                        BudgetResource::HostMemory => Key::EmulateMemoryLimit,
+                    }));
+                    ui.monospace(format!("{at:#x} · {spent}/{limit} {}", resource.unit()));
+                }
+                other => {
+                    ui.label(loc.t(match other {
+                        ProbeEnding::StepLimit { .. } => Key::EmulateStepLimit,
+                        ProbeEnding::GuestException { .. } | ProbeEnding::FastFail { .. } => {
+                            Key::EmulateGuestException
+                        }
+                        ProbeEnding::UnmappedAccess { .. } => Key::EmulateUnmapped,
+                        ProbeEnding::UnsupportedInstruction { .. } => Key::EmulateUnsupported,
+                        ProbeEnding::StoppedAtUnmodelledImport { .. }
+                        | ProbeEnding::StoppedAtUnboundSlot { .. } => Key::EmulateImport,
+                        _ => Key::EmulateOtherStop,
+                    }));
+                }
+            }
+            instructions(ui, loc, *steps);
+        }
+        Completion::Answer(Err(Refusal::Cancelled)) => {
+            ui.strong(loc.t(Key::EmulateCancelled));
+        }
+        Completion::Answer(Err(why)) => {
+            ui.strong(loc.t(Key::EmulateRefused));
+            ui.label(why.to_string());
+        }
+        Completion::WorkerFailed => {
+            ui.strong(loc.t(Key::EmulateWorkerFailed));
+        }
+    }
+}
+
+fn instructions(ui: &mut egui::Ui, loc: Locale, count: u64) {
+    ui.label(loc.t(Key::EmulateExecuted).replace("{n}", &count.to_string()));
+}

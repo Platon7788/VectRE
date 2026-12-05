@@ -16,16 +16,9 @@ pub(super) const MAX_PRINT_DEPTH: u32 = 256;
 pub(super) const MAX_PRINT_NODES: u32 = 1 << 16;
 
 pub(super) fn emit_expr(p: &mut Printer, high: &HighFunc, id: ExprId) {
-    if p.expr_depth == 0 {
-        p.expr_nodes = 0;
-    }
-    p.expr_nodes = p.expr_nodes.saturating_add(1);
-    if p.expr_depth >= MAX_PRINT_DEPTH || p.expr_nodes > MAX_PRINT_NODES {
-        p.elide_expr();
-        p.last_out = UNKNOWN;
+    if !p.enter_expr() {
         return;
     }
-    p.expr_depth += 1;
     let depth = p.expr_depth;
     p.top_bare = std::mem::take(&mut p.bare_next);
     // Уровень, не записавший тип своего текста, — неизвестный тип (а не
@@ -43,11 +36,16 @@ pub(super) fn emit_stack_address(p: &mut Printer, k: i64) {
     p.write("(");
     p.write(tname(&p.abi, false, p.abi.ptr));
     p.write(")");
+    emit_object_address(p, k);
+    p.set_out(CTy::U(tw(&p.abi, p.abi.ptr)), Shape::Other);
+}
+
+/// The same as a pointer.
+pub(super) fn emit_object_address(p: &mut Printer, k: i64) {
     if !memory::emit_address(p, k) {
         p.write("&");
         p.write(&slot_c_name(k));
     }
-    p.set_out(CTy::U(tw(&p.abi, p.abi.ptr)), Shape::Other);
 }
 
 pub(super) fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
@@ -85,10 +83,13 @@ pub(super) fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
                 p.set_out(CTy::U(*size), Shape::Atom);
                 return;
             }
-            if !try_emit_typed_mem(p, high, *addr, *size, true) {
+            if !try_emit_typed_mem(p, high, *addr, *size, Access::INTEGER_READ) {
                 if let Some(offset) = frame_slot(high, *addr, *class, &p.abi) {
                     let name = p.frame.slot_name(offset);
-                    p.write(&name);
+                    let param = p.frame.params.get(&offset).copied();
+                    if !emit_struct_param(p, &name, param) && !fp::emit_name_bits(p, &name) {
+                        p.write(&name);
+                    }
                 } else if data_names::emit_cell(p, high, *addr, *size) {
                     p.set_out(CTy::U(tw(&p.abi, *size)), Shape::Atom);
                 } else {
@@ -100,7 +101,6 @@ pub(super) fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
                 }
             }
         }
-        ExprKind::Op { .. } if fp::emit_flag(p, high, id) => {}
         ExprKind::Op { code, args, size } => emit_op(p, high, *code, args, *size),
     }
 }
@@ -110,22 +110,8 @@ pub(super) fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
 #[inline(never)]
 fn emit_var(p: &mut Printer, high: &HighFunc, vid: VarId) {
     let name = var_c_name(&high.vars[vid.index()]);
-    // A parameter declared a struct pointer (or a local printed under its
-    // name, `param_copies`) outside a typed field access is its address as
-    // an integer: `a0 + 12` is bytes, never scaled by the struct's size.
-    // A whole call argument is handed over as is — no arithmetic to scale,
-    // and the callee's parameter is the same pointer-wide value
-    // (`luaL_error(a0, ..)` from `lstop`, not `(uint32_t)a0`).
-    let whole_arg = p.call_arg && p.top_bare;
-    let declared = match high.vars[vid.index()].origin {
-        VarOrigin::Param { index } => Some(index),
-        _ if p.elided_vars.contains(&vid) => p.param_alias.of(high, vid),
-        _ => None,
-    };
-    if !whole_arg && declared.is_some_and(|k| p.param_ty.contains_key(&k)) {
-        let ty = tname(&p.abi, false, p.abi.ptr);
-        p.write(&format!("({ty}){name}"));
-        p.set_out(CTy::U(tw(&p.abi, p.abi.ptr)), Shape::Other);
+    let declared = declared_param(p, high, vid);
+    if emit_struct_param(p, &name, declared) || fp::emit_name_bits(p, &name) {
         return;
     }
     p.write(&name);
@@ -154,7 +140,8 @@ pub(super) fn emit_wrapped(p: &mut Printer, high: &HighFunc, id: ExprId) {
 }
 
 pub(super) fn emit_op(p: &mut Printer, high: &HighFunc, code: OpCode, args: &[ExprId], size: u16) {
-    if !(matches!(code, OpCode::Piece | OpCode::SubPiece) && (1..=8).contains(&size)) {
+    let effect = matches!(code, OpCode::Intrinsic(_)) && size == 0;
+    if !(matches!(code, OpCode::Piece | OpCode::SubPiece) && (1..=8).contains(&size)) && !effect {
         semantic::representation_width(p, size);
     }
     // x86 DIV/IDIV divide EDX:EAX and trap (#DE) when the quotient does not
@@ -178,7 +165,7 @@ pub(super) fn emit_op(p: &mut Printer, high: &HighFunc, code: OpCode, args: &[Ex
         p.set_out(ty, Shape::Atom);
         return;
     }
-    if semantic::emit_helper(p, high, code, args) || fp::emit(p, high, code, args, size) {
+    if semantic::emit_helper(p, high, code, args) || fp::emit_bits(p, high, code, args, size) {
         return;
     }
     match code {
@@ -233,6 +220,7 @@ pub(super) fn emit_op(p: &mut Printer, high: &HighFunc, code: OpCode, args: &[Ex
             p.set_out(CTy::U(norm_pow2(size)), Shape::Other);
         }
         OpCode::Piece => emit_piece(p, high, args, size),
+        OpCode::BoolNot if args.first().is_some_and(|&a| emit_opposite(p, high, a)) => {}
         OpCode::BoolNot => {
             p.write("!");
             let m = p.mark();

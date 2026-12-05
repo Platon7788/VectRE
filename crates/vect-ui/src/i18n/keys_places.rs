@@ -148,6 +148,50 @@ macro_rules! place_keys {
     ),
     RegionOpenFolder => ("Открыть папку дампа", "Open the dump folder"),
     TabMenuRegionAnswer => ("База и разрядность…", "Base and bitness…"),
+    TabMenuModuleFiles => ("Искать файлы модулей и открыть заново", "Look for module files and reopen"),
+    TabMenuModuleFilesTip => (
+        "Код модулей, которых нет в дампе, читается из их файлов на этом компьютере. Где они, записано в дампе, поэтому без вашего выбора VectRE их не ищет.",
+        "Code of modules the dump does not hold is read from their files on this computer. The dump says where they are, so VectRE does not look for them unless you choose to.",
+    ),
+    /// Записанный путь образца не открывается без вопроса (`app/recorded.rs`).
+    RecordedPathTitle => ("Открыть образец по записанному пути?", "Open the sample at its recorded path?"),
+    RecordedPathBody => (
+        "Этот путь записан в файле, а не выбран вами: {why}. Если открыть его, Windows обратится туда и может передать ваши данные для входа. Укажите файл сами, если не уверены.",
+        "This path was recorded in a file, not chosen by you: {why}. Opening it makes Windows contact that place, and it may send your sign-in data. Locate the file yourself if you are not sure.",
+    ),
+    SampleMovedTitle => ("Файл образца не найден", "The sample's file was not found"),
+    SampleMovedBody => (
+        "По записанному пути файла нет: его переместили, переименовали или удалили. Укажите, где он теперь.",
+        "There is no file at the recorded path: it was moved, renamed or deleted. Show where it is now.",
+    ),
+    RecordedPathLeads => ("Ведёт в:", "Leads to:"),
+    RecordedPathText => ("Записанный путь:", "Recorded path:"),
+    /// Файл указан, но путь в проект не записан (`app/recorded.rs`).
+    RecordedPathNotSaved => (
+        "Путь указанного файла не записан в проект, и VectRE спросит снова: {err}",
+        "The path of the located file was not written into the project, so VectRE will ask again: {err}",
+    ),
+    RecordedPathStale => (
+        "Проект, о котором был вопрос, уже закрыт.",
+        "The project the question was about is closed.",
+    ),
+    ModuleFilesOtherDump => (
+        "Файл дампа изменился или ещё проверяется. Откройте его заново и выберите снова.",
+        "The dump's file changed or is still being checked. Open it again and choose again.",
+    ),
+    RecordedPathLocate => ("Указать файл…", "Locate the file…"),
+    RecordedPathOpen => ("Открыть этот путь", "Open this path"),
+    FreeNotAdded => (
+        "Образец не добавлен: его путь выбрали не вы, и {why}. Добавьте сам файл кнопкой или перетаскиванием. Путь: {path}",
+        "The sample was not added: you did not choose its path, and {why}. Add the file itself with the button or by dragging it. Path: {path}",
+    ),
+    PathRefusedShare => ("он ведёт в сеть", "it is on the network"),
+    PathRefusedDrive => ("его диск — не диск этого компьютера", "its drive is not a disk of this computer"),
+    PathRefusedDevice => ("это устройство, а не файл", "it is a device, not a file"),
+    PathRefusedNotAbsolute => ("это не полный путь с буквой диска", "it is not a full path with a drive letter"),
+    PathRefusedLink => ("ссылку или папку на нём не проверить", "a link or folder on its way cannot be checked"),
+    PathRefusedMissing => ("файла по нему нет", "there is no file at it"),
+    PathRefusedSpelling => ("он записан не как обычный путь файла", "it is not written as a plain file path"),
     SurfaceSample => ("Образец", "Sample"),
             $($($more)*)?
         }

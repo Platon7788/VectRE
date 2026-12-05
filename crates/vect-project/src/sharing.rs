@@ -1,5 +1,7 @@
 //! Общий `.vectre` между процессами: заявка ожидания и терпеливое открытие.
 
+use vect_perf::recorded_path::{open_own, read_own_text};
+
 use super::*;
 
 /// Сколько заявка ожидания ([`WaitNotice`]) считается живой без
@@ -51,13 +53,25 @@ impl WaitNotice {
     pub fn refresh(&self) {
         // Не записалась (каталог только на чтение) — просто нет честности,
         // не ошибка ожидания.
-        let _ = std::fs::write(&self.path, &self.token);
+        let _ = self.write();
+    }
+}
+
+impl WaitNotice {
+    /// Имя заявки рядом с проектом мог занять тот, кто прислал его папку.
+    fn write(&self) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        let mut file = open_own(&self.path, &options)?;
+        file.write_all(self.token.as_bytes())?;
+        file.set_len(self.token.len() as u64)
     }
 }
 
 impl Drop for WaitNotice {
     fn drop(&mut self) {
-        if std::fs::read_to_string(&self.path).is_ok_and(|t| t == self.token) {
+        if read_own_text(&self.path).is_ok_and(|t| t == self.token) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -66,9 +80,11 @@ impl Drop for WaitNotice {
 /// Кто-то ждёт `project` (свежая заявка [`WaitNotice`]). Один `stat`.
 #[must_use]
 pub fn someone_waits(project: &Path) -> bool {
-    std::fs::metadata(wait_marker_path(project))
-        .and_then(|m| m.modified())
-        .is_ok_and(|t| t.elapsed().map_or(true, |age| age < WAIT_FRESH))
+    std::fs::symlink_metadata(wait_marker_path(project))
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .and_then(|m| m.modified().ok())
+        .is_some_and(|t| t.elapsed().map_or(true, |age| age < WAIT_FRESH))
 }
 
 /// Проект, открытый [`open_patiently`], и заявка ожидания, если она

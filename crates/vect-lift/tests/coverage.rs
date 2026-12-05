@@ -702,11 +702,10 @@ fn every_hint_is_accepted_and_produces_nothing() {
 #[test]
 fn an_instruction_outside_the_stage_is_refused_not_silently_dropped() {
     // Инструкция, выпавшая из VIR без отказа, превращается в анализ,
-    // уверенно рассуждающий о коде, которого он не видел. `hlt` —
-    // привилегированная, и в коде пользовательского режима ей делать
-    // нечего; интринсиком она не станет.
+    // уверенно рассуждающий о коде, которого он не видел. `enter` меняет
+    // указатель стека, и непрозрачный узел его бы потерял.
     let mut a = CodeAssembler::new(64).expect("assembler");
-    a.hlt().expect("hlt");
+    a.enter(0x10u32, 0u32).expect("enter");
     let code = a.assemble(0x1000).expect("encodes");
     assert_eq!(lift_one(64, &code), Lifted::Refused);
 }

@@ -30,7 +30,7 @@ pub(super) fn reachable_print_vars(
             Region::Switch { val, dispatch, .. } => {
                 mark_expr_print_vars(high, val, abi, &mut used);
                 // Присваивания блока таблицы, которые печать может вывести
-                // перед `switch` ([`emit_dispatch_copies`]).
+                // перед `switch` ([`super::dispatch`]).
                 if let Some(b) = dispatch.and_then(|d| high.block(d)) {
                     for s in b.stmts.iter().filter(|s| matches!(s, Stmt::Assign { .. })) {
                         mark_stmt_print_vars(high, s, abi, fu, &mut used);

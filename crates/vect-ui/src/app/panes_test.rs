@@ -126,6 +126,19 @@ fn partial_and_truncated_states_show_above_the_text() {
 }
 
 #[test]
+fn digits_that_may_differ_are_no_partial_function() {
+    let mut app = app_with_c(4);
+    let mut snap = snapshot(4, true);
+    snap.c = snap.c.replacen("(partial)", "(approximate)", 1);
+    app.view.set_snapshot(ID, F - BASE, snap);
+    let rig = c_rig();
+    let texts = c_frame(&rig, &mut app);
+    let loc = app.locale();
+    assert!(texts.iter().any(|t| t == loc.t(crate::i18n::Key::CApproximate)), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == loc.t(crate::i18n::Key::CPartial)), "{texts:?}");
+}
+
+#[test]
 fn a_c_line_click_highlights_its_listing_addresses_and_leaves_the_listing() {
     let mut app = app_with_c(4);
     app.on_c_frame(ID, CEvents { clicked_line: Some(0), ..CEvents::default() });

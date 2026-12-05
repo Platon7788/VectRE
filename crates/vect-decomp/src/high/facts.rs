@@ -8,6 +8,7 @@ pub(super) fn collect_uses(
     abi: &Abi,
     callees: &[(u64, Signature)],
     sites: &SiteCtx,
+    silent: &[u64],
     meter: &mut Meter,
 ) -> Vec<UseSite> {
     let mut uses = vec![UseSite::None; ssa.values.len()];
@@ -33,7 +34,9 @@ pub(super) fn collect_uses(
             if crate::frame_dead::store_dead(ssa, frame, &block.ops, oi, floor) {
                 continue;
             }
-            for inp in &op.inputs {
+            // The printer says nothing of such a store, and so not of its value.
+            let silent = op.code == OpCode::Store && silent.binary_search(&op.addr).is_ok();
+            for inp in &op.inputs[..op.inputs.len() - usize::from(silent)] {
                 if let Operand::Value(v) = inp {
                     add(&mut uses, *v, bi, oi, false);
                 }
@@ -220,6 +223,8 @@ pub(crate) const MAX_FOLD_DEPTH: u32 = 64;
 pub(super) fn decide_fold(ssa: &SsaFunc, frame: &Frame, uses: &[UseSite]) -> Vec<bool> {
     let n = ssa.values.len();
     let mut can_fold = vec![false; n];
+    // The folded tree has floating-point operations.
+    let mut rounds = vec![false; n];
     let mut folded_mem: Vec<Option<MemAccess>> = vec![None; n];
     // Глубина дерева значения, если его свернуть: 1 + глубина самого
     // глубокого свёрнутого входа. Несвёрнутый вход — лист `Var`.
@@ -230,13 +235,21 @@ pub(super) fn decide_fold(ssa: &SsaFunc, frame: &Frame, uses: &[UseSite]) -> Vec
             if !matches!(ssa.values[out.index()].origin, Origin::Op) {
                 continue;
             }
-            if matches!(op.code, OpCode::Intrinsic(_)) {
+            let float = crate::precision::computes_float(op.code);
+            if matches!(op.code, OpCode::Intrinsic(_)) && !float {
                 continue;
             }
             let UseSite::One { block: ub, op: uo, phi: false } = uses[out.index()] else {
                 continue;
             };
             if ub != bi || uo <= oi {
+                continue;
+            }
+            rounds[out.index()] = float
+                || op.inputs.iter().any(
+                    |i| matches!(i, Operand::Value(v) if can_fold[v.index()] && rounds[v.index()]),
+                );
+            if rounds[out.index()] && rounding_barrier(&block.ops[oi + 1..uo]) {
                 continue;
             }
             let mut mc =
@@ -361,6 +374,15 @@ pub(super) fn join_access(a: Option<MemAccess>, b: Option<MemAccess>) -> Option<
         ) => Some(MemAccess::Global { lo: al.min(bl), hi: ah.max(bh) }),
         _ => Some(MemAccess::Unknown),
     }
+}
+
+/// Whether one of `ops` may change how floating-point operations round.
+fn rounding_barrier(ops: &[SsaOp]) -> bool {
+    ops.iter().any(|op| match op.code {
+        OpCode::Call | OpCode::CallInd => true,
+        OpCode::Intrinsic(id) => !vect_lift::x86::is_value(id),
+        _ => false,
+    })
 }
 
 pub(super) fn mem_barrier(

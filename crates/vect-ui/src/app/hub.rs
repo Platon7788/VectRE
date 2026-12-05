@@ -4,6 +4,7 @@ use std::path::Path;
 
 use egui::Ui;
 use egui_modal::{ButtonKind, Modal, ModalAction};
+use vect_perf::recorded_path::shown_path;
 
 use super::{App, agent};
 use crate::i18n::Key;
@@ -196,7 +197,20 @@ impl App {
                 }
                 Job::ProjectFile { op }
             }
-            project_hub::Action::Add { project, path } => Job::AddImage { project, path },
+            project_hub::Action::Add { project, path } => {
+                // Откуда бы путь ни пришёл: выбран он или только записан, знает
+                // он сам, а не список, в котором лежит сейчас.
+                if let Err(refused) = self.check_path(&path, None) {
+                    let loc = self.locale();
+                    let err = loc
+                        .t(Key::FreeNotAdded)
+                        .replace("{why}", loc.t(super::recorded::refusal_key(refused.why)))
+                        .replace("{path}", &shown_path(&path));
+                    self.on_hub_reply(tag, Msg::OpenFailed { err });
+                    return;
+                }
+                Job::AddImage { project, path }
+            }
             project_hub::Action::Remove { project, image_id } => {
                 // SCR-2: образец уходит в свободные — знания проекта о нём в
                 // его хранилище образца; не легли — запись остаётся (одно
@@ -319,7 +333,7 @@ impl App {
     }
 
     /// Открыть выбранное в хабе после «Принять».
-    fn open_hub_focus(&mut self, focus: Option<project_hub::Focus>) {
+    pub(super) fn open_hub_focus(&mut self, focus: Option<project_hub::Focus>) {
         let Some(focus) = focus else {
             return;
         };
@@ -345,7 +359,7 @@ impl App {
             }
             project_hub::Focus::Free(path) => {
                 self.nav.selected = NavItem::Workspace;
-                self.queue_open(path);
+                self.open_free_sample(path);
             }
         }
     }

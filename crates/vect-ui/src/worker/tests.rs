@@ -22,6 +22,7 @@ use crate::line_build;
 use crate::line_build::{NameCtx, code_text};
 use crate::listing_doc::ListingDoc;
 
+mod add_image;
 mod bench;
 mod chunk_cost;
 mod chunks;
@@ -30,6 +31,7 @@ mod frame_names;
 mod lifecycle;
 mod names;
 mod project;
+mod project_delete;
 mod queue;
 mod regions;
 mod snapshot;

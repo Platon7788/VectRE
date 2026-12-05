@@ -1,0 +1,200 @@
+//! Execute one explicitly chosen function in a fresh, bounded Windows guest.
+//!
+//! No file provider, host path, saved state or simulated `World` is attached.
+
+mod args;
+mod refusal;
+
+pub use args::{Argument, parse_argument};
+pub use refusal::Refusal;
+
+use std::time::Duration;
+
+use rdex::facts::{
+    Arg, Budget, Call, CancelProbe, EmulateLimits, EmulateOptions, EmulationEnvironment, PeProcess,
+    ProbeAbi, ProbeEnding,
+};
+
+use crate::Image;
+
+/// Maximum instruction budget an interactive caller can request.
+pub const MAX_STEPS: u64 = 1_000_000;
+/// Maximum number of arguments.
+pub const MAX_ARGUMENTS: usize = 32;
+const MAX_BUFFER_BYTES: usize = 64 << 10;
+const PREVIEW_BYTES: usize = 256;
+const CALLS: u64 = 1_024;
+// Includes Remu's already-backed process regions, not just guest allocations.
+const GUEST_HOST_BYTES: u64 = 512 << 20;
+const WALL: Duration = Duration::from_secs(5);
+
+/// Calling convention for the chosen PE function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Convention {
+    Win64,
+    Cdecl,
+    Stdcall,
+    Fastcall,
+    Thiscall,
+}
+
+/// Inputs for one call. `entry` is an absolute virtual address, not an RVA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub entry: u64,
+    /// `None` chooses Win64 for x64 and cdecl for x86.
+    pub abi: Option<Convention>,
+    pub args: Vec<Argument>,
+    pub steps: u64,
+}
+
+impl Request {
+    /// Validate argument count, combined buffer space and instruction count.
+    /// The PE's machine and address space are checked separately at admission.
+    pub fn validate(&self) -> Result<(), Refusal> {
+        if !(1..=MAX_STEPS).contains(&self.steps) {
+            return Err(Refusal::CallLimit);
+        }
+        args::validate(&self.args)
+    }
+}
+
+/// A bounded preview of an explicit buffer argument after a true return.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferPreview {
+    /// One-based position in the complete argument list.
+    pub argument: usize,
+    pub len: usize,
+    pub bytes: Vec<u8>,
+}
+
+/// A return is not inferred from partial registers or bytes after a stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Returned { register: &'static str, value: u64, steps: u64, buffers: Vec<BufferPreview> },
+    Stopped { ending: ProbeEnding, steps: u64 },
+}
+
+/// Run against an already parsed PE. Nothing reopens its original path.
+/// Callers with an analysis-side code overlay must refuse it or supply an
+/// owned image with those edits already applied.
+pub fn run_image(
+    image: &Image,
+    request: Request,
+    cancel: Option<CancelProbe>,
+) -> Result<Outcome, Refusal> {
+    admit(&request, &cancel)?;
+    let pe = image.pe().ok_or(Refusal::NotPe)?;
+    let process =
+        PeProcess::from_image("selected.exe", pe.clone()).map_err(|_| Refusal::EnvironmentSetup)?;
+    run_process(process, request, cancel)
+}
+
+/// Run from owned file bytes using the strict loader. The bytes are dropped
+/// before Windows guest setup; the command never hands rdex a host path.
+pub fn run_file_bytes(
+    bytes: Vec<u8>,
+    request: Request,
+    cancel: Option<CancelProbe>,
+) -> Result<Outcome, Refusal> {
+    admit(&request, &cancel)?;
+    let process = PeProcess::from_bytes("selected.exe", &bytes).map_err(|_| Refusal::NotPe)?;
+    drop(bytes);
+    run_process(process, request, cancel)
+}
+
+fn admit(request: &Request, cancel: &Option<CancelProbe>) -> Result<(), Refusal> {
+    request.validate()?;
+    if cancel.as_ref().is_some_and(|stop| stop()) {
+        return Err(Refusal::Cancelled);
+    }
+    Ok(())
+}
+
+fn run_process(
+    process: PeProcess,
+    request: Request,
+    cancel: Option<CancelProbe>,
+) -> Result<Outcome, Refusal> {
+    let image = process.image();
+    let x64 = image.is_64_bit();
+    let abi = abi(request.abi, x64).ok_or(Refusal::AbiWidth)?;
+    let rva = request.entry.checked_sub(image.base()).and_then(|rva| u32::try_from(rva).ok());
+    if !rva.is_some_and(|rva| image.is_code_rva(rva)) {
+        return Err(Refusal::EntryNotExecutable { va: request.entry });
+    }
+
+    let mut limits = EmulateLimits::default();
+    limits.max_steps = request.steps;
+    limits.max_returned = MAX_BUFFER_BYTES;
+    let mut call = Call::new(request.entry, abi).limits(limits);
+    let mut buffers = Vec::new();
+    for (i, arg) in request.args.into_iter().enumerate() {
+        let argument = i + 1;
+        let value = match arg {
+            Argument::Word(value) => {
+                if !x64 && u32::try_from(value).is_err() {
+                    return Err(Refusal::ArgumentWidth { argument });
+                }
+                Arg::Int(value)
+            }
+            Argument::Buffer(bytes) => {
+                buffers.push((argument, bytes.len()));
+                Arg::buffer(bytes)
+            }
+            Argument::Out(size) => {
+                buffers.push((argument, size));
+                Arg::out(size)
+            }
+        };
+        call = call.arg(value);
+    }
+
+    let mut options = EmulateOptions::new().with_budget(Budget {
+        instructions: Some(request.steps),
+        wall_time: Some(WALL),
+        calls: Some(CALLS),
+        host_bytes: Some(GUEST_HOST_BYTES),
+    });
+    if let Some(cancel) = cancel {
+        options = options.with_cancel(cancel);
+    }
+    let mut guest = EmulationEnvironment::new(&process, image, &options)?;
+    let observed = guest.call(&call, &options)?;
+    let steps = observed.steps;
+    if observed.ending != ProbeEnding::Returned {
+        return Ok(Outcome::Stopped { ending: observed.ending, steps });
+    }
+
+    let regs = observed.result.ok_or(Refusal::MissingReturnRegister)?;
+    if observed.buffers.len() != buffers.len() {
+        return Err(Refusal::MissingReturnBuffer);
+    }
+    let (register, value) =
+        if x64 { ("rax", regs.rax) } else { ("eax", regs.rax & u64::from(u32::MAX)) };
+    let buffers = buffers
+        .into_iter()
+        .zip(observed.buffers)
+        .map(|((argument, len), mut bytes)| {
+            if bytes.len() != len {
+                return Err(Refusal::MissingReturnBuffer);
+            }
+            bytes.truncate(PREVIEW_BYTES);
+            // Do not retain capacity for the entire snapshot in the result.
+            bytes.shrink_to_fit();
+            Ok(BufferPreview { argument, len, bytes })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Outcome::Returned { register, value, steps, buffers })
+}
+
+fn abi(asked: Option<Convention>, x64: bool) -> Option<ProbeAbi> {
+    match (asked, x64) {
+        (None | Some(Convention::Win64), true) => Some(ProbeAbi::Win64),
+        (None | Some(Convention::Cdecl), false) => Some(ProbeAbi::Cdecl),
+        (Some(Convention::Stdcall), false) => Some(ProbeAbi::Stdcall),
+        (Some(Convention::Fastcall), false) => Some(ProbeAbi::Fastcall),
+        (Some(Convention::Thiscall), false) => Some(ProbeAbi::Thiscall),
+        _ => None,
+    }
+}

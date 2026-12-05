@@ -78,7 +78,7 @@ pub(super) fn open_slot_with(
 ) -> Result<Opened, String> {
     let shown = path.display().to_string();
     let pdb_bytes = match pdb {
-        Some(p) => std::fs::read(p).ok(),
+        Some(p) => vect_perf::recorded_path::read_own(p).ok(),
         None => None,
     };
     let (mut db, img) = if pdb.is_some() {

@@ -134,7 +134,9 @@ pub(super) fn droppable(
                 }
                 if trapping(high, e).is_some() {
                     traps.push(e);
-                } else if matches!(code, OpCode::Intrinsic(_)) {
+                } else if matches!(code, OpCode::Intrinsic(_))
+                    && !crate::precision::computes_float(*code)
+                {
                     return false;
                 } else {
                     stack.extend(args.iter().copied());

@@ -23,6 +23,7 @@ use egui_tabs::{
 use vect_project::ImageKind;
 
 use crate::i18n::{Key, Locale};
+use crate::overlay::Tip as _;
 use crate::view::ImageTab;
 
 /// Тег типа образа в бейдже вкладки: «PE» / «DMP» / «SNAP» (папка дампа
@@ -185,6 +186,8 @@ pub enum SampleTabEvent {
     /// RGN-3: меню вкладки сырого региона без проекта: «База и
     /// разрядность…» — спросить снова.
     RegionAnswer(u64),
+    /// Меню вкладки дампа: искать файлы его модулей и открыть заново.
+    ModuleFiles(u64),
     /// Drag-reorder применён виджетом; порядок `image_id` уже новый.
     Reordered(Vec<u64>),
 }
@@ -197,6 +200,7 @@ pub enum TabMenu {
     CloseToRight,
     CopyPath,
     RegionAnswer,
+    ModuleFiles,
 }
 
 /// Полоса вкладок образцов — обёртка над [`TabControl<SampleTabItem>`].
@@ -451,6 +455,11 @@ impl SampleTabs {
                 })
             })
             .collect();
+        let dumps: HashSet<TabId> = self
+            .ctl
+            .order()
+            .filter(|&tid| self.ctl.get(tid).is_some_and(|t| t.kind == ImageKind::Minidump))
+            .collect();
         let (resp, picked) = self.ctl.show_with_context_menu_and_owner(ui, true, |ui, info| {
             let item = menu_items(
                 ui,
@@ -458,6 +467,7 @@ impl SampleTabs {
                 info.others_closable > 0,
                 info.to_right_closable > 0,
                 regions.contains(&info.id),
+                dumps.contains(&info.id),
             );
             item.map(|m| (info.id, m))
         });
@@ -472,6 +482,7 @@ impl SampleTabs {
             (TabMenu::CloseToRight, _) => Some(SampleTabEvent::CloseMany(self.to_the_right(tid))),
             (TabMenu::CopyPath, Some(iid)) => Some(SampleTabEvent::CopyPath(iid)),
             (TabMenu::RegionAnswer, Some(iid)) => Some(SampleTabEvent::RegionAnswer(iid)),
+            (TabMenu::ModuleFiles, Some(iid)) => Some(SampleTabEvent::ModuleFiles(iid)),
             _ => None,
         };
         events.extend(event);
@@ -534,6 +545,7 @@ fn menu_items(
     others: bool,
     right: bool,
     region: bool,
+    dump: bool,
 ) -> Option<TabMenu> {
     let mut picked = None;
     if ui.button(locale.t(Key::CloseTabConfirm)).clicked() {
@@ -551,6 +563,14 @@ fn menu_items(
     }
     if region && ui.button(locale.t(Key::TabMenuRegionAnswer)).clicked() {
         picked = Some(TabMenu::RegionAnswer);
+    }
+    if dump
+        && ui
+            .button(locale.t(Key::TabMenuModuleFiles))
+            .tip(locale.t(Key::TabMenuModuleFilesTip))
+            .clicked()
+    {
+        picked = Some(TabMenu::ModuleFiles);
     }
     picked
 }

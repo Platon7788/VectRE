@@ -73,13 +73,10 @@ fn x86_segment_providers_keep_u64_abi_but_native_addresses_wrap32_and_read_once(
             assert!(c.diagnostics.is_empty(), "gs={is_gs} wrap={wrap}: {c:?}");
             assert!(c.text.contains(&format!("uint64_t {helper}(void);")), "{}", c.text);
             assert_eq!(c.text.matches(&format!(" = {helper}();")).count(), 1, "{}", c.text);
-            let line = c.text.lines().find(|l| l.contains(" = *(uint32_t *)(")).unwrap();
-            let (_, rhs) = line.split_once(" = ").unwrap();
-            let address = rhs.strip_prefix("*(uint32_t *)(").unwrap().strip_suffix(");").unwrap();
-            let instrumented = c.text.replace(
-                line,
-                &format!("{} = observed_input({address});", line.split_once(" = ").unwrap().0),
-            );
+            let line = c.text.lines().find(|l| l.contains("return *(uint32_t *)(")).unwrap();
+            let load = line.trim_start().strip_prefix("return *(uint32_t *)(").unwrap();
+            let address = load.strip_suffix(");").unwrap();
+            let instrumented = c.text.replace(line, &format!("return observed_input({address});"));
             let prefix = format!(
                 "#include <stdint.h>\nstatic uint32_t observed_input(uint32_t a) {{ volatile uint8_t *c = (volatile uint8_t *){}; *c = (uint8_t)(*c + 1); return *(uint32_t *)a; }}\n",
                 DATA + 9

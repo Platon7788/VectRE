@@ -12,6 +12,7 @@ mod pe_fixture;
 mod bytes;
 mod code;
 mod idata2;
+mod neighbours;
 mod open;
 mod passport;
 mod refuse;

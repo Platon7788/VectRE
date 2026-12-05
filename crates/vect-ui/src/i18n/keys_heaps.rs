@@ -6,7 +6,7 @@
 /// `notice_keys!`.
 macro_rules! heap_keys {
     ($then:ident $(, $($more:tt)*)?) => {
-        notice_keys! { $then,
+        emulate_keys! { $then,
     PaneHeaps => ("Кучи", "Heaps"),
     HeapsToolTip => (
         "Кучи процесса (только минидамп): блоки, «где этот адрес», объект блока по RTTI — Ctrl+Shift+H",

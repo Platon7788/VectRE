@@ -149,18 +149,28 @@
 // функций в `FunctionMap` по умолчанию (breaking: `ExtentRanges`, новый
 // домен отпечатка). Сверка x86 на отложенной выборке не прошла у clang-cl
 // `/INCREMENTAL` (HANDOFF «FACTS 30 status») — см. `cancel::map_options`.
-const _: () = assert!(rdex::facts::FACTS_VERSION == 30);
+// 31 (2026-12-04, добавочная): `CrtHelpers::x87` — функции CRT, берущие
+// аргументы на стеке x87. 32 (добавочная): `rdex::emulate` в фасаде.
+// 33–40 (2026-12-05, добавочные): мир и сохранённое состояние эмуляции,
+// файл программы и потоки; в 38 — кадры исключений x86 и данные C++ EH.
+// 41: директория отображённого PE и границы чтения имён экспортов — через фасад.
+// 42: общий бюджет запуска и ресурс типизированной остановки.
+const _: () = assert!(rdex::facts::FACTS_VERSION == 42);
 
 mod cancel;
 mod crt;
 mod data_map;
 mod debug_dir;
 mod directories;
+#[cfg(feature = "emulate")]
+pub mod emulate;
 mod exports;
+mod guard;
 pub mod heap_words;
 mod heaps;
 mod imports;
 mod minidump;
+mod module_files;
 mod module_index;
 mod pe;
 mod region;
@@ -175,21 +185,30 @@ pub use cancel::{Cancel, Cancelled};
 pub use data_map::DataMapDoor;
 pub use debug_dir::{PdbKeyError, pdb_basename};
 pub use directories::{ExportedSymbol, FunctionBounds, NOT_THIS_MACHINE};
+pub use guard::GuardSlots;
 pub use heaps::{HeapWalk, heap_diagnostics, width_bits};
 pub use imports::Import;
 pub use minidump::{
     DumpMeta, GuessedProtection, HeaderlessModule, HiddenEvidence, HiddenModuleInfo, LdrList,
 };
+pub use module_files::{allow_module_files, allow_module_files_of};
 pub use pe::{ByteStretch, ForwardTarget, Image, ImageError, Module, Section};
 /// Ключ PDB (`RSDS`: GUID, age, записанный путь) — тип rdex как есть.
 pub use rdex::facts::PdbInfo;
 pub use region::{
     BitsFrom, RawRegion, RegionInfo, RegionName, RegionParams, RegionSpec, forget_region,
     parse_hex, parse_region_name, raw_region, region_answer, region_dump_folder, region_identity,
-    remember_region, remember_region_if_absent,
+    remember_recorded_region, remember_region,
 };
 pub use relocs::PointerRelocations;
-pub use seeds::{SeedEntry, SeedKind};
+pub use seeds::{SEEDS_REFUSED, SeedEntry, SeedKind};
+pub use snapshot::neighbour_stubs::{
+    MAX_BODIES as MAX_NEIGHBOUR_BODIES, MAX_STUB_BYTES, MAX_STUBS,
+};
+pub use snapshot::neighbours::{
+    MAX_NAME_BYTES as MAX_NEIGHBOUR_NAME_BYTES, MAX_NAMES as MAX_NEIGHBOUR_NAMES, NeighbourExport,
+    NeighbourModule, Neighbours,
+};
 pub use snapshot::{
     MANIFEST_NAME, SkippedModule, SnapshotInfo, SnapshotModule, SnapshotRegion, snapshot_folder,
     snapshot_identity,

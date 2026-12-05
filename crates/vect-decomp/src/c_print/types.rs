@@ -237,13 +237,53 @@ pub(super) fn struct_ptr_ty(p: &Printer, sid: TypeId) -> String {
     super::type_layout::pointer_type(p, sid)
 }
 
+/// The parameter `vid` prints as: it is one, or a local printed under its
+/// name ([`param_copies`]).
+pub(super) fn declared_param(p: &Printer, high: &HighFunc, vid: VarId) -> Option<usize> {
+    match high.vars[vid.index()].origin {
+        VarOrigin::Param { index } => Some(index),
+        _ if p.elided_vars.contains(&vid) => p.param_alias.of(high, vid),
+        _ => None,
+    }
+}
+
+/// Parameter `index` declared a struct pointer, outside a typed field access,
+/// is its address as an integer: `a0 + 12` is bytes, never scaled by the
+/// struct's size. A whole call argument is handed over as is — no arithmetic
+/// to scale, and the callee's parameter is the same pointer-wide value
+/// (`luaL_error(a0, ..)` from `lstop`, not `(uint32_t)a0`).
+pub(super) fn emit_struct_param(p: &mut Printer, name: &str, index: Option<usize>) -> bool {
+    let whole_arg = p.call_arg && p.top_bare;
+    if whole_arg || !index.is_some_and(|k| p.param_ty.contains_key(&k)) {
+        return false;
+    }
+    let ty = tname(&p.abi, false, p.abi.ptr);
+    p.write(&format!("({ty}){name}"));
+    p.set_out(CTy::U(ctype::tw(&p.abi, p.abi.ptr)), Shape::Other);
+    true
+}
+
+/// What an access to memory is for.
+#[derive(Clone, Copy)]
+pub(super) struct Access {
+    pub read: bool,
+    /// Of a floating value.
+    pub float: bool,
+}
+
+impl Access {
+    pub const INTEGER_READ: Access = Access { read: true, float: false };
+    pub const INTEGER_WRITE: Access = Access { read: false, float: false };
+}
+
 pub(super) fn try_emit_typed_mem(
     p: &mut Printer,
     high: &HighFunc,
     addr: ExprId,
     size: u16,
-    read: bool,
+    access: Access,
 ) -> bool {
+    let Access { read, float } = access;
     let Some((index, offset, current)) = crate::infer::typed_base(high, addr, &p.param_alias)
     else {
         return false;
@@ -264,14 +304,19 @@ pub(super) fn try_emit_typed_mem(
         && let Some((field_index, f)) = aggregate.fields.iter().enumerate().find(|(_, f)| {
             f.offset == offset
                 && type_size_of(store, f.ty) == Some(size)
-                && matches!(store.get(f.ty), Type::Int { .. } | Type::Ptr { .. })
+                && match store.get(f.ty) {
+                    Type::Int { .. } | Type::Ptr { .. } => !float,
+                    Type::Float { .. } => float,
+                    _ => false,
+                }
         })
     {
         if !read && matches!(store.get(f.ty), Type::Ptr { .. }) {
             return false;
         }
         let fname = super::type_layout::field_name(p, sid, field_index);
-        if read {
+        let cast = read && !float;
+        if cast {
             p.write(&format!("({})(", tname(&p.abi, false, size)));
         }
         if let Some(current) = current {
@@ -283,7 +328,7 @@ pub(super) fn try_emit_typed_mem(
         }
         p.write("->");
         p.write(&fname);
-        if read {
+        if cast {
             p.write(")");
         }
         return true;
@@ -292,7 +337,11 @@ pub(super) fn try_emit_typed_mem(
         return false;
     }
     p.write("*(");
-    p.write(tname(&p.abi, false, size));
+    p.write(match (float, size) {
+        (true, 4) => "float",
+        (true, _) => "double",
+        _ => tname(&p.abi, false, size),
+    });
     p.write(" *)((uint8_t *)");
     p.write(&base);
     if offset == 0 {

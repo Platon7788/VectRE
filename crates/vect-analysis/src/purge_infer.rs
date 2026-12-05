@@ -137,7 +137,7 @@ pub fn infer_call_purges(
     let index: ImageHashMap<u64, usize> =
         unknown.iter().enumerate().map(|(i, &a)| (a, i)).collect();
     let guess = Guesses::of(func, &index, reshaping);
-    let mut equations = equations(func, known, &index, reshaping, None)?;
+    let mut equations = equations(func, known, &index, reshaping, None, None)?;
     // Очистка `add esp` за вызовом — факт, а не догадка: `p = 0`.
     equations.extend(
         (0..unknown.len()).filter(|&i| guess.cleaned[i]).map(|i| Expr::constant(0).add_var(i, 1)),
@@ -167,13 +167,7 @@ pub fn infer_call_purges(
 /// которым SP дошёл без неизвестных.
 pub(crate) fn balanced_tails(func: &LiftedFunc, leaving: &dyn Fn(u64) -> bool) -> Vec<u64> {
     let x86 = func.bits != 64;
-    let mut calls: Vec<u64> = func
-        .ir
-        .ops()
-        .filter(|(_, o)| matches!(o.code, OpCode::Call | OpCode::CallInd))
-        .map(|(id, _)| func.ir.addr_of(id))
-        .collect();
-    calls.dedup();
+    let calls = ordinary_calls(func);
     let solvable = x86 && func.is_complete() && calls.len() <= MAX_UNKNOWNS;
     let index: ImageHashMap<u64, usize> = if x86 {
         calls.iter().enumerate().map(|(i, &a)| (a, i)).collect()
@@ -181,7 +175,8 @@ pub(crate) fn balanced_tails(func: &LiftedFunc, leaving: &dyn Fn(u64) -> bool) -
         ImageHashMap::default()
     };
     let mut at_tails = Vec::new();
-    let Some(mut eqs) = equations(func, &ImageHashMap::default(), &index, &[], Some(&mut at_tails))
+    let Some(mut eqs) =
+        equations(func, &ImageHashMap::default(), &index, &[], Some(&mut at_tails), None)
     else {
         return Vec::new();
     };
@@ -209,6 +204,45 @@ pub(crate) fn balanced_tails(func: &LiftedFunc, leaving: &dyn Fn(u64) -> bool) -
         .collect()
 }
 
+fn ordinary_calls(func: &LiftedFunc) -> Vec<u64> {
+    let mut calls: Vec<u64> = func
+        .ir
+        .ops()
+        .filter(|(id, op)| {
+            matches!(op.code, OpCode::Call | OpCode::CallInd)
+                && !crate::frame_calls::is_frame_call(&func.ir, *id)
+        })
+        .map(|(id, _)| func.ir.addr_of(id))
+        .collect();
+    calls.dedup();
+    calls
+}
+
+/// A helper-bearing caller can attest a conventional `ret N` only if all
+/// its own returns are reached with the original ESP. A concrete restored
+/// EBP-based frame can prove this even when its local allocation was dynamic.
+pub(crate) fn modeled_returns_balance(func: &LiftedFunc) -> bool {
+    let count = func.ir.ops().filter(|(_, op)| op.code == OpCode::Return).count();
+    if count == 0 {
+        return true; // Tail sites have their own balance proof.
+    }
+    let calls = ordinary_calls(func);
+    if !func.is_complete() || calls.len() > MAX_UNKNOWNS {
+        return false;
+    }
+    let index = calls.iter().enumerate().map(|(i, &a)| (a, i)).collect();
+    let mut returns = Vec::new();
+    let Some(eqs) =
+        equations(func, &ImageHashMap::default(), &index, &[], None, Some(&mut returns))
+    else {
+        return false;
+    };
+    let zero = Expr::constant(0);
+    returns.len() == count
+        && returns.iter().all(|e| e.as_ref() == Some(&zero))
+        && eqs.iter().all(|e| !e.terms.is_empty() || e.c == 0)
+}
+
 // ── Уравнения ────────────────────────────────────────────────────────────
 
 /// `tails` — сюда же SP у каждого прямого перехода на константу: (цель,
@@ -219,6 +253,7 @@ fn equations(
     index: &ImageHashMap<u64, usize>,
     reshaping: &[u64],
     mut tails: Option<&mut Vec<(u64, Expr)>>,
+    mut returns: Option<&mut Vec<Option<Expr>>>,
 ) -> Option<Vec<Expr>> {
     let sp = clobber::stack_pointer(func.bits);
     let ptr = i64::from(clobber::pointer_size(func.bits));
@@ -264,6 +299,9 @@ fn equations(
                     };
                 }
                 OpCode::Return => {
+                    if let Some(sink) = returns.as_deref_mut() {
+                        sink.push(insn_sp.clone());
+                    }
                     if let Some(e) = &insn_sp {
                         eqs.push(e.clone());
                     }
@@ -472,8 +510,9 @@ impl Guesses {
                 let insn: Vec<&vect_ir::Op> = slice[k..end].iter().map(|(_, o)| *o).collect();
                 k = end;
                 match classify(&insn, sp) {
-                    // SP за вызовом неизвестен: точка покоя, но не сильная.
-                    Insn::Call if reshaping.contains(&at) => {
+                    // Установить границу окна даже для смоделированного
+                    // кадра: его служебные push не аргументы следующего call.
+                    Insn::Call if reshaping.contains(&at) || frame_return(&insn) => {
                         outstanding = 0;
                         pending.clear();
                         strong = false;
@@ -587,6 +626,11 @@ enum Insn {
     /// Иная запись SP: `sub esp, N`, `and esp`, `mov esp, ebp`.
     Settle,
     Other,
+}
+
+fn frame_return(insn: &[&vect_ir::Op]) -> bool {
+    let tail = insn.iter().skip_while(|op| !matches!(op.code, OpCode::Call | OpCode::CallInd));
+    crate::has_frame_return(tail.skip(1).copied())
 }
 
 fn classify(insn: &[&vect_ir::Op], sp: Varnode) -> Insn {

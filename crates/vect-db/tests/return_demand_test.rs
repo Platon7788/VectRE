@@ -123,6 +123,22 @@ fn od_wrappers_of_declared_imports_return_the_declared_result() {
     }
 }
 
+/// `__scrt_dllmain_uninitialize_c` ends in `jmp _cexit`, a `jmp [slot]` of an
+/// import declared `void`: what the other exits leave in `eax` is no result.
+#[test]
+fn x64_a_tail_into_a_void_import_returns_nothing() {
+    let Some((db, img, _)) = lua("traps-x64-Od") else { return };
+    let entry = 0x1_4000_2060;
+    assert_eq!(ret(&db, img, entry), None);
+    let c = decompile(&db, img, Function::new(&db, entry));
+    assert!(
+        c.done,
+        "{:?}
+{}",
+        c.diagnostics, c.value.text
+    );
+}
+
 #[test]
 fn x86_a_result_handed_on_beside_scratch_is_not_confirmed() {
     let Some((db, img, addr)) = lua("lua-x86-O2") else { return };
@@ -292,10 +308,10 @@ fn either(a: &mut CodeAssembler, f: &Funcs) -> Result<(), IcedError> {
 
 #[test]
 fn a_callee_with_a_refused_ssa_is_no_void_evidence() {
-    // `g` = `packuswb xmm0, xmm0; ret`: its lift is refused, its signature
+    // `g` = `enter 0, 0; ret`: its lift is refused, its signature
     // `Signature::bottom` — not a `void`.
     let refused: Body = |a, _| {
-        a.db(&[0x66, 0x0F, 0x67, 0xC0])?;
+        a.db(&[0xC8, 0x00, 0x00, 0x00])?;
         a.ret()
     };
     let pe = image(&[0, 0x40, 0x80], &[|a, _| a.ret(), either, refused], &[1]);
@@ -476,19 +492,34 @@ fn only_every_call_known_reading_al_makes_a_byte_return() {
     let pe = image(&[0, 0x40], &[tests_al, not_equal], &[1]);
     assert_eq!(size(&pe).map(|(s, _)| s), Some(4));
     // `f2` jumps onto it (`return f1(..)` as a tail): `f2`'s callers are no
-    // sites of `f1`.
+    // sites of `f1`. `f3` reads `f2`'s result as a dword: four bytes.
     let jumps: Body = |a, f| a.jmp(f.at(1));
-    let pe = image(&[0, 0x40, 0x80], &[tests_al, not_equal, jumps], &[]);
+    let pe = image(&[0, 0x40, 0x80, 0xC0], &[tests_al, not_equal, jumps, stores_eax_of_f2], &[]);
     assert_eq!(size(&pe), Some((4, Confidence::Confirmed)));
+    // Nobody calls `f2`: its readers are past the graph, they may take all
+    // of `rax` (review b936bcd4 #3; was `Confirmed`).
+    let pe = image(&[0, 0x40, 0x80], &[tests_al, not_equal, jumps], &[]);
+    assert_eq!(size(&pe), Some((4, Confidence::Hypothesis)));
     // `f2` calls it too, but its lift is refused: a caller without a site
-    // is a read nobody saw.
+    // is a read nobody saw — no byte, and no width proven either (review
+    // b936bcd4 #3; was `Confirmed`).
     let refused: Body = |a, f| {
-        a.db(&[0x66, 0x0F, 0x67, 0xC0])?;
+        a.db(&[0xC8, 0x00, 0x00, 0x00])?;
         a.call(f.at(1))?;
         a.ret()
     };
     let pe = image(&[0, 0x40, 0x80], &[tests_al, not_equal, refused], &[]);
-    assert_eq!(size(&pe), Some((4, Confidence::Confirmed)));
+    assert_eq!(size(&pe), Some((4, Confidence::Hypothesis)));
+}
+
+/// `o->cnt = f2(); return 0;` — `f2`'s result stored as a dword.
+fn stores_eax_of_f2(a: &mut CodeAssembler, f: &Funcs) -> Result<(), IcedError> {
+    a.sub(rsp, 0x28)?;
+    a.call(f.at(2))?;
+    a.mov(dword_ptr(rbx), eax)?;
+    a.xor(eax, eax)?;
+    a.add(rsp, 0x28)?;
+    a.ret()
 }
 
 /// `int f1(node *n) { return n ? f1(n->next) : a != b; }` — the recursive

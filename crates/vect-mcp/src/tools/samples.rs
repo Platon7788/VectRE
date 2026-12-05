@@ -7,12 +7,15 @@ use std::path::{Path, PathBuf};
 
 use std::time::UNIX_EPOCH;
 
+use vect_perf::recorded_path::{asked_path, recorded_path};
+
 use super::args::{
     NoArgs, OpenProjectOut, ProjectRefOut, ProjectSamplesArgs, ProjectSamplesOut, ProjectsOut,
     SampleOut, SamplesRecentArgs, SamplesRecentOut, StoredOut,
 };
 use super::*;
 use crate::catalog;
+use crate::workspace::paths_eq;
 
 /// По умолчанию строк у `samples_recent`.
 const RECENT_DEFAULT: usize = 50;
@@ -21,6 +24,15 @@ const RECENT_DEFAULT: usize = 50;
 fn file_label(path: &Path) -> String {
     path.file_name()
         .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Есть ли файл по записанному пути. Путь выбрал автор проекта или образца:
+/// не обычный локальный — не проверяется, и ответ говорит почему.
+fn presence(path: &Path) -> (Option<bool>, Option<String>) {
+    match recorded_path(path) {
+        Ok(path) => (Some(path.is_file()), None),
+        Err(why) => (None, Some(why.to_string())),
+    }
 }
 
 /// Байты как hex.
@@ -40,17 +52,21 @@ fn read_samples(path: &Path) -> Result<Vec<SampleOut>, String> {
         .into_iter()
         .map(|r| {
             let index = match held.function_index_candidate(r.id, vect_db::DISCOVERY_ANALYZER) {
-                Ok(Some(c)) => Some(if c.check_file().is_some() { "fresh" } else { "stale" }),
+                Ok(Some(c)) => recorded_path(&r.path)
+                    .ok()
+                    .map(|file| if c.check_file(&file).is_some() { "fresh" } else { "stale" }),
                 Ok(None) => Some("none"),
                 Err(_) => None,
             };
+            let (present, not_checked) = presence(&r.path);
             SampleOut {
                 image_id: None,
                 name: file_label(&r.path),
                 path: r.path.display().to_string(),
                 sha256: Some(sha_hex(&r.sha256)),
                 kind: Some(r.kind.as_str().to_owned()),
-                present: r.path.is_file(),
+                present,
+                not_checked,
                 index_state: index.map(str::to_owned),
                 added: None,
                 scope: None,
@@ -93,7 +109,7 @@ impl VectServer {
     fn open_project_named(&self, asked: Option<&str>) -> Option<PathBuf> {
         match asked {
             None => self.ws.project_path(),
-            Some(a) => self.ws.project_paths().into_iter().find(|c| paths_same(c, Path::new(a))),
+            Some(a) => self.ws.project_paths().into_iter().find(|c| paths_eq(c, Path::new(a))),
         }
     }
 
@@ -109,20 +125,24 @@ impl VectServer {
             let samples = p
                 .samples
                 .iter()
-                .map(|s| SampleOut {
-                    image_id: None,
-                    name: file_label(&s.path),
-                    path: s.path.display().to_string(),
-                    sha256: s.sha256.as_ref().map(sha_hex),
-                    kind: Some(s.kind.clone()),
-                    present: s.path.is_file(),
-                    index_state: None,
-                    added: None,
-                    scope: None,
-                    project: Some(p.path.display().to_string()),
-                    stored: None,
-                    note: None,
-                    store: None,
+                .map(|s| {
+                    let (present, not_checked) = presence(&s.path);
+                    SampleOut {
+                        image_id: None,
+                        name: file_label(&s.path),
+                        path: s.path.display().to_string(),
+                        sha256: s.sha256.as_ref().map(sha_hex),
+                        kind: Some(s.kind.clone()),
+                        present,
+                        not_checked,
+                        index_state: None,
+                        added: None,
+                        scope: None,
+                        project: Some(p.path.display().to_string()),
+                        stored: None,
+                        note: None,
+                        store: None,
+                    }
                 })
                 .collect();
             return Ok(Some((p.path.clone(), samples)));
@@ -144,7 +164,14 @@ impl VectServer {
         let open = self.open_ids();
         let gui = self.ws.is_gui();
         for s in samples {
-            let Ok(key) = vect_project::canonical_path(Path::new(&s.path)) else {
+            // Записанный путь, который трогать нельзя, сравнивается текстом:
+            // такой файл мог открыть сам пользователь.
+            let path = Path::new(&s.path);
+            let key = recorded_path(path).map_or_else(
+                |_| Some(path.to_path_buf()),
+                |path| vect_project::canonical_path(&path).ok(),
+            );
+            let Some(key) = key else {
                 s.image_id = None;
                 continue;
             };
@@ -165,11 +192,12 @@ fn samples_text(title: &str, samples: &[SampleOut]) -> String {
         // SCR-2: сохранённый анализ образца без проекта — коротко.
         let stored = s.stored.as_ref().map_or_else(String::new, |st| {
             format!(
-                "  saved: {} names, {} comments, {} seeds, {} regions{}",
+                "  saved: {} names, {} comments, {} seeds, {} regions, {} other{}",
                 st.names,
                 st.comments,
                 st.seeds,
                 st.regions,
+                st.other,
                 if st.function_index { ", function index" } else { "" }
             )
         });
@@ -177,14 +205,23 @@ fn samples_text(title: &str, samples: &[SampleOut]) -> String {
         // образца путь хранилища.
         let (path, missing) = match (&s.store, s.path.is_empty()) {
             (Some(store), true) => (format!("store {store}"), ""),
-            _ => (s.path.clone(), if s.present { "" } else { "  (missing)" }),
+            _ => (
+                s.path.clone(),
+                match s.present {
+                    Some(true) => "",
+                    Some(false) => "  (missing)",
+                    None => "  (not checked)",
+                },
+            ),
         };
+        let unchecked = s.not_checked.as_ref().map(|why| format!("  path not touched: {why}"));
         let _ = writeln!(
             text,
-            "  {}{}  {}  {path}{missing}{stored}{}",
+            "  {}{}  {}  {path}{missing}{}{stored}{}",
             s.name,
             s.image_id.as_ref().map(|i| format!(" [{i}]")).unwrap_or_default(),
             s.kind.as_deref().unwrap_or("?"),
+            unchecked.unwrap_or_default(),
             s.note.as_ref().map(|n| format!("  saved analysis: {n}")).unwrap_or_default()
         );
     }
@@ -297,7 +334,7 @@ impl VectServer {
 
     #[tool(
         name = "project_samples",
-        description = "Образцы проекта (по умолчанию — открытого): имя, путь, sha256 содержимого, вид (`pe`/`minidump`), есть ли файл, состояние индекса функций (`fresh`/`stale`/`none`) и `image_id`, если образ открыт у этого хоста. Другой `.vectre` читается без записи; занятый другим процессом — отказ.",
+        description = "Образцы проекта (по умолчанию — открытого): имя, путь, sha256 содержимого, вид (`pe`/`minidump`), есть ли файл (`present: null` — не проверялось, причина — `not_checked`), состояние индекса функций (`fresh`/`stale`/`none`) и `image_id`, если образ открыт у этого хоста. Другой `.vectre` читается без записи; занятый другим процессом — отказ.",
         output_schema = schema_for_type::<ProjectSamplesOut>()
     )]
     async fn project_samples(
@@ -307,12 +344,9 @@ impl VectServer {
         let named = self.open_project_named(project.as_deref());
         let (path, mut samples) = match project {
             Some(p) if named.is_none() => {
-                if vect_project::is_share_or_device(Path::new(&p)) {
-                    return Err(invalid(format!(
-                        "{p}: network paths and devices are not opened, only a regular file"
-                    )));
-                }
-                let path = PathBuf::from(&p);
+                let path = asked_path(Path::new(&p))
+                    .map_err(|why| invalid(format!("{p}: not opened: {why}")))?
+                    .to_path_buf();
                 let q = path.clone();
                 let samples = tokio::task::spawn_blocking(move || read_samples(&q))
                     .await
@@ -414,6 +448,7 @@ fn projectless_samples(store_dir: Option<&Path>) -> Vec<SampleOut> {
                     comments: s.comments,
                     seeds: s.seeds,
                     regions: s.regions,
+                    other: s.other,
                     function_index: s.function_index,
                 }),
                 None,
@@ -435,10 +470,12 @@ fn projectless_samples(store_dir: Option<&Path>) -> Vec<SampleOut> {
             if let Some(p) = store {
                 seen.insert(p);
             }
+            let (present, not_checked) = presence(&f.path);
             SampleOut {
                 image_id: None,
                 name: file_label(&f.path),
-                present: f.path.is_file(),
+                present,
+                not_checked,
                 path: f.path.display().to_string(),
                 sha256: f.sha256,
                 kind: f.kind,
@@ -467,10 +504,12 @@ fn projectless_samples(store_dir: Option<&Path>) -> Vec<SampleOut> {
         let rec = held.sample_image_id().ok().and_then(|id| held.image(id).ok().flatten());
         drop(held);
         let Some(rec) = rec else { continue };
+        let (present, not_checked) = presence(&rec.path);
         out.push(SampleOut {
             image_id: None,
             name: file_label(&rec.path),
-            present: rec.path.is_file(),
+            present,
+            not_checked,
             path: rec.path.display().to_string(),
             sha256: Some(sha_hex(&rec.sha256)),
             kind: Some(rec.kind.as_str().to_owned()),
@@ -493,7 +532,8 @@ fn old_store_row(store: &Path, note: &str) -> SampleOut {
     SampleOut {
         image_id: None,
         name: UNREAD_SAMPLE.to_owned(),
-        present: false,
+        present: Some(false),
+        not_checked: None,
         path: String::new(),
         sha256: store.file_stem().map(|s| s.to_string_lossy().into_owned()),
         kind: None,

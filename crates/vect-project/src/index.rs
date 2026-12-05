@@ -1,5 +1,7 @@
 //! Сохранённый индекс функций образа и его штамп (из чего посчитан).
 
+use vect_perf::recorded_path::recorded_path;
+
 use super::*;
 
 /// Одна строка сохранённого индекса функций (не CFG).
@@ -166,7 +168,8 @@ impl Project {
         let Some(candidate) = self.function_index_candidate(image_id, analyzer)? else {
             return Ok(None);
         };
-        match candidate.check_file() {
+        let file = self.image(image_id)?.and_then(|r| recorded_path(&r.path).ok());
+        match file.and_then(|file| candidate.check_file(&file)) {
             Some(checked) => self.confirm_function_index(checked),
             None => Ok(None),
         }
@@ -203,13 +206,7 @@ impl Project {
         {
             return Ok(None);
         }
-        Ok(Some(IndexCandidate {
-            image_id,
-            path: rec.path,
-            raw,
-            stamp: stamped.stamp,
-            index: stamped.index,
-        }))
+        Ok(Some(IndexCandidate { image_id, raw, stamp: stamped.stamp, index: stamped.index }))
     }
 
     /// Шаг 3 (под замком, дёшево): запись индекса и seed'ы не сменились с
@@ -239,7 +236,6 @@ impl Project {
 #[derive(Debug, Clone)]
 pub struct IndexCandidate {
     image_id: u64,
-    path: PathBuf,
     raw: String,
     stamp: IndexStamp,
     index: FunctionIndex,
@@ -255,9 +251,12 @@ impl IndexCandidate {
     /// штампом — годен; сдвинулись (копия, touch, замена) — решает хеш содержимого,
     /// если байты анализа известны ([`IndexSource::with_content`]); иначе
     /// устарел. `None` — устарел.
+    ///
+    /// `file` — файл образа, который открыл вызывающий. Записанный путь здесь
+    /// не берётся: его выбрал автор `.vectre`.
     #[must_use]
-    pub fn check_file(self) -> Option<CheckedIndex> {
-        let meta = FileMeta::of(&self.path).ok()?;
+    pub fn check_file(self, file: &Path) -> Option<CheckedIndex> {
+        let meta = FileMeta::of(file).ok()?;
         let analysed = FileMeta {
             len: self.stamp.file_len,
             mtime_ns: self.stamp.file_mtime_ns,
@@ -268,7 +267,7 @@ impl IndexCandidate {
             if !self.stamp.content_verified {
                 return None;
             }
-            let sha = hash_file(&self.path).ok()?;
+            let sha = hash_file(file).ok()?;
             if hex(&sha) != self.stamp.sha256 {
                 return None;
             }

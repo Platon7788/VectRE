@@ -1,13 +1,13 @@
 //! SCR-2: [`super::KnowledgeOp`] на писателе — перенос знаний образа между
 //! хранилищем образца и проектом (`vect_project::Project::import_knowledge`:
 //! дополняет, не перезаписывает, правки с происхождением `import:…`) и
-//! удаление хранилища. Через ту же сессию писателя, что и правки: файл,
+//! удаление хранилища. Обратный перенос — при уходе образца из проекта
+//! (`project_jobs`) и удалении проекта (`project_delete`). Через ту же сессию писателя, что и правки: файл,
 //! который писатель держит открытым, перед удалением отпускается.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use vect_project::samples::Knowledge;
-use vect_project::{ImportReport, PreparedImage, origin, samples};
+use vect_project::{ImageRecord, ImportReport, PreparedImage, origin, samples};
 
 use super::protocol::KnowledgeOp;
 use crate::project_writer::Session;
@@ -55,14 +55,6 @@ pub(super) fn run(session: &mut Session, op: &KnowledgeOp) -> Result<ImportRepor
                 p.import_knowledge(*image_id, &knowledge, &from)
             })
         }
-        KnowledgeOp::Export { project, image_id, samples_dir } => {
-            export(session, project, *image_id, samples_dir)
-        }
-        KnowledgeOp::ExportProject { project, samples_dir } => {
-            let ids: Vec<u64> =
-                session.read(project, |p| p.images())?.iter().map(|r| r.id).collect();
-            export_project(session, project, &ids, samples_dir)
-        }
         KnowledgeOp::Clear { store } => {
             // Писатель мог держать файл (правка вкладки без проекта) —
             // Windows не удалит открытый.
@@ -73,73 +65,18 @@ pub(super) fn run(session: &mut Session, op: &KnowledgeOp) -> Result<ImportRepor
     }
 }
 
-/// Знания образа `image_id` (номер записи) проекта `project` → его хранилище
-/// в `samples_dir` (создаётся, если знания есть).
-pub(super) fn export(
-    session: &mut Session,
-    project: &Path,
-    image_id: u64,
-    samples_dir: &Path,
-) -> Result<ImportReport, String> {
-    export_knowledge(session, project, image_id, samples_dir).map(|(report, _)| report)
-}
-
-/// [`export`], и какими знания были, когда их прочли: уход образца из
-/// проекта сверяет с ними файл прямо перед удалением записи.
-pub(super) fn export_knowledge(
-    session: &mut Session,
-    project: &Path,
-    image_id: u64,
-    samples_dir: &Path,
-) -> Result<(ImportReport, Knowledge), String> {
-    let (rec, knowledge) = session.read(project, |p| {
-        let rec = p
-            .image(image_id)?
-            .ok_or_else(|| vect_project::Error::MissingPath(format!("image id {image_id}")))?;
-        Ok((rec, p.image_knowledge(image_id)?))
-    })?;
-    if knowledge.is_empty() {
-        return Ok((ImportReport::default(), knowledge));
-    }
-    let store = samples::store_path(samples_dir, &rec.sha256);
+/// Хранилище образца записи `record` в `samples_dir`; нет его — создаётся по
+/// записи (файл образца не нужен).
+pub(super) fn store_for(record: &ImageRecord, samples_dir: &Path) -> Result<PathBuf, String> {
+    let store = samples::store_path(samples_dir, &record.sha256);
     // Хранилище другого формата знаний не примет и не меняется: отказ словами
-    // хранилища (его очищают), с именем образца — не «пересоздайте проект».
+    // хранилища (его очищают), не «пересоздайте проект».
     if let Err(e) = vect_project::check_format(&store)
         && e.format_note().is_some()
     {
-        let name =
-            rec.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        return Err(format!("the saved analysis of «{name}» is not usable: {e}"));
+        return Err(format!("its saved analysis is not usable: {e}"));
     }
-    let prepared =
-        PreparedImage::known(&rec.path, rec.kind, rec.sha256).map_err(|e| e.to_string())?;
+    let prepared = PreparedImage::of_record(record).map_err(|e| e.to_string())?;
     samples::create(&store, &prepared).map_err(|e| e.to_string())?;
-    let from = from_project(project);
-    let report = session.with(&store, |p| {
-        p.check_sample(&rec.sha256)?;
-        p.import_knowledge(p.sample_image_id()?, &knowledge, &from)
-    })?;
-    Ok((report, knowledge))
-}
-
-/// [`export`] по каждому из образов `ids` проекта `project`, отчёт — сумма.
-/// Первая ошибка останавливает: удаление проекта (SCR-2b) по ней отменяется
-/// — уже перенесённое остаётся в хранилищах (импорт дополняет, повтор
-/// ничего не задвоит).
-pub(super) fn export_project(
-    session: &mut Session,
-    project: &Path,
-    ids: &[u64],
-    samples_dir: &Path,
-) -> Result<ImportReport, String> {
-    let mut total = ImportReport::default();
-    for &id in ids {
-        let r = export(session, project, id, samples_dir)?;
-        total.names += r.names;
-        total.comments += r.comments;
-        total.seeds += r.seeds;
-        total.regions += r.regions;
-        total.kept += r.kept;
-    }
-    Ok(total)
+    Ok(store)
 }

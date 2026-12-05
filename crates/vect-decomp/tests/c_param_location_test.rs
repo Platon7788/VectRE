@@ -86,6 +86,10 @@ fn signature(
 ) -> Signature {
     let mut sig = Signature::bottom(&Abi::for_bits(bits));
     sig.convention = convention;
+    if matches!(convention, Convention::Fastcall | Convention::Thiscall) {
+        let stack = params.iter().filter(|p| matches!(p.0, ParamLoc::Stack { .. }));
+        sig.purge = stack.map(|p| u32::from(p.2)).sum();
+    }
     for (index, &(loc, kind, size)) in params.iter().enumerate() {
         sig.params.push(Param { index, loc, kind, size, confidence: Confidence::Confirmed });
     }
@@ -280,7 +284,7 @@ fn an_x86_thiscall_binds_this_in_ecx_and_the_argument_at_plus_four() {
     };
     let params = [int(reg(RCX), 4), int(stack(4), 4)];
     let c = decompile(32, Convention::Thiscall, &params, &[(0, 8), (1, 4)], &t.store, &proto);
-    assert!(has(&c, "struct obj * a0, struct point * a1"), "{}", c.text);
+    assert!(has(&c, "struct obj * a0, uint32_t edx, struct point * a1"), "{}", c.text);
     assert!(has(&c, "a0->c"), "{}", c.text);
     assert!(has(&c, "a1->y"), "{}", c.text);
 }

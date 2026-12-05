@@ -470,14 +470,27 @@ impl App {
             }
             _ => None,
         };
+        let mut execute = false;
+        let can_execute = self.can_open_emulation(image_id, menu.addr);
         let open = row.is_some_and(|r| {
             let items =
                 crate::name_menu::copy_items(&r.name, r.forms.as_deref(), mode, self.locale());
             let target = crate::export::Target { image_id, table: crate::export::Table::Functions };
-            crate::name_menu::show(ui, &mut menu, &items, Some((self.locale(), target)))
+            let (open, run) = crate::name_menu::show(
+                ui,
+                &mut menu,
+                &items,
+                Some((self.locale(), target)),
+                can_execute.then(|| self.locale().t(Key::EmulateMenu)),
+            );
+            execute = run;
+            open
         });
         if let Some(t) = self.tables.get_mut(&image_id) {
             t.functions_menu = open.then_some(menu);
+        }
+        if execute {
+            self.open_emulation(image_id, menu.addr);
         }
     }
 

@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use vect_cas::SegmentFile;
+use vect_perf::recorded_path::is_own_file;
 
 use crate::build::{TAG, name_hash};
 use crate::codec::Reader;
@@ -91,7 +92,10 @@ fn hex(b: &[u8]) -> String {
 impl Segment {
     fn open(dir: &Path, entry: &ManifestSegment) -> Result<Self, String> {
         let path = dir.join(&entry.file);
-        let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+        if !is_own_file(&path) {
+            return Err("not a file of this folder".into());
+        }
+        let len = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?.len();
         if len != entry.bytes {
             return Err(format!("{len} bytes, {} in manifest", entry.bytes));
         }

@@ -20,6 +20,7 @@
 //! вкладки ([`App::sample_place_label`]) — её собственный проект.
 
 use super::App;
+use super::recorded::NamedFile;
 use crate::confirm::{ConfirmKind, loose_place};
 use crate::i18n::Key;
 use crate::project_hub;
@@ -114,6 +115,9 @@ impl App {
             // RGN-3: регион из папки дампа — предложить всю папку.
             self.offer_region_folder(&image);
         }
+        if !by_agent {
+            self.project_modal.choose(&image.path);
+        }
         // Открыт без проекта — в хабе он среди свободных семплов.
         self.project_modal.note_scratch(&image);
         // Adds a tab: the samples already open keep their analysis.
@@ -204,8 +208,8 @@ impl App {
             tracing::warn!(project, "project changed under the loose-to-project choice — kept");
             return;
         }
-        let name =
-            self.view.images().iter().find(|i| i.image_id == loose_id).map(|i| i.name.clone());
+        let loose = self.view.images().iter().find(|i| i.image_id == loose_id);
+        let (name, file) = loose.map(|i| (i.name.clone(), i.path.clone())).unzip();
         // До закрытия: путь хранилища — по вкладке.
         self.import_loose_into_project(loose_id, project_image_id);
         if let Some(name) = name {
@@ -217,6 +221,8 @@ impl App {
                 .replace("{where}", &loose_place(loc, store));
             self.toasts.push_info(text);
         }
-        self.open_project_sample(project_image_id);
+        // Записанный путь без вопроса не открыть — файл вкладки без проекта:
+        // его человек уже открыл, и байты те же.
+        self.open_project_sample_named(project_image_id, file.map(NamedFile::opened));
     }
 }

@@ -43,6 +43,8 @@ pub(crate) struct CModel {
     pub(super) symbols: spans::Symbols,
     /// `done = false` печати: разбор кончился раньше функции.
     pub partial: bool,
+    /// Nothing is missing, but digits of floating-point numbers may differ.
+    pub approximate: bool,
     pub truncated: Option<super::CTruncated>,
 }
 
@@ -120,6 +122,7 @@ impl CModel {
             names,
             symbols,
             partial: banner.ends_with("(partial)"),
+            approximate: banner.ends_with("(approximate)"),
             truncated: snap.c_truncated,
         }
     }

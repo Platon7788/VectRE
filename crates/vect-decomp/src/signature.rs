@@ -189,11 +189,14 @@ mod caller_return;
 mod compose;
 mod dead_inputs;
 mod demand;
+mod edx_calls;
+mod edx_vn;
 mod entry_uses;
 mod exit_leaves;
 mod exit_paths;
 mod exit_points;
 mod exit_values;
+mod float_params;
 mod float_site;
 mod kept_edx;
 mod out_params;
@@ -202,14 +205,17 @@ mod proof;
 mod reads;
 mod sites;
 mod summary;
+mod summary_outputs;
 mod summary_passes;
 mod tail_ret;
+mod takes;
+mod unread_stack;
 mod varargs;
 mod word_pair;
 mod x87;
 
 pub use compose::{Callee, Summary, compose};
-pub use demand::{Demand, ReadWidth, ReturnHints, in_fixpoint};
+pub use demand::{Demand, ImportRegs, ReadWidth, ReturnHints, in_fixpoint};
 use entry_uses::{entry_slots, entry_uses, reads_above_the_register, slot_at, slot_of};
 pub(crate) use exit_leaves::reaches_exit;
 pub use exit_leaves::{exit_call_leaves, kept_candidates};
@@ -225,8 +231,8 @@ pub use sites::{SiteHints, caller_site, caller_sites, caller_sites_kept, reachin
 use sites::{call_ops, entry_values, reaching};
 pub(crate) use sites::{caller_site_in, passed_on, reaching_in};
 pub use summary::{
-    CallPass, Kept, KeptHow, LocalSummary, PASSES_MAX, Proof, RegDeps, SITES_MAX, SummaryCall,
-    WriteBy, Written, local_summary, summary_registers,
+    CallPass, Kept, KeptHow, LocalSummary, PASSES_MAX, Proof, RegDeps, RetDeps, RetSite, SITES_MAX,
+    SummaryCall, WriteBy, Written, local_summary, summary_registers,
 };
 
 /// Насколько ядро ручается за утверждение сигнатуры.
@@ -449,14 +455,25 @@ pub struct CallerSite {
     /// returning `lea eax, ..`). Meaningful only where
     /// [`ret_lo`](Self::ret_lo) is [`HighHalf::Read`]; x86 — always `false`.
     pub ret_full: bool,
-    /// x64: no operation reading the call's `rax` is known to take more than
-    /// its low dword (`test eax, eax`, `mov ecx, eax`, `lea ecx, [rax+1]`,
-    /// `mov r8, rax` for a call; none is [`ret_full`](Self::ret_full)): no
-    /// evidence of eight bytes, even where the caller also hands `rax` on to
-    /// its own exit (it only keeps a width from being confirmed). Meaningful
-    /// only where [`ret_lo`](Self::ret_lo) is [`HighHalf::Read`]; x86 —
-    /// always `false`.
+    /// x64: every reader of the call's `rax` among the caller's own
+    /// operations is proven to take its low dword alone (`test eax, eax`,
+    /// `mov ecx, eax`, `lea ecx, [rax+1]`), and none takes it unseen — no
+    /// copy into a call's argument register (`mov rcx, rax; call h`), into
+    /// a tail, no dead copy, no operation not modelled. The caller's own
+    /// exit is not among them: what it hands there
+    /// ([`ret_handed`](Self::ret_handed), `mov [rbx], eax; ret` of `size_t
+    /// g() { size_t n = f(); o->cnt = (int)n; return n; }`) its own callers
+    /// take, and only a walk over them proves a width of
+    /// ([`ReadWidth`]). Meaningful only where [`ret_lo`](Self::ret_lo) is
+    /// [`HighHalf::Read`]; x86 — always `false`.
     pub ret_dword: bool,
+    /// The call's `eax`/`rax` also reaches the caller's own exit — x64 any
+    /// byte of it past the low dword, through copies, φs, slot rebuilds and
+    /// the calls keeping it; x86 as it is, behind φs and those calls: its
+    /// readers include the caller's own callers, so a walk over the
+    /// readers' widths goes on through this caller even where it reads the
+    /// value too ([`ReadWidth`]).
+    pub ret_handed: bool,
 }
 
 /// Старшая половина возврата (`edx` на x86) у вызывающего после вызова —
@@ -479,6 +496,9 @@ pub enum HighHalf {
 /// спрашивает о каждом вызове дважды, и каждый вопрос обходил все операции.
 pub(crate) struct SiteCtx {
     call_ops: ImageHashMap<u64, (usize, usize)>,
+    /// x86: bytes of stack arguments a call's callee takes by its signature
+    /// (`high::passing::stack_bytes`); calls of unknown callees are not here.
+    pub(crate) takes: ImageHashMap<u64, i64>,
     pub(crate) calls: ImageHashMap<u64, Vec<ValueId>>,
     entries: ImageHashMap<Varnode, ValueId>,
     /// Читает ли значение операция (сама или через φ) — для всех сразу,
@@ -513,6 +533,9 @@ pub(crate) struct SiteCtx {
     /// x64: calls whose declared first argument is not a float
     /// ([`SiteHints::no_float_first`]), ascending.
     no_float_first: Vec<u64>,
+    /// x64: direct tails into a target proven to write `rax`
+    /// ([`SiteHints::clobbering_tails`]), ascending.
+    clobbering_tails: Vec<u64>,
     /// Читает ли операция младшие (архитектурные) байты значения —
     /// при первом вопросе ([`HighHalf::Read`]); and whether a read takes
     /// more than the low byte ([`CallerSite::ret_byte`]).
@@ -542,8 +565,10 @@ impl SiteCtx {
             kept_ret: Vec::new(),
             unproven_ret: Vec::new(),
             no_float_first: Vec::new(),
+            clobbering_tails: Vec::new(),
             hi_read: std::cell::OnceCell::new(),
             slot_loads: std::cell::OnceCell::new(),
+            takes: ImageHashMap::default(),
             demanded: std::cell::OnceCell::new(),
         }
     }

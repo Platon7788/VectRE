@@ -10,8 +10,8 @@ use common::{ORIGIN, ORIGIN32, budget, build};
 use iced_x86::code_asm::*;
 use vect_decomp::signature::{ProofRole, ret_proof_violations};
 use vect_decomp::{
-    Abi, CallerSite, Confidence, Demand, HighHalf, Return, ReturnHints, Signature, ValueKind,
-    analyze_frame, caller_site, infer_signature_with,
+    Abi, CallerSite, Confidence, Demand, HighHalf, ImportRegs, Return, ReturnHints, Signature,
+    ValueKind, analyze_frame, caller_site, infer_signature_with,
 };
 use vect_ir::{OpCode, SsaFunc};
 
@@ -200,11 +200,33 @@ fn x86_an_edx_restored_from_its_save_slot_is_the_caller_s_own() {
             "ebp {ebp_frame}: {s:?}"
         );
     }
-    // `edx` written and left: no caller keeps it across the call, and its
-    // reader reads the high half.
-    let clobbers = build(32, |a| {
+    // `edx` loaded from the argument: the keeper pushed its own `edx` as
+    // that argument, so it may read its own value back (review 01646f1a
+    // #1, was `Int:8 Confirmed`).
+    let from_arg = build(32, |a| {
         a.mov(edx, dword_ptr(esp + 4))?;
         a.mov(eax, dword_ptr(edx))?;
+        a.ret()
+    });
+    let s = infer(32, &from_arg, &[], &reads, &read());
+    assert_ne!(s.ret.map(|r| r.confidence), Some(Confidence::Confirmed), "{s:?}");
+    // `edx` loaded from memory the argument points to: the keeper may have
+    // stored its own `edx` there (review c9a9b390 #1: only a value the
+    // function positively computes is its own).
+    let through_arg = build(32, |a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.mov(edx, dword_ptr(eax + 4))?;
+        a.mov(eax, dword_ptr(eax))?;
+        a.ret()
+    });
+    let s = infer(32, &through_arg, &[], &reads, &read());
+    assert_ne!(s.ret.map(|r| r.confidence), Some(Confidence::Confirmed), "{s:?}");
+    // `edx` computed from a constant, and left: no caller keeps it across
+    // the call, and its reader reads the high half.
+    let clobbers = build(32, |a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.mov(edx, 0x10)?;
+        a.mov(eax, dword_ptr(eax))?;
         a.ret()
     });
     let s = infer(32, &clobbers, &[], &reads, &read());
@@ -425,5 +447,63 @@ fn a_confirmed_return_rests_on_proven_facts_alone() {
         if !c.open {
             assert!(confirmed, "{}: proven, yet {s:?}", c.name);
         }
+    }
+}
+
+/// Review 0631c4c0 #4, 850a2460 #3: an import's `edx` is its own only
+/// when the import is handed nothing that may be the caller's — `edx` at
+/// the call among its inputs: one not touching it (`GetLastError`) hands
+/// it back; any other call without a signature — an indirect one, whatever
+/// its target — may hand back the caller's.
+#[test]
+fn x86_an_import_s_edx_is_own_only_when_it_is_handed_nothing_of_the_caller_s() {
+    let reads = [keeper()];
+    // `call [500000h]; ret` — the caller's `ecx` and `edx` reach the
+    // import —, the same handing the caller's argument on, and the same
+    // with both registers cleared.
+    let bare = build(32, |a| {
+        a.call(dword_ptr(0x50_0000u32))?;
+        a.ret()
+    });
+    let cleared = build(32, |a| {
+        a.xor(ecx, ecx)?;
+        a.xor(edx, edx)?;
+        a.call(dword_ptr(0x50_0000u32))?;
+        a.ret()
+    });
+    let handed = build(32, |a| {
+        a.push(dword_ptr(esp + 4))?;
+        a.call(dword_ptr(0x50_0000u32))?;
+        a.add(esp, 4)?;
+        a.ret()
+    });
+    let import = |f: &SsaFunc| ReturnHints {
+        imports: vec![(first_call(f, OpCode::CallInd), ImportRegs::ANY)],
+        ..read()
+    };
+    let s = infer(32, &cleared, &[], &reads, &import(&cleared));
+    assert_eq!(shape(s.ret), Some((ValueKind::Int, 8, Confidence::Confirmed)), "{s:?}");
+    assert!(ret_proof_violations(&s, 32).is_empty(), "{s:?}");
+    let sure = |s: &Signature| s.ret.is_some_and(|r| r.confidence == Confidence::Confirmed);
+    let s = infer(32, &bare, &[], &reads, &import(&bare));
+    assert!(!sure(&s), "the caller's edx reaches the import: {s:?}");
+    // A `__cdecl` import taking no register is still handed `edx`.
+    let cdecl = ReturnHints {
+        imports: vec![(first_call(&bare, OpCode::CallInd), ImportRegs { ecx: false, edx: true })],
+        ..read()
+    };
+    assert!(!sure(&infer(32, &bare, &[], &reads, &cdecl)), "a cdecl import keeps edx");
+    let s = infer(32, &handed, &[], &reads, &import(&handed));
+    assert!(!sure(&s), "an import handed the caller's argument: {s:?}");
+    // Declared `__int64` (`_time64(t)`): `edx` is the result's high half by
+    // the declaration, whatever the import is handed.
+    let wide = Return { kind: ValueKind::Int, size: 8, confidence: Confidence::Confirmed };
+    let at = first_call(&handed, OpCode::CallInd);
+    let declared = ReturnHints { declared: vec![(at, wide)], ..import(&handed) };
+    let s = infer(32, &handed, &[], &reads, &declared);
+    assert_eq!(shape(s.ret), Some((ValueKind::Int, 8, Confidence::Confirmed)), "{s:?}");
+    for f in [&bare, &handed] {
+        let s = infer(32, f, &[], &reads, &read());
+        assert!(!sure(&s), "an indirect call: {s:?}");
     }
 }

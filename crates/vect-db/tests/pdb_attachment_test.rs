@@ -29,6 +29,25 @@ fn foreign_pdb_is_refused_before_names_or_types_are_consumed() {
     );
 }
 
+/// Возраст — часть ключа: PDB с тем же GUID от другой сборки (возраст образа
+/// не тот, что записал компоновщик, старше или моложе) не прикладывается.
+#[test]
+fn a_pdb_of_the_same_guid_but_another_age_is_refused() {
+    let file = std::fs::read(corpus("cond-x64-Od.exe")).unwrap();
+    let pdb = std::fs::read(corpus("cond-x64-Od.pdb")).unwrap();
+    // `RSDS`, GUID (16), возраст (u32).
+    let at = file.windows(4).position(|w| w == b"RSDS").expect("a CodeView record") + 20;
+    let age = u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+    for other in [age + 1, age - 1] {
+        let mut rebuilt = file.clone();
+        rebuilt[at..at + 4].copy_from_slice(&other.to_le_bytes());
+        let (db, img) = vect_db::open_with_pdb(&rebuilt, Some(&pdb)).unwrap();
+        let status = vect_db::pdb_status(&db, img);
+        assert!(matches!(status, vect_db::PdbStatus::Rejected(_)), "age {other}: {status:?}");
+        assert!(vect_db::pdb_names(&db, img).is_empty(), "age {other}: no names from it");
+    }
+}
+
 #[test]
 fn matching_pdb_is_accepted_and_names_are_kept() {
     for arch in ["x86", "x64"] {
@@ -164,6 +183,27 @@ fn renamed_image_uses_the_rsds_basename_and_prefers_a_matching_sidecar() {
     assert!(vect_db::pdb_names(&db, img).values().any(|n| n == "sign"));
 }
 
+/// PDB рядом с образом — ссылка, чью цель правило путей не пропускает (Windows
+/// её открывает, и она на этом диске): по ней не идут.
+#[cfg(windows)]
+#[test]
+fn a_pdb_that_is_a_link_out_of_this_machine_is_not_followed() {
+    let scratch = Scratch::new();
+    let exe = scratch.0.join("cond-x64-Od.exe");
+    std::fs::copy(corpus("cond-x64-Od.exe"), &exe).unwrap();
+    let real = scratch.0.join("real.bin");
+    std::fs::copy(corpus("cond-x64-Od.pdb"), &real).unwrap();
+    let link = exe.with_extension("pdb");
+    if !odd_link::odd_link(&real, &link) {
+        return;
+    }
+    let (db, img) = vect_db::open_path_with_sidecar(&exe, &vect_image::Cancel::none()).unwrap();
+    assert!(vect_db::sidecar_pdb(&exe).is_none() && vect_db::pdb_names(&db, img).is_empty());
+}
+
+#[cfg(windows)]
+#[path = "../../vect-perf/tests/common/odd_link.rs"]
+mod odd_link;
 #[path = "helpers/pe_fixture.rs"]
 mod pe_fixture;
 

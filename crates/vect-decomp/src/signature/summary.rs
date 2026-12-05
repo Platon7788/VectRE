@@ -105,9 +105,14 @@ pub struct LocalSummary {
     pub stack_inputs: Vec<i64>,
     pub may_write: Vec<Written>,
     pub preserved: Vec<Kept>,
-    /// Слоты возврата (`rax`/`eax`, `edx`, `xmm0`), записанные на каждом
-    /// выходе.
+    /// Return slots (`rax`/`eax`, `edx`, `xmm0`) the function may define:
+    /// it reads no incoming value of the slot and hands none back itself —
+    /// the candidates [`super::compose()`] confirms by the callees of
+    /// [`Self::ret_deps`] (module `summary_outputs`).
     pub outputs: Vec<Varnode>,
+    /// What the function does with the incoming value of each return slot
+    /// (module `summary_outputs`), in the order of [`summary_registers`].
+    pub ret_deps: Vec<RetDeps>,
     pub calls: Vec<SummaryCall>,
     pub purge: u32,
     pub noreturn: bool,
@@ -152,11 +157,43 @@ pub struct RegDeps {
     /// Своя запись дошла бы до выхода, если вызываемый регистр не трогает
     /// (значение до вызова — запись функции).
     pub own_behind: bool,
-    /// Слот возврата: точки, чьё значение — единственный источник слота на
-    /// каком-то выходе (выход остаётся, только если они его определяют).
-    pub out_sites: Vec<u64>,
     /// Точек больше [`SITES_MAX`]: сборка не уточняет регистр.
     pub overflow: bool,
+}
+
+/// What the function does with the incoming value of a return slot
+/// (module `summary_outputs`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RetDeps {
+    pub reg: Varnode,
+    /// An operation of the function reads the incoming value (behind
+    /// copies, φs and the slot's rebuilds; not behind a call).
+    pub read: bool,
+    /// A `Return` may hand the incoming value back.
+    pub kept: bool,
+    /// The calls, tails and indirect jumps out the incoming value may reach
+    /// — directly or through the result of another one —, by address.
+    pub sites: Vec<RetSite>,
+    /// More than [`SITES_MAX`] sites reached by the incoming value: nothing
+    /// is proven of the slot.
+    pub overflow: bool,
+}
+
+/// A call, tail or indirect jump out the incoming value of a return slot
+/// may reach ([`RetDeps::sites`]).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RetSite {
+    pub at: u64,
+    /// The function reads the call's result of the slot (behind copies and
+    /// φs): if the callee keeps the slot, it reads the incoming value.
+    pub used: bool,
+    /// The call's result of the slot reaches a `Return`; a tail's always
+    /// does (the target returns to the caller).
+    pub exits: bool,
+    /// The incoming value itself reaches the site.
+    pub from_entry: bool,
+    /// The sites whose results reach this one, by address.
+    pub via: Vec<u64>,
 }
 
 /// Входные значения, доходящие до одной точки вызова или хвоста.
@@ -178,6 +215,7 @@ impl LocalSummary {
             may_write: Vec::new(),
             preserved: Vec::new(),
             outputs: Vec::new(),
+            ret_deps: Vec::new(),
             calls: Vec::new(),
             purge: 0,
             noreturn: false,
@@ -314,11 +352,17 @@ fn summarize(
     // выходу: вызовы блоков, из которых выход достижим.
     let silent: Vec<Vec<u64>> =
         ex.points.iter().map(|&(b, i, _)| calls_before(ssa, &call_pos, b, i)).collect();
+    let walk = super::summary_outputs::RetWalk::new(ssa, abi, &calls_map, &entries, &ex.points);
+    for &r in &ret_slots {
+        let d = walk.deps(r, meter)?;
+        if !d.read && !d.kept && !d.overflow {
+            s.outputs.push(r);
+        }
+        s.ret_deps.push(d);
+    }
     for r in universe {
         meter.spend_ops(1)?;
         let mut acc = Sources::default();
-        let mut written_everywhere = true;
-        let mut out_sites: Vec<u64> = Vec::new();
         for (p, &(block, index, leaves)) in ex.points.iter().enumerate() {
             // Уход в чужую функцию (хвост, косвенный переход): её волатильные
             // по ABI портятся, как и после `call` (вызову это делает SSA).
@@ -334,15 +378,10 @@ fn summarize(
                 // Регистр на выходе хвостом — тот, с которым вернётся цель.
                 let at = ssa.blocks[block].ops[index].addr;
                 here.sites.push(at);
-                here.direct.push(at);
             }
             if here.entry && abi.is_nonvolatile(r) {
                 here.sites.extend_from_slice(&silent[p]);
             }
-            if !here.own {
-                out_sites.extend_from_slice(&here.direct);
-            }
-            written_everywhere &= here.own || here.call;
             acc.merge(here);
         }
         if acc.own {
@@ -356,24 +395,17 @@ fn summarize(
             }
             acc.sites.sort_unstable();
             acc.sites.dedup();
-            out_sites.sort_unstable();
-            out_sites.dedup();
             let overflow = acc.overflow || acc.sites.len() > SITES_MAX;
             if overflow {
                 acc.sites.clear();
-                out_sites.clear();
             }
             s.deps.push(RegDeps {
                 reg: r,
                 sites: acc.sites,
                 restored: acc.restored,
                 own_behind: acc.own_behind,
-                out_sites: if ret_slots.contains(&r) { out_sites } else { Vec::new() },
                 overflow,
             });
-        }
-        if written_everywhere && ret_slots.contains(&r) {
-            s.outputs.push(r);
         }
     }
     let (passes, overflow) =
@@ -489,8 +521,6 @@ struct Sources {
     own_behind: bool,
     /// Точки вызова, чьё значение — источник (на любой глубине), и хвосты.
     sites: Vec<u64>,
-    /// Точки, чьё значение — источник напрямую (не за другим вызовом).
-    direct: Vec<u64>,
     overflow: bool,
 }
 
@@ -503,7 +533,6 @@ impl Sources {
         self.own_behind |= o.own_behind;
         self.overflow |= o.overflow;
         self.sites.extend(o.sites);
-        self.direct.extend(o.direct);
     }
 }
 
@@ -549,7 +578,6 @@ fn classify(
             Origin::Call { at } => {
                 if !behind {
                     out.call = true;
-                    out.direct.push(at);
                 }
                 out.sites.push(at);
                 if out.sites.len() > SITES_MAX {

@@ -3,18 +3,25 @@
 //! Единственное, что проход возвращает, — карта перенумерации у DCE: он
 //! один выбрасывает значения.
 
+mod branches;
 mod conditions;
 mod copies;
 mod dce;
+mod relations;
 mod slices;
+mod spills;
 
+pub use branches::join_branches;
 pub use conditions::fold_conditions;
 pub use copies::propagate_copies;
 pub use dce::eliminate_dead;
+pub use relations::fold_relations;
 pub use slices::fold_slices;
+pub use spills::forward_spills;
 use vect_ir::{SsaFunc, ValueId};
 
-/// Все проходы в порядке спека: срезы → копии → условия → DCE.
+/// Все проходы в порядке спека: срезы → копии → условия (целых и чисел с плавающей
+/// точкой) → DCE.
 ///
 /// Свёртка срезов ([`fold_slices`]) — первой: целая половина сборки
 /// становится `Copy`, и протяжка копий доводит её читателей до источника.
@@ -28,7 +35,10 @@ use vect_ir::{SsaFunc, ValueId};
 /// `run_passes` — это номера до DCE.
 pub fn run_passes(f: &mut SsaFunc) -> Vec<Option<ValueId>> {
     fold_slices(f);
+    forward_spills(f);
     propagate_copies(f);
     fold_conditions(f);
+    fold_relations(f);
+    join_branches(f);
     eliminate_dead(f)
 }

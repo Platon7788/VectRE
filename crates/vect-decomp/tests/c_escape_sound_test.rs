@@ -222,7 +222,7 @@ fn x86_a_past_the_end_pointer_of_a_realigned_array_is_the_same_array() {
     // base −4, align 16: the aligned region ends at −20; esp = −52 after the
     // `sub`, begin = −36, end = −20. Only the first word of the array is
     // touched, so nothing but the shared region joins `end` to `begin`.
-    let call = t.lines().find(|l| l.contains("sub_402000(")).unwrap_or_default();
+    let call = t.lines().find(|l| l.contains("  sub_402000(")).unwrap_or_default();
     assert!(call.contains("&__vect_frame_s_m36[0]"), "{t}");
     assert!(call.contains("&__vect_frame_s_m36[16]"), "{t}");
     assert!(!t.contains("frame top"), "{t}");

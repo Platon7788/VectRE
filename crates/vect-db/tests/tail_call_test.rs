@@ -76,7 +76,10 @@ fn lstop_ends_in_a_tail_call_to_lual_error() {
     assert!(c.done, "{:?}\n{text}", c.diagnostics);
     assert!(!text.contains("__vect_transfer"), "{text}");
     let call = format!("sub_{error:X}(");
-    let line = text.lines().find(|l| l.contains(&call)).unwrap_or_else(|| panic!("{text}"));
+    let line = text
+        .lines()
+        .find(|l| l.starts_with(" ") && l.contains(&call))
+        .unwrap_or_else(|| panic!("{text}"));
     assert!(line.contains("aInterrupted"), "{text}");
 }
 

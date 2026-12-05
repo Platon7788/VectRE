@@ -214,6 +214,23 @@ fn a_region_in_a_dump_folder_takes_its_bitness_and_points_at_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Разрядность написана в манифесте, даже если папку открыть нельзя: здесь в
+/// ней нет ни одного байта процесса.
+#[test]
+fn a_region_in_a_refused_dump_folder_keeps_the_manifests_bitness() {
+    let d = dir("refused");
+    std::fs::write(
+        d.join(crate::MANIFEST_NAME),
+        br#"{"schema_version":1,"process":{"name":"x.exe","bitness":64},"main":{"file":"x.exe"}}"#,
+    )
+    .unwrap();
+    let path = write(&d, "region_0000000000400000_00001000_RX.bin", &code32());
+    assert!(Image::open_path(&d).is_err(), "the folder is refused");
+    let image = Image::open_path(&path).unwrap();
+    assert_eq!((image.bits(), image.region().unwrap().bits_from), (64, BitsFrom::Manifest));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn pe_and_minidump_files_are_not_raw_regions() {
     let d = dir("notraw");

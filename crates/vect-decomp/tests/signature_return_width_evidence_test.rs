@@ -409,11 +409,11 @@ fn a_read_through_a_phi_or_of_edx_is_no_byte_read() {
     });
     let s = site(&hi, 32);
     assert_eq!((s.ret_lo, s.ret_byte, s.ret_hi), (HighHalf::Read, true, HighHalf::Read));
-    // The callee writes `edx` (here a value it compares, no high half of
-    // its own): the reader's `edx` is the high half.
+    // The callee writes `edx` (here a constant it compares, no high half
+    // of its own): the reader's `edx` is the high half.
     let writes = build(32, |a| {
         a.xor(eax, eax)?;
-        a.mov(edx, dword_ptr(ecx + 8))?;
+        a.mov(edx, 8)?;
         a.cmp(ecx, edx)?;
         a.setne(al)?;
         a.ret()

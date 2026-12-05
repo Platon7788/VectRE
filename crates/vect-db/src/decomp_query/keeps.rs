@@ -172,6 +172,44 @@ pub(crate) fn calls_keeping(
     out
 }
 
+/// Of the jumps or calls `list` (address, target) of `caller`, those whose
+/// target provably leaves no trace of the `slot` it receives: known to the
+/// summary (`callee_verdict`), its full summary complete and `slot` among
+/// its `outputs` — neither the target nor anything it reaches reads the
+/// incoming value, and every exit hands back a value that is not it
+/// (`vect_decomp::signature::Summary::outputs`, proven per exit path) — and,
+/// a second barrier beside that proof, `slot` none of its `inputs` (its own
+/// or its callees'): a target reading the value in any way is no clobber,
+/// whatever route of it the output walk missed (review 850a2460 #1). x64
+/// tails into such a target leave `rax` to no one
+/// (`SiteHints::clobbering_tails`); at any other tail the target may read
+/// it, or keep it on some path, handing it to the caller's own callers.
+/// Ascending.
+pub(crate) fn calls_clobbering(
+    db: &dyn Db,
+    img: ImageInput,
+    caller: u64,
+    list: &[(u64, u64)],
+    slot: Varnode,
+) -> Vec<u64> {
+    let mut out: Vec<u64> = list
+        .iter()
+        .filter(|&&(_, target)| {
+            callee_verdict(db, img, caller, target) == Verdict::Known && {
+                let s = summary(db, img, Function::new(db, target));
+                s.done
+                    && s.value.outputs.contains(&slot)
+                    && !s.value.inputs.iter().any(|r| r.overlaps(&slot))
+                    && s.value.keeps(slot).is_none()
+            }
+        })
+        .map(|&(at, _)| at)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Таблица для точек `sites` (адрес, цель, слоты): по точке на известного
 /// вызываемого — правило [`summary`] (`callee_verdict`), — из её слотов те
 /// волатильные, что его полная сводка **доказанно** сохраняет

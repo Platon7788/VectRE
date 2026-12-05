@@ -93,7 +93,7 @@ fn vector_zero_stores(retained: bool) {
             }
             let tree = build_structure(&high.value, Some(&ssa), None, budget());
             let c = emit_c(&high.value, &tree.value, &sig, ssa.entry_addr, bits, None);
-            assert!(c.text.contains("memset("), "{}", c.text);
+            assert!(c.text.contains("memset(__vect_frame_"), "{}", c.text);
             assert!(c.text.contains(", 0, 16)"), "{}", c.text);
             if retained {
                 assert!(c.diagnostics.iter().all(|d| d.kind == DiagnosticKind::Refusal));
@@ -127,6 +127,6 @@ fn unknown_wide_frame_store_still_has_an_explicit_representation_boundary() {
     let high = build_high(&ssa, &frame.value, &abi, &sig, &[], budget());
     let tree = build_structure(&high.value, Some(&ssa), None, budget());
     let c = emit_c(&high.value, &tree.value, &sig, ssa.entry_addr, 64, None);
-    assert!(!c.text.contains("memset("), "{}", c.text);
+    assert!(!c.text.contains("memset(__vect_frame_"), "{}", c.text);
     assert!(c.diagnostics.iter().any(|d| d.kind == DiagnosticKind::Refusal));
 }

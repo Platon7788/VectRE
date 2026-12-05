@@ -20,6 +20,9 @@
 //!   `Unresolved` (проверка `IsProcessorFeaturePresent`, путь `FALSE` не
 //!   пройден) — не факт невозврата: такую функцию решает наша неподвижная
 //!   точка, как любую.
+//! - x86 functions that take their operands on the x87 stack (`_ftol2`,
+//!   `_CIpow`): the lift writes a call of one as the operation
+//!   ([`crate::x87_query`]). A refuted role is not used.
 //! - тела помощников — затравки обнаружения (`crt_bodies`, источник
 //!   `crt_helper`).
 //!
@@ -28,8 +31,12 @@
 
 use std::sync::Arc;
 
-use rdex::facts::{CrtHelperKind, CrtHelpers, HelperBody, HelperExit, MismatchPath, SpEffect};
-use vect_analysis::{CallSpEffects, SpShift};
+use rdex::facts::{
+    CrtHelperKind, CrtHelpers, FrameEffect, HelperBody, HelperExit, MismatchPath, SpEffect,
+    X87Effect, X87Role,
+};
+use vect_analysis::{CallSpEffects, FrameCallEffect, SpShift};
+use vect_ir::ImageHashMap;
 
 use crate::{Db, ImageInput};
 
@@ -60,6 +67,13 @@ pub struct CrtFacts {
     pub direct: Vec<CrtShift>,
     /// То же через ячейку импорта (`call [slot]`).
     pub slots: Vec<CrtShift>,
+    /// x86 SEH helper bodies with observed normal-return frame effects.
+    pub frames: Vec<(u64, FrameCallEffect)>,
+    /// x87 helpers: the address of the body, a thunk or an import slot, what
+    /// it computes ([`vect_lift::x86::X87Helper::new`]), whether runs showed it.
+    pub x87: Vec<(u64, String, bool)>,
+    /// The same for import slots.
+    pub x87_slots: Vec<(u64, String, bool)>,
     /// Начала тел отчёта о сбое /GS с наблюдённым невозвратом: прямые
     /// помощники и цели ветви несовпадения проверки куки.
     pub noreturn: Vec<u64>,
@@ -85,6 +99,26 @@ fn shift_of(kind: &CrtHelperKind, sp: SpEffect) -> Option<SpShift> {
     }
     match sp {
         SpEffect::DownByRegister { register, align } => Some(SpShift { register, align }),
+        _ => None,
+    }
+}
+
+/// What an x87 helper computes, and whether its runs showed all of it.
+fn x87_role(role: X87Role, effect: &X87Effect) -> Option<(String, bool)> {
+    let seen = match effect {
+        X87Effect::Observed(seen) => Some(seen),
+        X87Effect::Refuted { .. } => return None,
+        _ => None,
+    };
+    match role {
+        X87Role::ToInteger { bits, signed } => {
+            // What `cvttsd2si` gives for a NaN and out of range.
+            let indefinite = Some(1u64 << (bits - 1));
+            let same = seen.is_some_and(|s| s.nan == indefinite && s.overflow == indefinite);
+            let sign = if signed { "" } else { "u" };
+            Some((format!("{sign}int{bits}"), same && signed))
+        }
+        X87Role::Math(function) => Some((format!("{function:?}").to_lowercase(), seen.is_some())),
         _ => None,
     }
 }
@@ -145,12 +179,80 @@ pub(crate) fn crt_facts_compute(db: &dyn Db, img: ImageInput) -> CrtFacts {
             }
         }
     }
+    for h in &helpers.x87 {
+        let Some((what, proven)) = x87_role(h.role, &h.effect) else { continue };
+        match &h.body {
+            HelperBody::InImage { rva, thunks } => {
+                let all = std::iter::once(rva).chain(thunks);
+                out.x87.extend(all.map(|t| (at(*t), what.clone(), proven)));
+            }
+            HelperBody::Imported { slot_rva, .. } => {
+                out.x87_slots.push((at(*slot_rva), what, proven));
+            }
+            _ => {}
+        }
+    }
+    if x86 {
+        for h in &helpers.frames {
+            let effect = match &h.effect {
+                FrameEffect::Enter(v) => FrameCallEffect::Enter {
+                    ebp: v.ebp,
+                    esp: v.esp,
+                    locals: v.locals,
+                    saved: v.saved.clone(),
+                    clobbered: v.clobbered.0,
+                },
+                FrameEffect::Leave { restored, clobbered, .. } => {
+                    FrameCallEffect::Leave { restored: restored.clone(), clobbered: clobbered.0 }
+                }
+                _ => continue,
+            };
+            out.frames.push((at(h.rva), effect));
+        }
+        out.frames.sort_unstable_by_key(|(va, _)| *va);
+    }
     CrtFacts {
+        x87: sorted(out.x87),
+        x87_slots: sorted(out.x87_slots),
         direct: sorted(out.direct),
         slots: sorted(out.slots),
+        frames: out.frames,
         noreturn: sorted(out.noreturn),
         bodies: sorted(out.bodies),
     }
+}
+
+/// Direct caller-frame helpers, deliberately distinct from ordinary ABI purges.
+#[salsa::tracked(returns(ref))]
+pub(crate) fn frame_call_effects(
+    db: &dyn Db,
+    img: ImageInput,
+) -> ImageHashMap<u64, FrameCallEffect> {
+    if img.parsed(db).bits() != 32 {
+        return ImageHashMap::default();
+    }
+    crt_facts(db, img).frames.iter().cloned().collect()
+}
+
+pub(crate) fn with_frame_calls(
+    db: &dyn Db,
+    img: ImageInput,
+    low: vect_analysis::LiftedFunc,
+) -> vect_analysis::LiftedFunc {
+    let effects = frame_call_effects(db, img);
+    if effects.is_empty()
+        || !low.ir.ops().any(|(_, op)| {
+            op.code == vect_ir::OpCode::Call
+                && op.inputs.first().is_some_and(|target| {
+                    target.space == vect_ir::Space::Const && effects.contains_key(&target.offset)
+                })
+        })
+    {
+        return low;
+    }
+    // The observation may depend on callees, branches and image data;
+    // the immutable PE certificate cannot attest a patched code image.
+    vect_analysis::apply_frame_calls(low, effects, !img.code_patched(db))
 }
 
 /// Цели вызовов со сдвигом стека — x86-пробы alloca с годным эффектом:

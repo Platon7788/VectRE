@@ -452,7 +452,7 @@ fn a_tail_argument_store_that_divides_is_printed() {
         let (x, y) = (load(h, 0x500000), load(h, 0x500004));
         let q = op(h, OpCode::IntDiv, &[t[0], t[1]], 4);
         let addr = konst(h, 0x500010, 4);
-        h.tail_arg_stores = vec![0x401003];
+        h.silent_stores = vec![0x401003];
         vec![
             assign(v[0], x, 0),
             assign(v[1], y, 1),

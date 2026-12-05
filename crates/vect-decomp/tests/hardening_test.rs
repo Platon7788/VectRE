@@ -399,7 +399,7 @@ fn a_short_block_chain_is_complete() {
 }
 
 /// DEC-4: блок с косвенным вызовом (IAT, виртуальный) — обычный лист, а не
-/// `__opaque_X()`: вызов печатается `((void (*)())(fp))(args)`, дерево полное.
+/// `__opaque_X()`: вызов печатается `((void (*)(uint64_t))fp)(a)`, дерево полное.
 #[test]
 fn an_indirect_call_is_a_leaf_not_an_opaque_region() {
     let mut h = HighFunc::empty();
@@ -436,7 +436,7 @@ fn an_indirect_call_is_a_leaf_not_an_opaque_region() {
     let abi = Abi::for_bits(64);
     let c = emit_c(&h, &p.value, &Signature::bottom(&abi), 0x1000, 64, None);
     assert!(!c.text.contains("__opaque"), "{}", c.text);
-    assert!(c.text.contains("((void (*)())(*(uint64_t *)0x140002000))(a0);"), "{}", c.text);
+    assert!(c.text.contains("((void (*)(uint64_t))(*(uint64_t *)0x140002000))(a0);"), "{}", c.text);
 }
 
 /// DEC-4: `call [slot]` через ячейку IAT — имя импорта из карты `imports`
@@ -496,12 +496,12 @@ fn an_indirect_call_through_an_iat_slot_prints_the_import_name() {
     // assigned (the named call is the slot read).
     assert!(!c.text.contains("v1"), "{}", c.text);
     assert!(c.text.contains("    CloseHandle(a0);"), "{}", c.text);
-    assert!(c.text.contains("((void (*)())(*(uint64_t *)0x140003000))(a0);"), "{}", c.text);
+    assert!(c.text.contains("((void (*)(uint64_t))(*(uint64_t *)0x140003000))(a0);"), "{}", c.text);
 
     // Без карты — прежний текст.
     let plain = emit_c(&h, &p.value, &sig, 0x1000, 64, None);
     assert!(!plain.text.contains("CreateFileW"), "{}", plain.text);
-    assert!(plain.text.contains("((void (*)())(v1))(a0);"), "{}", plain.text);
+    assert!(plain.text.contains("((void (*)(uint64_t))v1)(a0);"), "{}", plain.text);
 }
 
 /// DEC-16: функция без единой ненулевой константы (`L: jmp L`) — `while (1)`

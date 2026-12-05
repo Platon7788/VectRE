@@ -53,6 +53,9 @@ pub fn cfg_config() -> GraphConfig {
     input.node_drag = true;
     GraphConfig {
         input,
+        // Блок показан целиком: крейт по умолчанию прячет строки после 60-й
+        // за «… +N». Рисуются только строки в окне.
+        layout: LayoutConfig { max_body_lines: None, ..LayoutConfig::default() },
         edge_labels: true,
         stats_overlay: false,
         fit_on_change: false,
@@ -457,6 +460,38 @@ mod tests {
             let jz = body.line_ref(1).unwrap();
             assert!(jz.text.contains(&format!("loc_{:X}", base + 5)), "{:?}", jz.text);
         }
+    }
+
+    /// Длинный блок графа виден весь, без «… +N».
+    #[test]
+    fn a_long_block_shows_every_instruction() {
+        const N: u64 = 90;
+        let base = 0x40_1000;
+        let mut snap = snapshot(base, false);
+        let first = snap.listing_insns.remove(0);
+        snap.listing_insns = (0..N)
+            .map(|i| ListingInsn {
+                addr: base + i,
+                text: format!("nop {i}"),
+                bytes: first.bytes.clone(),
+                line: first.line.clone(),
+            })
+            .collect();
+        snap.cfg = vec![CfgBlock { id: 0, start: base, end: base + N, succs: vec![] }];
+        let g = cfg_graph(&snap, 32);
+        let (mut state, cfg) = (GraphState::default(), cfg_config());
+        let rig = egui_test_rig::Rig::new(egui::vec2(2000.0, 3000.0));
+        let mut shapes = String::new();
+        for _ in 0..4 {
+            let out = rig.frame(vec![], |ui| {
+                let theme = crate::theme::graph_theme();
+                let id = egui::Id::unique("g");
+                let _ = egui_graph::graph_view(ui, id, &g, &cfg, theme, &mut state);
+            });
+            shapes = out.texts().concat();
+        }
+        assert!(shapes.contains(&format!("nop {}", N - 1)), "the last line is drawn");
+        assert!(!shapes.contains("… +"), "nothing is hidden");
     }
 
     /// Light-снимок без строк — тело из текста NASM, адрес тот же.

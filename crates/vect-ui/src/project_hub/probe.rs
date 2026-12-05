@@ -11,8 +11,9 @@
 //! разом, так что один поток всегда свободен для дешёвых. Проба с хэшем
 //! отвечает дважды: сразу (без хэша), потом с хэшем.
 //!
-//! Сетевые пути и устройства ([`vect_project::is_share_or_device`]) не
-//! трогаются вовсе — «неизвестно», а не SMB-сессия ради значка в списке.
+//! Путь образца выбрал автор проекта: не обычный локальный
+//! ([`vect_perf::recorded_path`]) не трогается вовсе. Проекты пользователя в
+//! сети — тоже: «неизвестно», а не ожидание сервера ради значка в списке.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read as _;
@@ -21,6 +22,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use sha2::{Digest, Sha256};
+use vect_perf::recorded_path::{PathRefusal, is_own_file, is_plain_text, recorded_path};
 use vect_project::ImageKind;
 
 use super::model::path_key;
@@ -186,6 +188,13 @@ impl Prober {
         self.send(ctx, Cheap::Stat { path: path.to_path_buf(), hash });
     }
 
+    /// То же для пути, записанного в проекте или списке образцов.
+    pub fn want_recorded(&mut self, ctx: &egui::Context, path: &Path, hash: bool) {
+        if is_plain_text(path) {
+            self.want(ctx, path, hash);
+        }
+    }
+
     pub fn want_scan(&mut self, ctx: &egui::Context, dir: &Path) {
         if self.scan_requested.insert(path_key(dir)) {
             self.send(ctx, Cheap::Scan(dir.to_path_buf()));
@@ -232,6 +241,12 @@ impl Prober {
             self.version += 1;
         }
         got
+    }
+
+    /// Просили ли пробу `path`.
+    #[cfg(test)]
+    pub fn asked_for_test(&self, path: &Path) -> bool {
+        self.requested.contains_key(&path_key(path))
     }
 
     #[cfg(test)]
@@ -324,11 +339,21 @@ fn run(shared: &Shared, tx: &Sender<Resp>, ctx: &egui::Context, probes: &Probes)
     }
 }
 
+/// Путь ведёт в сеть или к устройству — сам или через ссылку на нём. Буква
+/// сетевого диска, который подключил пользователь, — нет.
+fn on_the_network(path: &Path) -> bool {
+    recorded_path(path).is_err_and(|refused| {
+        let by_link = refused.leads_to != path;
+        by_link
+            || matches!(refused.why, PathRefusal::Share | PathRefusal::Device | PathRefusal::Link)
+    })
+}
+
 /// Дешёвая проба одного файла: есть ли, размер, вид по магии (без хэша).
 #[must_use]
 pub fn stat_file(path: &Path) -> FileStat {
     let unknown = FileStat { exists: None, size: None, kind: None, sha256: None };
-    if vect_project::is_share_or_device(path) {
+    if on_the_network(path) {
         return unknown;
     }
     let Ok(meta) = std::fs::metadata(path) else {
@@ -360,7 +385,7 @@ pub fn stat_file(path: &Path) -> FileStat {
 /// sha256 файла (дорого: читается весь). `None` — не прочитан.
 #[must_use]
 pub fn hash_file(path: &Path) -> Option<[u8; 32]> {
-    if vect_project::is_share_or_device(path) {
+    if on_the_network(path) {
         return None;
     }
     if path.is_dir() {
@@ -395,7 +420,7 @@ fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> usize {
 /// `*.vectre` непосредственно в `dir` (без обхода вглубь), по имени.
 #[must_use]
 pub fn scan_dir(dir: &Path) -> Vec<PathBuf> {
-    if vect_project::is_share_or_device(dir) {
+    if on_the_network(dir) {
         return Vec::new();
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -406,7 +431,7 @@ pub fn scan_dir(dir: &Path) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| {
             p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("vectre"))
-                && p.is_file()
+                && is_own_file(p)
         })
         .collect();
     out.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
@@ -471,6 +496,25 @@ mod tests {
         let s = stat_file(Path::new(r"\\host\share\a.exe"));
         assert_eq!(s.exists, None);
         assert_eq!(hash_file(Path::new(r"\\host\share\a.exe")), None);
+    }
+
+    /// Обычный путь со ссылкой, чью цель правило не пропускает (Windows её
+    /// открывает, и она на этом диске): проба по ней не идёт.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_out_of_this_machine_is_not_followed() {
+        let dir = temp_dir("link");
+        let real = dir.join("real.exe");
+        std::fs::write(&real, b"MZ").expect("write");
+        let (link, project) = (dir.join("sample.exe"), dir.join("p.vectre"));
+        for link in [&link, &project] {
+            if !crate::odd_link::odd_link(&real, link) {
+                return;
+            }
+        }
+        assert_eq!((stat_file(&link).exists, hash_file(&link)), (None, None));
+        assert!(scan_dir(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Хэш, который держат, пока тест не отпустит.

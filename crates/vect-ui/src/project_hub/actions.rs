@@ -300,7 +300,7 @@ fn rename(
         return;
     }
     // Файл с таким именем уже на диске — отказ сразу, а не на «Принять».
-    let on_disk = to.exists() && !same_path(&to, from);
+    let on_disk = is_taken(&to) && !same_path(&to, from);
     if on_disk {
         state.report(locale, Some(Reject::ProjectExists));
         return;
@@ -320,6 +320,11 @@ fn rename(
     }
 }
 
+/// Имя в папке занято — файлом или ссылкой; сама ссылка не проходится.
+fn is_taken(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 pub(super) fn new_project(
     state: &mut ProjectModalState,
     env: &HubEnv<'_>,
@@ -327,7 +332,7 @@ pub(super) fn new_project(
     locale: Locale,
 ) {
     let dir = env.settings.resolved_projects_dir();
-    let path = model::unique_project_path(&dir, &state.view, &|p: &Path| p.exists());
+    let path = model::unique_project_path(&dir, &state.view, &is_taken);
     let r = state.with_base(current, |plan, base| plan.push(base, Op::CreateProject(path.clone())));
     match r {
         Ok(_) => {

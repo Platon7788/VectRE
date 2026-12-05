@@ -94,6 +94,7 @@ fn a_double_passed_in_xmm1_is_the_scalar() {
 {text}"
     );
     assert!(!text.contains("__vect_unknown"), "{text}");
+    assert!(text.contains("v4 = *(double *)a1;"), "{text}");
 }
 
 #[test]
@@ -116,6 +117,7 @@ fn a_low_lane_replaced_by_movlpd_and_passed_on_is_the_scalar() {
 {text}"
     );
     assert!(!text.contains("__vect_unknown"), "{text}");
+    assert!(text.contains("v6 = *(double *)a1;"), "{text}");
 }
 
 #[test]
@@ -147,6 +149,7 @@ fn a_double_returned_in_xmm0_and_stored_is_the_scalar() {
 {text}"
     );
     assert!(!text.contains("__vect_unknown"), "{text}");
+    assert!(text.contains("double v13;") && text.contains("*(double *)a1 = v13;"), "{text}");
 }
 
 /// `xorps xmm0, xmm0; movsd [rcx], xmm0`: the low eight bytes of a 16-byte
@@ -333,7 +336,11 @@ fn a_returned_packed_sum_over_a_scalar_lane_is_the_scalar_sum() {
     let st = build_structure(&high, Some(&ssa), None, budget()).value;
     let c = emit_c(&high, &st, &sig, base, 64, None);
     assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
-    assert!(!c.text.contains("__vect_unknown") && c.text.contains("addsd"), "{}", c.text);
+    assert!(
+        !c.text.contains("__vect_unknown") && c.text.contains("*(double *)a0 + a1"),
+        "{}",
+        c.text
+    );
 }
 
 /// `luaV_mod`: `cqo; idiv r9` divides the sign-extended `rdx:rax` — the
@@ -409,7 +416,7 @@ fn a_loop_carried_double_on_x86_is_the_scalar() {
         a.ret()
     });
     assert!(diags.is_empty(), "{diags:?}\n{text}");
-    assert!(!text.contains("__vect_unknown") && text.contains("addsd"), "{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains(" + *(double *)v6"), "{text}");
 }
 
 /// A join of a loaded double and its product (`movsd`, then `mulsd` on one
@@ -428,7 +435,7 @@ fn a_double_merged_at_a_join_is_the_scalar() {
         a.ret()
     });
     assert!(diags.is_empty(), "{diags:?}\n{text}");
-    assert!(!text.contains("__vect_unknown") && text.contains("mulsd"), "{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains(" * *(double *)a1"), "{text}");
 }
 
 /// The same group stored whole (`movups`): the upper lane is observed, so
@@ -466,7 +473,7 @@ fn a_packed_int_convert_read_low_is_the_scalar_convert() {
         a.ret()
     });
     assert!(diags.is_empty(), "{diags:?}\n{text}");
-    assert!(!text.contains("__vect_unknown") && text.contains("cvtsi322sd"), "{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains("= (double)(int32_t)"), "{text}");
     let (text, diags) = c_of(32, |a| {
         a.mov(ecx, dword_ptr(esp + 4))?;
         a.movd(xmm1, dword_ptr(esp + 8))?;
@@ -477,7 +484,7 @@ fn a_packed_int_convert_read_low_is_the_scalar_convert() {
         a.ret()
     });
     assert!(diags.is_empty(), "{diags:?}\n{text}");
-    assert!(!text.contains("__vect_unknown") && text.contains("cvtsi322sd"), "{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains("= (double)(int32_t)"), "{text}");
 }
 
 /// `cvtps2pd` of a `float`: the low lane is `cvtss2sd`.
@@ -491,7 +498,7 @@ fn a_packed_float_widening_read_low_is_cvtss2sd() {
         a.ret()
     });
     assert!(diags.is_empty(), "{diags:?}\n{text}");
-    assert!(!text.contains("__vect_unknown") && text.contains("cvtss2sd"), "{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains("= (double)*(float *)a1"), "{text}");
 }
 
 /// An `int` function that copies a double on one path: at the return, the
@@ -531,5 +538,5 @@ fn a_float_merged_at_a_join_narrows_to_four_bytes() {
         a.ret()
     });
     assert!(diags.is_empty(), "{diags:?}\n{text}");
-    assert!(!text.contains("__vect_unknown") && text.contains("mulss"), "{text}");
+    assert!(!text.contains("__vect_unknown") && text.contains(" * *(float *)a1"), "{text}");
 }

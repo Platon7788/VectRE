@@ -1,20 +1,28 @@
-//! Real C runtime closure for emitted memcpy calls, without a CRT dependency.
+//! The C runtime the compiled text may call: `memcpy` and `memset`, real
+//! code in an object of its own. It is no part of the text under test, so it
+//! declares nothing for it and cannot clash with its declarations.
+use super::*;
 
-/// Append the definition so existing `cl_od_obj` callers still enter the first
-/// function's .text. Volatile byte accesses keep /O2 from rewriting this loop
-/// as a recursive call to the memcpy implementation itself.
-pub(super) fn with_memcpy(source: &str) -> String {
-    format!("{source}\n{MEMCPY}")
+/// The runtime object of a `bits`-bit link, compiled once per process.
+pub(super) fn object(bits: u32) -> Result<&'static [u8], String> {
+    static OBJECTS: [OnceLock<Result<Vec<u8>, String>>; 2] = [OnceLock::new(), OnceLock::new()];
+    let object = OBJECTS[usize::from(bits == 64)].get_or_init(|| compile_od(RUNTIME, bits));
+    object.as_deref().map_err(Clone::clone)
 }
 
-const MEMCPY: &str = r#"
+/// Volatile byte accesses keep the compiler from rewriting a loop as a call
+/// to the function itself.
+const RUNTIME: &str = r#"
 #include <stddef.h>
-#include <string.h>
-#pragma function(memcpy)
 void *memcpy(void *destination, const void *source, size_t length) {
     volatile unsigned char *out = (volatile unsigned char *)destination;
     const volatile unsigned char *in = (const volatile unsigned char *)source;
     for (size_t i = 0; i < length; ++i) out[i] = in[i];
+    return destination;
+}
+void *memset(void *destination, int value, size_t length) {
+    volatile unsigned char *out = (volatile unsigned char *)destination;
+    for (size_t i = 0; i < length; ++i) out[i] = (unsigned char)value;
     return destination;
 }
 "#;
@@ -41,18 +49,8 @@ uintptr_t probe(uintptr_t destination, uintptr_t source, uintptr_t length) {
             }
             for opt in ["/Od", "/O2"] {
                 let object = compile_opt(source, bits, opt).unwrap();
-                let coff = load_coff(&object).unwrap_or_else(|error| {
-                    let file = object::File::parse(object.as_slice()).unwrap();
-                    for symbol in file.symbols() {
-                        eprintln!(
-                            "{} {:?} {:#x}",
-                            symbol.name().unwrap_or("?"),
-                            symbol.section(),
-                            symbol.address()
-                        );
-                    }
-                    panic!("{bits} {opt}: {error}")
-                });
+                let coff =
+                    load_coff(&object).unwrap_or_else(|error| panic!("{bits} {opt}: {error}"));
                 // Check both the emitted call and the runtime function itself:
                 // compiler inlining of probe cannot mask a broken closure.
                 for name in ["probe", "memcpy"] {

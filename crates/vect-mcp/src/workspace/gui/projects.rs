@@ -3,6 +3,8 @@
 //! одном проекте. Догадки нет: несколько открытых и проект не назван — отказ
 //! со списком.
 
+use vect_perf::recorded_path::asked_path;
+
 use super::*;
 use crate::workspace::ids::project_label;
 
@@ -46,9 +48,7 @@ fn find_project(ctx: &GuiContext, asked: &str) -> Result<PathBuf, String> {
             by_name.iter().map(|p| p.path.display().to_string()).collect::<Vec<_>>().join(", ")
         ));
     }
-    if !vect_project::is_share_or_device(as_path)
-        && let Some(p) = ctx.projects.iter().find(|p| paths_eq(&p.path, as_path))
-    {
+    if let Some(p) = ctx.projects.iter().find(|p| paths_eq(&p.path, as_path)) {
         return Ok(p.path.clone());
     }
     Err(format!("project {asked} is not open in the GUI; open projects: {}", open_list(ctx)))
@@ -140,16 +140,17 @@ impl Gui {
 
     fn same_project(&self, path: &Path, verb: &str) -> Result<ProjectInfo, ProjectFailure> {
         let shown = path.to_string_lossy().into_owned();
-        if vect_project::is_share_or_device(path) {
+        let ctx = self.link.context();
+        let open = ctx.projects.iter().find(|p| paths_eq(&p.path, path));
+        if open.is_none() && asked_path(path).is_err() {
             return Err(ProjectFailure::NotAFile { path: shown });
         }
-        let ctx = self.link.context();
         if ctx.projects.is_empty() {
             return Err(ProjectFailure::Gui(format!(
                 "the GUI has no project open: {verb} {shown} in the GUI"
             )));
         }
-        match ctx.projects.iter().find(|p| paths_eq(&p.path, path)) {
+        match open {
             Some(p) => Ok(ProjectInfo { path: shown, images: p.images }),
             None => Err(ProjectFailure::Gui(format!(
                 "the GUI has {} open: {verb} {shown} in the GUI",

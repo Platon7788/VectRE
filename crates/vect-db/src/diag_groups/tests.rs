@@ -127,3 +127,30 @@ fn f22_levels_of_type_recovery_and_machine_lines() {
     );
     assert_eq!(diagnostic_level(&line), DiagLevel::Info);
 }
+
+/// Q1 (владелец 2026-12-02): `PE0032` (rdex `Degraded`) — предупреждение
+/// «покрытие C++-обработчиков неизвестно», не отказ.
+#[test]
+fn unknown_cxx_handler_coverage_is_a_warning_not_a_refusal() {
+    let l = "PE0032: 2 handler(s) used by 5 function(s) were not classified";
+    assert_eq!(diagnostic_level(l), DiagLevel::Warn);
+    let groups = group_diagnostics(&lines(&[l, l]));
+    assert_eq!(groups[0].level, DiagLevel::Warn);
+    assert_eq!((groups[0].code.as_deref(), groups[0].count()), (Some("PE0032"), 2));
+    let c = diagnostic_counts(&groups);
+    assert_eq!((c.info, c.warn, c.error), (0, 2, 0));
+}
+
+/// Уровень группы — самой громкой строки, в любом порядке строк.
+#[test]
+fn a_group_is_as_loud_as_its_loudest_line() {
+    let degraded = "unread tail (PE0002)".to_owned();
+    let refused = format!("loader table {} (PE0002)", vect_image::SEEDS_REFUSED);
+    assert_eq!(diagnostic_level(&degraded), DiagLevel::Warn);
+    assert_eq!(diagnostic_level(&refused), DiagLevel::Error);
+    for v in [[&degraded, &refused], [&refused, &degraded]] {
+        let groups = group_diagnostics(&v.map(Clone::clone));
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert_eq!(groups[0].level, DiagLevel::Error, "{groups:?}");
+    }
+}

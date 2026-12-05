@@ -193,6 +193,7 @@ pub(super) fn payload_unshared(
         let Some(op) = def_op(ssa, defs, cur) else { return true };
         if uses.stores.contains(&op.addr)
             || flags_folded(ssa, defs, cur, op)
+            || flags_byte(ssa, defs, op)
             || other_half_read(ssa, defs, cur, op, uses, hi, feeds_hi)
         {
             return false;
@@ -245,6 +246,22 @@ fn flags_folded(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId, op: 
         ) && matches!(o.inputs.as_slice(),
             [Operand::Value(y), Operand::Const { value, .. }] if y == x && value & mask == k)
     })
+}
+
+/// The byte `lahf` makes of the flags: `2 | CF | PF << 2 | …`. Code asks for it
+/// to test it, and the passes answer the test without it
+/// (`vect_analysis::fold_relations`).
+fn flags_byte(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], op: &SsaOp) -> bool {
+    let (mut cur, mut ors) = (op, 0);
+    while cur.code == OpCode::IntOr && cur.addr == op.addr {
+        ors += 1;
+        match cur.inputs.first().and_then(as_value).and_then(|v| def_op(ssa, defs, v)) {
+            Some(next) => cur = next,
+            None => return false,
+        }
+    }
+    let base = matches!(cur.inputs[..], [Operand::Const { value: 2, size: 1 }]);
+    ors == 5 && cur.code == OpCode::Copy && base
 }
 
 /// `v` is a half of a double-width product or a quotient or remainder (a
@@ -460,6 +477,14 @@ fn upper_word(
         }
         _ => false,
     }
+}
+
+/// Whether `v` is what a register holds by accident.
+pub(super) fn left_over(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId) -> bool {
+    let op = def_op(ssa, defs, v);
+    op.is_some_and(
+        |op| matches!(op.code, OpCode::Intrinsic(id) if vect_lift::x86::is_left_over(id)),
+    )
 }
 
 /// A sixteen-byte block value in an `xmm` register: loaded whole from

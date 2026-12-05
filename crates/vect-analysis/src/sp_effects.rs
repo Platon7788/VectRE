@@ -61,17 +61,20 @@ fn shift_of(ops: &[&Op], effects: &CallSpEffects) -> Option<SpShift> {
                 return effects.direct.get(&target.offset).copied();
             }
             OpCode::CallInd => {
-                let via = *op.inputs.first()?;
-                let addr = ops
-                    .iter()
-                    .find(|o| o.code == OpCode::Load && o.output == Some(via))
-                    .and_then(|o| o.inputs.first().copied())?;
-                return effects.slots.get(&constant(ops, addr)?).copied();
+                return effects.slots.get(&slot_of(ops, op)?).copied();
             }
             _ => {}
         }
     }
     None
+}
+
+/// Ячейка, через которую идёт `transfer` (`call [slot]`, `jmp [slot]`) —
+/// последняя операция инструкции `ops`.
+pub(crate) fn slot_of(ops: &[&Op], transfer: &Op) -> Option<u64> {
+    let via = *transfer.inputs.first()?;
+    let load = ops.iter().find(|o| o.code == OpCode::Load && o.output == Some(via))?;
+    constant(ops, *load.inputs.first()?)
 }
 
 /// Значение варнода `vn` внутри инструкции `ops`: константа или временная,

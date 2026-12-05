@@ -30,6 +30,8 @@ pub(super) struct Seeds {
     /// PE-файл из папки дампа (путь, база и размер модуля): его затравки
     /// паспорта читаются с семенами, не при открытии (F24).
     pub(super) module_file: Option<(std::path::PathBuf, u64, u64)>,
+    /// Одно открытие её папки: затравки паспорта и соседи — лениво.
+    pub(super) folder: OnceLock<crate::snapshot::passport::FolderRead>,
     read: OnceLock<Read>,
 }
 
@@ -79,7 +81,7 @@ impl Image {
                 let parsed = dirs.parsed(pe);
                 let loader = seeds::seeds_of_pe(&parsed, dirs, cancel)?;
                 let pointer = seeds::pointer_table_seeds_of_pe(&parsed, dirs, cancel)?;
-                let mut notes: Vec<String> = loader.refused.into_iter().collect();
+                let mut notes = loader.refused;
                 notes.extend(pointer.refused);
                 let tables = merge_seeds(loader.items, pointer.items);
                 Read { items: merge_seeds(tables, self.seeds.extra.clone()), notes }
@@ -89,8 +91,8 @@ impl Image {
         // Затравки паспорта PE-файла из папки дампа: адрес, который уже
         // назвала таблица загрузчика PE, остаётся за ней.
         if let Some(p) = self.module_passport() {
-            read.items = merge_seeds(std::mem::take(&mut read.items), p.seeds);
-            read.notes.push(p.note);
+            read.items = merge_seeds(std::mem::take(&mut read.items), p.seeds.clone());
+            read.notes.push(p.note.clone());
         }
         // Два потока, спросившие разом, считают одно и то же: остаётся первое.
         Ok(self.seeds.read.get_or_init(|| read))

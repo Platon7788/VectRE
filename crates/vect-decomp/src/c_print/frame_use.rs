@@ -147,13 +147,13 @@ impl Escaped {
     }
 }
 
-/// `s` is a store folded into a tail call's argument
-/// ([`HighFunc::tail_arg_stores`]) that evaluates no division that may
-/// trap: elided, the call's argument stands for the value, read at the call
-/// — past what runs between — so a division's trap would move or vanish.
-pub(super) fn tail_arg_store(high: &HighFunc, s: &Stmt) -> bool {
+/// `s` is a store whose value prints where it is used
+/// ([`HighFunc::silent_stores`]) that evaluates no division that may
+/// trap: elided, the use (a tail call's argument) stands for the value, read
+/// past what runs between, so a division's trap would move or vanish.
+pub(super) fn silent_store(high: &HighFunc, s: &Stmt) -> bool {
     let Stmt::Store { addr, val, addr_insn, .. } = s else { return false };
-    high.tail_arg_stores.binary_search(addr_insn).is_ok()
+    high.silent_stores.binary_search(addr_insn).is_ok()
         && [*addr, *val].into_iter().all(|e| {
             let mut found = Vec::new();
             crate::high::division::divisions(high, e, true, &mut found).is_some()
@@ -367,9 +367,9 @@ impl FrameUse {
                 }
             }
             // A store folded into a tail call's argument
-            // ([`tail_arg_store`]) is not printed: its slot is no local of
+            // ([`silent_store`]) is not printed: its slot is no local of
             // this function; the value is the call's argument.
-            Stmt::Store { val, .. } if tail_arg_store(high, s) => {
+            Stmt::Store { val, .. } if silent_store(high, s) => {
                 self.walk(high, abi, *val, true);
             }
             Stmt::Store { addr, val, size, class, addr_insn } => {
@@ -530,10 +530,10 @@ impl FrameUse {
 
     /// Запись не печатается: сохранение callee-saved, служебная запись
     /// адреса стека в мёртвый слот кадра или запись, только отдающая
-    /// хвостовому вызову аргумент ([`HighFunc::tail_arg_stores`]: значение
+    /// хвостовому вызову аргумент ([`HighFunc::silent_stores`]: значение
     /// уже напечатано аргументом вызова).
     pub(super) fn elides_store(&self, high: &HighFunc, s: &Stmt, abi: &Abi) -> bool {
-        tail_arg_store(high, s)
+        silent_store(high, s)
             || self.saves.is_save(high, s, abi)
             || frame_address_store(high, s, abi)
                 .is_some_and(|k| self.dead_address_slots.contains(&k))

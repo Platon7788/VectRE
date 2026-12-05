@@ -15,8 +15,8 @@ pub mod states;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
-use vect_ir::ImageHashMap;
 use vect_ir::{BlockIr, CallKeeps, FuncIr, Op, OpCode, Space, Varnode};
+use vect_ir::{ImageHashMap, ImageHashSet};
 
 use eval::{divide, eval, mask};
 
@@ -114,6 +114,10 @@ impl Segment {
     }
 }
 
+/// The result of an intrinsic over its inputs, if known
+/// ([`Machine::set_intrinsics`]).
+pub type Intrinsics = fn(vect_ir::IntrinsicId, &[u128]) -> Option<u128>;
+
 /// Состояние, на котором исполняется VIR.
 ///
 /// Регистровый файл — плоский массив байтов, и это то, что делает субрегистры
@@ -151,6 +155,8 @@ pub struct Machine {
     lazy_memory: bool,
     /// Непрозрачные интринсики: см. [`Machine::set_opaque_intrinsics`].
     opaque_intrinsics: bool,
+    /// См. [`Machine::set_intrinsics`].
+    intrinsics: Option<Intrinsics>,
     /// Сколько байт аргументов снимает вызываемый — по адресу инструкции
     /// вызова (B1, задача 3b): `ret N` у stdcall и у CRT-хелперов вроде
     /// `_allmul`. См. [`Machine::set_purges`].
@@ -158,6 +164,8 @@ pub struct Machine {
     /// Что вызов не портит (CS-3) — та же таблица, с которой построена SSA.
     /// См. [`Machine::set_call_keeps`].
     call_keeps: CallKeeps,
+    /// See [`Machine::set_joined_jumps`].
+    joined_jumps: ImageHashSet<u64>,
 }
 
 impl Machine {
@@ -172,8 +180,10 @@ impl Machine {
             bits: 64,
             lazy_memory: false,
             opaque_intrinsics: false,
+            intrinsics: None,
             purges: ImageHashMap::default(),
             call_keeps: CallKeeps::default(),
+            joined_jumps: ImageHashSet::default(),
         }
     }
 
@@ -193,6 +203,12 @@ impl Machine {
     /// сохранённого слота за вызовом. Пустая таблица — порча по ABI.
     pub fn set_call_keeps(&mut self, keeps: CallKeeps) {
         self.call_keeps = keeps;
+    }
+
+    /// Conditional jumps that SSA joined with the one before them: they take no
+    /// fuel, so both sides of a comparison run out of it at one place.
+    pub fn set_joined_jumps(&mut self, jumps: ImageHashSet<u64>) {
+        self.joined_jumps = jumps;
     }
 
     /// Ленивая память: байт, которого машина не видела, не отказ, а
@@ -229,6 +245,11 @@ impl Machine {
     /// интринсика нет): по умолчанию выключено.
     pub fn set_opaque_intrinsics(&mut self, opaque: bool) {
         self.opaque_intrinsics = opaque;
+    }
+
+    /// `compute` gives the results of the intrinsics it knows.
+    pub fn set_intrinsics(&mut self, compute: Intrinsics) {
+        self.intrinsics = Some(compute);
     }
 
     /// Режим исполнения — 64 (по умолчанию) или 32. Нужен модели вызова:
@@ -549,15 +570,18 @@ impl Machine {
                 }
                 Ok(())
             }
-            OpCode::Intrinsic(id) => match op.output {
-                Some(out) if self.opaque_intrinsics => {
-                    let inputs = (0..op.inputs.len())
-                        .map(|i| self.input_wide(op, i))
-                        .collect::<Result<Vec<u128>, _>>()?;
-                    self.write_wide(&out, clobber::synthetic_intrinsic(id.0, &inputs, out.size))
-                }
-                _ => Err(InterpError::Unsupported(op.code)),
-            },
+            OpCode::Intrinsic(id) => {
+                let out = op.output.ok_or(InterpError::Unsupported(op.code))?;
+                let inputs = (0..op.inputs.len())
+                    .map(|i| self.input_wide(op, i))
+                    .collect::<Result<Vec<u128>, _>>()?;
+                let value =
+                    self.intrinsics.and_then(|compute| compute(id, &inputs)).or_else(|| {
+                        let opaque = || clobber::synthetic_intrinsic(id.0, &inputs, out.size);
+                        self.opaque_intrinsics.then(opaque)
+                    });
+                self.write_wide(&out, value.ok_or(InterpError::Unsupported(op.code))?)
+            }
             // Деление — единственная арифметика, у которой есть исход «нет
             // значения». `eval` такого исхода не знает и знать не должен:
             // его `None` значит «опкод не вычисляется». Поэтому перехват
@@ -788,7 +812,7 @@ impl Machine {
         };
         let mut spent = 0usize;
         loop {
-            if is_control(ops[pc]) {
+            if is_control(ops[pc]) && !self.joined_jumps.contains(&addrs[pc]) {
                 if spent == fuel {
                     return Err(InterpError::OutOfFuel { fuel, at: Some(addrs[pc]) });
                 }

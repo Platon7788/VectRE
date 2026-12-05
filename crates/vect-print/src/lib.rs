@@ -799,15 +799,23 @@ pub fn structure(
 // Ядро C живёт в `vect_decomp::emit_c`; здесь только заголовок CLI и диагностики.
 // Спаны в stdout не валятся (спек §6).
 
+/// `complete`; `approximate` — the whole function, with floating-point numbers
+/// whose last digits may differ; `partial` — something is missing.
+fn completeness(d: &Partial<Decompiled>) -> &'static str {
+    match d.done {
+        true => "complete",
+        false if d.is_approximate() => "approximate",
+        false => "partial",
+    }
+}
+
 /// Текст подкоманды `decompile`.
 ///
-/// `complete` / `partial` — из `done`: отказ разбора это ответ, а не ошибка.
-/// Тело — C из [`Decompiled::text`]; слова дерева B3 (`then:`) сюда не попадают.
+/// `complete`, `approximate` (only the last digits of floating-point numbers may
+/// differ) or `partial` follows the address. Тело — C из
+/// [`Decompiled::text`]; слова дерева B3 (`then:`) сюда не попадают.
 pub fn decompile_text(path: &str, bits: u32, addr: u64, d: &Partial<Decompiled>) -> String {
-    let mut out = format!(
-        "{path}: {bits}-bit, decompile of {addr:#x} ({})\n",
-        if d.done { "complete" } else { "partial" }
-    );
+    let mut out = format!("{path}: {bits}-bit, decompile of {addr:#x} ({})\n", completeness(d));
     out.push_str(&d.value.text);
     if !d.value.text.is_empty() && !d.value.text.ends_with('\n') {
         out.push('\n');
@@ -832,10 +840,7 @@ pub fn deobf_recovered(ds: &[Diagnostic]) -> Vec<String> {
 /// Диагностики (`recovered` / Flattening / OpaquePredicate / VmDispatcher)
 /// и краткий C. `complete` / `partial` — из `done`, как у `decompile`.
 pub fn deobf_text(path: &str, bits: u32, addr: u64, d: &Partial<Decompiled>) -> String {
-    let mut out = format!(
-        "{path}: {bits}-bit, deobf of {addr:#x} ({})\n",
-        if d.done { "complete" } else { "partial" }
-    );
+    let mut out = format!("{path}: {bits}-bit, deobf of {addr:#x} ({})\n", completeness(d));
     out.push_str(&diagnostics_text(&d.diagnostics));
     out.push_str(&d.value.text);
     if !d.value.text.is_empty() && !d.value.text.ends_with('\n') {

@@ -229,8 +229,6 @@ impl Plan {
         let mut steps = Vec::new();
         for (seq, op) in &self.ops {
             // Что нужно знать о состоянии *до* правки — снять до `apply`.
-            let unreadable = matches!(op, Op::DeleteProject(p)
-                if matches!(view.project(p).map(|p| &p.samples), Some(SamplesView::Failed(_))));
             let freed: Vec<Effect> = match op {
                 Op::DeleteProject(p) => match view.project(p).map(|p| &p.samples) {
                     Some(SamplesView::Ready(samples)) => samples
@@ -263,12 +261,10 @@ impl Plan {
                     label: format!("{} → {}", project_label(from), project_label(to)),
                 }),
                 // Писатель перечитает список семплов перед удалением и
-                // вернёт его (свежее, чем проекция): `unreadable_ok` —
-                // пользователь подтвердил удаление нечитаемого проекта.
+                // вернёт его (свежее, чем проекция).
                 Op::DeleteProject(p) => steps.push(Step {
                     action: Some(Action::File(ProjectFileOp::Delete {
                         path: p.clone(),
-                        unreadable_ok: unreadable,
                         // Каталог хранилищ знает App — ставит при отправке.
                         samples_dir: None,
                     })),

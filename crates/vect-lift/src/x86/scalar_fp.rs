@@ -1,4 +1,4 @@
-//! What a scalar SSE floating-point intrinsic computes, for consumers that
+//! What a scalar SSE or x87 floating-point intrinsic computes, for consumers that
 //! print or evaluate it.
 //!
 //! The lifter keeps these instructions as `INTRINSIC` nodes numbered by their
@@ -56,6 +56,139 @@ pub enum FpOp {
     /// in raising invalid on a quiet NaN, which is masked by default: the
     /// flags are the same.)
     Compare { width: u16 },
+    /// What two floating values are to each other: one byte, 1 when the
+    /// outcome of comparing the inputs `(a, b)` is among `outcomes`.
+    Relation { width: u16, outcomes: Outcomes },
+    /// `fld m64`: a `double` with a signalling NaN made quiet.
+    Quiet,
+    /// A function of the C library, on one `double` or two
+    /// ([`super::X87Helper`]).
+    Math { function: &'static str, binary: bool },
+}
+
+/// A set of outcomes of comparing two floating values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Outcomes(u8);
+
+impl Outcomes {
+    pub const NONE: Self = Self(0);
+    pub const LESS: Self = Self(1);
+    pub const EQUAL: Self = Self(2);
+    pub const GREATER: Self = Self(4);
+    /// An operand is a NaN.
+    pub const UNORDERED: Self = Self(8);
+    /// The four outcomes one by one.
+    pub const EACH: [Self; 4] = [Self::LESS, Self::EQUAL, Self::GREATER, Self::UNORDERED];
+
+    #[must_use]
+    pub const fn or(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Every outcome that is not in the set.
+    #[must_use]
+    pub const fn others(self) -> Self {
+        Self(!self.0 & 15)
+    }
+
+    #[must_use]
+    pub const fn contains(self, one: Self) -> bool {
+        self.0 & one.0 == one.0
+    }
+
+    /// The outcome of comparing `a` with `b`.
+    #[must_use]
+    pub fn of(a: f64, b: f64) -> Self {
+        match a.partial_cmp(&b) {
+            Some(std::cmp::Ordering::Less) => Self::LESS,
+            Some(std::cmp::Ordering::Equal) => Self::EQUAL,
+            Some(std::cmp::Ordering::Greater) => Self::GREATER,
+            None => Self::UNORDERED,
+        }
+    }
+}
+
+impl FpFlag {
+    /// The outcomes that set the flag.
+    #[must_use]
+    pub const fn outcomes(self) -> Outcomes {
+        match self {
+            Self::Carry => Outcomes::LESS.or(Outcomes::UNORDERED),
+            Self::Parity => Outcomes::UNORDERED,
+            Self::Zero => Outcomes::EQUAL.or(Outcomes::UNORDERED),
+        }
+    }
+}
+
+/// A number above iced's encodings: the relations.
+const RELATION: u32 = 0xFFFB;
+
+/// The node of [`FpOp::Relation`]: `a` and `b` are `width` bytes wide.
+#[must_use]
+pub fn relation(width: u16, outcomes: Outcomes) -> IntrinsicId {
+    let wide = if width == 8 { 16 } else { 0 };
+    super::opaque::part(RELATION, 1 + u32::from(outcomes.0) + wide)
+}
+
+fn relation_of(id: IntrinsicId) -> Option<FpOp> {
+    let (RELATION, part) = super::opaque::encoding(id) else { return None };
+    let part = part.checked_sub(1)?;
+    let width = if part & 16 == 0 { 4 } else { 8 };
+    Some(FpOp::Relation { width, outcomes: Outcomes((part & 15) as u8) })
+}
+
+/// Whether the x87 node `id` rounds as the control word says: its result is a
+/// `double` in the model only. Each is also a [`scalar_fp`] operation.
+#[must_use]
+pub fn rounds_by_control_word(id: IntrinsicId) -> bool {
+    let Ok(code) = Code::try_from(id.0 as usize) else { return false };
+    matches!(
+        code,
+        Code::Fadd_st0_sti
+            | Code::Fsub_st0_sti
+            | Code::Fmul_st0_sti
+            | Code::Fdiv_st0_sti
+            | Code::Fsqrt
+    )
+}
+
+/// The value of a node whose result is the same on every processor and under
+/// every control word; `None` for the others. `inputs` are the operands' bits.
+#[must_use]
+pub fn exact_value(id: IntrinsicId, inputs: &[u128]) -> Option<u128> {
+    let double = |k: usize| inputs.get(k).map(|v| f64::from_bits(*v as u64));
+    let pair = |width: u16| {
+        Some(match width {
+            8 => (double(0)?, double(1)?),
+            _ => {
+                let float = |k: usize| inputs.get(k).map(|v| f32::from_bits(*v as u32).into());
+                (float(0)?, float(1)?)
+            }
+        })
+    };
+    // The decoder names an ignored destination lane first.
+    let source = *inputs.last()?;
+    Some(match scalar_fp(id)? {
+        FpOp::Quiet => {
+            let bits = source as u64;
+            let quiet = if f64::from_bits(bits).is_nan() { 1 << 51 } else { 0 };
+            (bits | quiet).into()
+        }
+        FpOp::Compare { width } => {
+            let (a, b) = pair(width)?;
+            let outcome = Outcomes::of(a, b);
+            let flags = [FpFlag::Carry, FpFlag::Parity, FpFlag::Zero];
+            (0..).zip(flags).fold(0, |all, (k, flag)| {
+                all | u128::from(flag.outcomes().contains(outcome)) << (8 * k)
+            })
+        }
+        FpOp::Relation { width, outcomes } => {
+            let (a, b) = pair(width)?;
+            outcomes.contains(Outcomes::of(a, b)).into()
+        }
+        FpOp::FromInt { int_width: 4, width: 8 } => f64::from(source as i32).to_bits().into(),
+        _ => return None,
+    })
 }
 
 /// A flag a scalar compare sets.
@@ -84,13 +217,23 @@ pub fn compare_flag(offset: u64) -> Option<FpFlag> {
 impl FpOp {
     /// Whether the destination lane's old value is an operand.
     pub fn reads_dest(self) -> bool {
-        matches!(self, FpOp::Bin { .. } | FpOp::Compare { .. })
+        matches!(
+            self,
+            FpOp::Bin { .. } | FpOp::Compare { .. } | FpOp::Relation { .. } | FpOp::Math { .. }
+        )
     }
 }
 
-/// The operation of an `INTRINSIC` node, if it is one of the scalar SSE
-/// floating-point instructions with a register or memory source.
+/// The operation of an `INTRINSIC` node, if it is a scalar SSE or x87
+/// floating-point operation. All of them only give a value: exceptions are
+/// masked.
 pub fn scalar_fp(id: IntrinsicId) -> Option<FpOp> {
+    if let Some(relation) = relation_of(id) {
+        return Some(relation);
+    }
+    if let Some((function, binary)) = super::x87_helper::math(id) {
+        return Some(FpOp::Math { function, binary });
+    }
     let code = Code::try_from(usize::try_from(id.0).ok()?).ok()?;
     use FpBin::*;
     Some(match code {
@@ -116,7 +259,18 @@ pub fn scalar_fp(id: IntrinsicId) -> Option<FpOp> {
         Code::Cvttsd2si_r64_xmmm64 => FpOp::ToIntTrunc { width: 8, int_width: 8 },
         Code::Cvttss2si_r32_xmmm32 => FpOp::ToIntTrunc { width: 4, int_width: 4 },
         Code::Cvttss2si_r64_xmmm32 => FpOp::ToIntTrunc { width: 4, int_width: 8 },
-        Code::Cvtss2sd_xmm_xmmm32 => FpOp::Widen,
+        Code::Cvtss2sd_xmm_xmmm32 | Code::Fld_m32fp => FpOp::Widen,
+        Code::Fadd_st0_sti => FpOp::Bin { op: Add, width: 8 },
+        Code::Fsub_st0_sti => FpOp::Bin { op: Sub, width: 8 },
+        Code::Fmul_st0_sti => FpOp::Bin { op: Mul, width: 8 },
+        Code::Fdiv_st0_sti => FpOp::Bin { op: Div, width: 8 },
+        Code::Fsqrt => FpOp::Sqrt { width: 8 },
+        Code::Fld_m64fp => FpOp::Quiet,
+        Code::Fild_m32int => FpOp::FromInt { int_width: 4, width: 8 },
+        Code::Fisttp_m32int => FpOp::ToIntTrunc { width: 8, int_width: 4 },
+        Code::Fisttp_m64int => FpOp::ToIntTrunc { width: 8, int_width: 8 },
+        Code::Fst_m32fp | Code::Fstp_m32fp => FpOp::Narrow,
+        Code::Fcom_st0_sti => FpOp::Compare { width: 8 },
         Code::Cvtsd2ss_xmm_xmmm64 => FpOp::Narrow,
         Code::Ucomisd_xmm_xmmm64 | Code::Comisd_xmm_xmmm64 => FpOp::Compare { width: 8 },
         Code::Ucomiss_xmm_xmmm32 | Code::Comiss_xmm_xmmm32 => FpOp::Compare { width: 4 },
@@ -225,6 +379,24 @@ mod tests {
         assert_eq!(packed_lane_op(id(Code::Unpcklpd_xmm_xmmm128)), Some(PackedLow::Dest));
         assert_eq!(packed_lane_op(id(Code::Shufpd_xmm_xmmm128_imm8)), None);
         assert_eq!(packed_lane_op(id(Code::Mulsd_xmm_xmmm64)), None);
+    }
+
+    #[test]
+    fn a_relation_is_the_set_of_its_outcomes() {
+        for bits in 0..16 {
+            for width in [4, 8] {
+                let outcomes = Outcomes(bits);
+                assert_eq!(
+                    scalar_fp(relation(width, outcomes)),
+                    Some(FpOp::Relation { width, outcomes })
+                );
+            }
+        }
+        let less = relation(8, Outcomes::LESS);
+        let value = |a: f64, b: f64| exact_value(less, &[a.to_bits().into(), b.to_bits().into()]);
+        assert_eq!(value(1.0, 2.0), Some(1));
+        assert_eq!(value(2.0, 1.0), Some(0));
+        assert_eq!(value(f64::NAN, 1.0), Some(0));
     }
 
     #[test]

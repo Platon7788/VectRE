@@ -1,6 +1,8 @@
 //! Проект `.vectre` отдельного сервера: файл на одну транзакцию, кэш
 //! overlay и seed'ов, записи в проект.
 
+use vect_perf::recorded_path::{LocalPath, asked_path, is_own_file, recorded_path, shown_path};
+
 use super::stamp_watch::StampWatch;
 use super::*;
 
@@ -123,6 +125,33 @@ impl Headless {
         f(&project)
     }
 
+    /// Запись в проект об образе слота: `f` получает его запись (`None` — в
+    /// проекте его нет) в той же сессии, что и пишет. Чей это путь, решает
+    /// [`record_is`] — оно может ждать диск (отключённый сетевой диск — десятки
+    /// секунд), поэтому спрашивается **без** открытого проекта; под замком
+    /// сверяется только, что список записей тот же.
+    fn with_slot_record<T>(
+        &self,
+        slot: &ImageSlot,
+        f: impl FnOnce(&Project, Option<&ImageRecord>) -> Result<T, ProjectFailure>,
+    ) -> Result<T, ProjectFailure> {
+        let mut f = Some(f);
+        loop {
+            let seen = self.project_cache()?.ok_or(ProjectFailure::NoProject)?.images;
+            let record = seen.iter().find(|r| record_is(&r.path, &slot.key));
+            let done = self.with_project(|p| {
+                if p.images()?[..] != seen[..] {
+                    return Ok(None);
+                }
+                f.take().map(|f| f(p, record)).transpose()
+            })?;
+            // Список поправил другой процесс — кэш сброшен, сверить новый.
+            if let Some(done) = done {
+                return Ok(done);
+            }
+        }
+    }
+
     fn invalidate(&self, path: &Path) {
         if let Some(p) = self.project_state().as_mut()
             && p.path == path
@@ -216,10 +245,9 @@ impl Headless {
         if self.project_path().is_none() {
             return Ok(None);
         }
-        let find = |p: &Project| -> Result<Option<vect_project::ImageRecord>, ProjectFailure> {
-            Ok(p.images()?.into_iter().find(|r| record_is(&r.path, &slot.key)))
-        };
-        let id = match self.read_project(find)? {
+        // Пути сверяются без открытого проекта.
+        let records = self.read_project(|p| Ok(p.images()?))?;
+        let id = match records.into_iter().find(|r| record_is(&r.path, &slot.key)) {
             // NOMIGR-R2: запись папки дампа по пути — та, только если ключ
             // тот же (ключ папки — из кэша слота, хеш раз на штамп).
             Some(r) if r.kind == vect_project::ImageKind::Snapshot => {
@@ -231,12 +259,12 @@ impl Headless {
                 // Хеш образа — без открытого проекта (RV-D 15): многогигабайтный
                 // дамп хешируется секунды, UI за это время не должен ждать файл.
                 let sidecar = slot.key.with_extension("pdb");
-                let pdb = sidecar.is_file().then_some(sidecar.as_path());
+                let pdb = is_own_file(&sidecar).then_some(sidecar.as_path());
                 let prepared = prepare_image(&slot.key, pdb)?;
-                self.with_project(|p| match find(p)? {
+                self.with_slot_record(slot, |p, found| match found {
                     // Кто-то записал его, пока мы хешировали.
                     Some(r) => {
-                        prepared.check_same_folder_key(&r)?;
+                        prepared.check_same_folder_key(r)?;
                         Ok(r.id)
                     }
                     // Та же папка дампа (ключ — содержимое) под другим путём
@@ -254,9 +282,9 @@ impl Headless {
         Ok(Some(id))
     }
 
-    /// Id образа слота в открытом проекте — из свежего списка, одна
-    /// сессия проекта с записью `write`. Та же сессия — никакого окна между
-    /// «нашли id» и «записали» (проект не сменится посреди).
+    /// Id образа слота в открытом проекте и запись `write` — одна сессия
+    /// проекта ([`Self::with_slot_record`]): никакого окна между «нашли id» и
+    /// «записали» (проект не сменится посреди).
     pub(in crate::workspace) fn write_for_slot<T>(
         &self,
         slot: &ImageSlot,
@@ -267,11 +295,8 @@ impl Headless {
         if self.project_path().is_none() {
             return self.write_store(slot, write, addr);
         }
-        self.with_project(|p| {
-            let id = p
-                .images()?
-                .into_iter()
-                .find(|r| record_is(&r.path, &slot.key))
+        self.with_slot_record(slot, |p, found| {
+            let id = found
                 .map(|r| r.id)
                 .ok_or_else(|| ProjectFailure::NotInProject { path: slot.path.clone() })?;
             // База — из открытого образа, не чтением файла заново.
@@ -339,10 +364,13 @@ impl Headless {
         {
             return Ok(slot.image().base());
         }
-        if is_share_or_device(&rec.path) {
-            return Err(ProjectFailure::NotAFile { path: rec.path.display().to_string() });
-        }
-        let image = Image::open_path(&rec.path)
+        let path = recorded_path(&rec.path).map_err(|why| {
+            ProjectFailure::Refused(format!(
+                "the path recorded in the project is not opened: {why}; `open` the file first: {}",
+                shown_path(&rec.path)
+            ))
+        })?;
+        let image = Image::open_path(&path)
             .map_err(|e| vect_project::Error::NotAnImage(format!("{}: {e}", rec.path.display())))?;
         Ok(image.base())
     }
@@ -361,7 +389,7 @@ impl Headless {
         &self,
         path: &Path,
     ) -> Result<ProjectInfo, ProjectFailure> {
-        guard_project_path(path)?;
+        let path = &*project_file(path)?;
         let shown = path.to_string_lossy().into_owned();
         let same = self.project_state().as_ref().is_some_and(|p| paths_eq(&p.path, path));
         if !same {
@@ -379,7 +407,7 @@ impl Headless {
         &self,
         path: &Path,
     ) -> Result<ProjectInfo, ProjectFailure> {
-        guard_project_path(path)?;
+        let path = &*project_file(path)?;
         let shown = path.to_string_lossy().into_owned();
         let same = self.project_state().as_ref().is_some_and(|p| paths_eq(&p.path, path));
         if !same {
@@ -417,11 +445,10 @@ impl Headless {
     }
 }
 
-fn guard_project_path(path: &Path) -> Result<(), ProjectFailure> {
-    if is_share_or_device(path) {
-        return Err(ProjectFailure::NotAFile { path: path.to_string_lossy().into_owned() });
-    }
-    Ok(())
+/// Путь `.vectre`, названный агентом: только обычный локальный.
+fn project_file(path: &Path) -> Result<LocalPath, ProjectFailure> {
+    asked_path(path)
+        .map_err(|_| ProjectFailure::NotAFile { path: path.to_string_lossy().into_owned() })
 }
 
 #[cfg(test)]

@@ -40,6 +40,11 @@ pub struct SiteHints<'a> {
     /// callee provably never reads `xmm0` at its entry: `xmm0` left for one
     /// is no argument of it ([`CallerSite::ret_xmm`]). Ascending.
     pub no_float_first: &'a [u64],
+    /// x64: direct tails into a target proven to write `rax` (its complete
+    /// summary): `rax` left at one is no one's. At any other tail the
+    /// target may keep it, handing it to the caller's own callers
+    /// ([`CallerSite::ret_dword`]). Ascending.
+    pub clobbering_tails: &'a [u64],
 }
 
 /// [`caller_sites`] with what the base knows beyond the SSA ([`SiteHints`]).
@@ -54,6 +59,7 @@ pub fn caller_sites_kept(
     ctx.kept_ret = hints.kept.to_vec();
     ctx.unproven_ret = hints.unproven.to_vec();
     ctx.no_float_first = hints.no_float_first.to_vec();
+    ctx.clobbering_tails = hints.clobbering_tails.to_vec();
     ats.iter().map(|&at| caller_site_in(&ctx, ssa, frame, abi, at)).collect()
 }
 
@@ -91,6 +97,11 @@ impl SiteCtx {
             })
             .get(&addr)
             .map(|&i| &callees[i].1)
+    }
+
+    /// Block and op of the call at `at`.
+    pub(crate) fn call_op(&self, at: u64) -> Option<(usize, usize)> {
+        self.call_ops.get(&at).copied()
     }
 
     /// Ключ сигнатуры цели вызова `op` в списке вызываемых: константная цель
@@ -134,6 +145,15 @@ pub(crate) fn caller_site_in(
         .find(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
         .map(|o| o.addr);
     let target_regs = target_registers(ssa, block, index);
+    let ops = &ssa.blocks[block].ops[..index];
+    let check = match ssa.blocks[block].ops[index].inputs.get(1) {
+        Some(Operand::Const { value, .. }) if abi.bits == 32 => Some(*value),
+        _ => None,
+    };
+    // `ecx` is the target for Control Flow Guard's check, and the check may
+    // change `edx`: an argument is written behind it.
+    let behind_check =
+        |v: ValueId| check.is_none_or(|at| ops.iter().any(|o| o.output == Some(v) && o.addr > at));
     let positions = abi.int_args.len().max(abi.fastcall_args.len()).max(abi.float_args.len());
     for i in 0..positions {
         let int_reg = if abi.bits == 64 { abi.int_args.get(i) } else { abi.fastcall_args.get(i) };
@@ -147,7 +167,8 @@ pub(crate) fn caller_site_in(
         let defined = |r: Option<&Varnode>| {
             r.is_some_and(|&r| {
                 reaching(ssa, calls, entries, block, index, r).iter().any(|&v| {
-                    if target_regs.contains(&v) {
+                    let general = abi.fastcall_args.contains(&r);
+                    if target_regs.contains(&v) || (general && !behind_check(v)) {
                         return false;
                     }
                     match ssa.values[v.index()].origin {
@@ -188,10 +209,7 @@ pub(crate) fn caller_site_in(
     // a reader of a `double` from `luaD_call`, `luaC_step`, ...
     let used =
         |slot: Option<Varnode>| {
-            let low = &ctx
-                .hi_read
-                .get_or_init(|| low_reads(ssa, abi.ptr, (abi.bits == 64).then_some(abi.ret_int)))
-                .read;
+            let low = &reads_of(ctx, ssa, abi).read;
             slot.is_some_and(|slot| {
                 calls.get(&at).into_iter().flatten().any(|&v| {
                     ssa.values[v.index()].location == Location::Slot(slot) && low[v.index()]
@@ -205,10 +223,7 @@ pub(crate) fn caller_site_in(
     // ([`low_bytes_read`], as for `edx`). Otherwise the integer rules stand.
     let x87_double = abi.bits == 32 && {
         let demanded = ctx.demanded.get_or_init(|| super::x87::demanded(ssa));
-        let low = &ctx
-            .hi_read
-            .get_or_init(|| low_reads(ssa, abi.ptr, (abi.bits == 64).then_some(abi.ret_int)))
-            .read;
+        let low = &reads_of(ctx, ssa, abi).read;
         let results = || calls.get(&at).into_iter().flatten();
         results().any(|&v| {
             abi.ret_float.is_some_and(|f| ssa.values[v.index()].location == Location::Slot(f))
@@ -230,9 +245,7 @@ pub(crate) fn caller_site_in(
     // the call is read only through its low byte, and none also reaches
     // the caller's own exit (handed on whole there).
     let ret_byte = int_used && {
-        let low = ctx
-            .hi_read
-            .get_or_init(|| low_reads(ssa, abi.ptr, (abi.bits == 64).then_some(abi.ret_int)));
+        let low = reads_of(ctx, ssa, abi);
         calls.get(&at).into_iter().flatten().all(|&v| {
             ssa.values[v.index()].location != Location::Slot(abi.ret_int)
                 || (!low.wide[v.index()] && !reaches_exit(ctx, ssa, abi.ret_int, v))
@@ -241,7 +254,7 @@ pub(crate) fn caller_site_in(
     // x64: what the reads take of `rax` ([`Span`]): beyond the low dword
     // ([`CallerSite::ret_full`]), the low dword alone, or nothing seen.
     let span = if int_used && abi.bits == 64 {
-        let low = ctx.hi_read.get_or_init(|| low_reads(ssa, abi.ptr, Some(abi.ret_int)));
+        let low = reads_of(ctx, ssa, abi);
         calls
             .get(&at)
             .into_iter()
@@ -253,11 +266,27 @@ pub(crate) fn caller_site_in(
         None
     };
     let ret_full = span == Some(Span::Full);
-    // x64: read by the low dword alone ([`CallerSite::ret_dword`]). Also
-    // handed to the caller's exit, it is still no evidence of eight bytes:
-    // the rule only keeps a width from being confirmed. A reader whose take
-    // is not seen ([`Span::Open`]) is neither.
+    // x64: proven read by the low dword alone by the caller's own
+    // operations ([`CallerSite::ret_dword`]): every reader seen takes no
+    // more, and none is unseen ([`Span::Open`]: handed to a call's argument
+    // register, a tail, a dead copy) — the caller's own exit aside.
     let ret_dword = span == Some(Span::Low);
+    // The call's `eax`/`rax` reaches the caller's own exit
+    // ([`CallerSite::ret_handed`]): x64 any of its bytes past the low dword,
+    // through copies, φs, rebuilds and the calls keeping it
+    // ([`LowReads::handed`]); x86 as it is, behind φs and those calls.
+    let of_ret = |v: &&ValueId| ssa.values[v.index()].location == Location::Slot(abi.ret_int);
+    let ret_handed = if abi.bits == 64 {
+        let low = reads_of(ctx, ssa, abi);
+        calls.get(&at).into_iter().flatten().filter(of_ret).any(|&v| low.handed[v.index()])
+    } else {
+        calls
+            .get(&at)
+            .into_iter()
+            .flatten()
+            .filter(of_ret)
+            .any(|&v| reaches_exit(ctx, ssa, abi.ret_int, v))
+    };
     let xmm_read = abi.bits == 64 && used(abi.ret_float);
     let ret_used = if x87_double {
         Some(ValueKind::Float)
@@ -285,6 +314,24 @@ pub(crate) fn caller_site_in(
         ret_byte,
         ret_full,
         ret_dword,
+        ret_handed,
+    })
+}
+
+/// What the operations of the caller read of each value ([`low_reads`]),
+/// at the first question; on x64 with the values live where SSA shows no
+/// consumer ([`super::takes::hidden`]), those handed to the caller's own
+/// exits ([`super::takes::exits`]) and the caller's own result at its
+/// `Return`s as readers.
+fn reads_of<'a>(ctx: &'a SiteCtx, ssa: &SsaFunc, abi: &Abi) -> &'a LowReads {
+    ctx.hi_read.get_or_init(|| {
+        if abi.bits == 64 {
+            let hidden = super::takes::hidden(ctx, ssa, abi);
+            let exits = super::takes::exits(ctx, ssa, abi);
+            low_reads(ssa, abi.ptr, Some(abi.ret_int), &hidden, &exits)
+        } else {
+            low_reads(ssa, abi.ptr, None, &[], &[])
+        }
     })
 }
 
@@ -300,9 +347,21 @@ fn target_registers(ssa: &SsaFunc, block: usize, index: usize) -> Vec<ValueId> {
     if call.code != OpCode::CallInd {
         return out;
     }
-    let Some(Operand::Value(target)) = call.inputs.first().copied() else { return out };
+    let Some(Operand::Value(mut target)) = call.inputs.first().copied() else { return out };
     out.push(target);
     let def = |v: ValueId| ops[..index].iter().rev().find(|o| o.output == Some(v));
+    // x86 `call ecx` reads the low half of the slot `mov ecx, f` assembled.
+    for code in [OpCode::SubPiece, OpCode::Piece] {
+        let op = def(target).filter(|o| o.code == code);
+        let Some(&Operand::Value(v)) = op.and_then(|o| match code {
+            OpCode::Piece => o.inputs.last(),
+            _ => o.inputs.first(),
+        }) else {
+            break;
+        };
+        target = v;
+        out.push(v);
+    }
     let Some(load) = def(target).filter(|o| o.code == OpCode::Load) else { return out };
     let Some(Operand::Value(mut addr)) = load.inputs.first().copied() else { return out };
     // `base + offset` (and copies of it) down to the base value.
@@ -661,10 +720,7 @@ fn high_half(ctx: &SiteCtx, ssa: &SsaFunc, abi: &Abi, at: u64, hi: Varnode) -> H
             .collect()
     };
     let results = of_slot(hi);
-    let read = &ctx
-        .hi_read
-        .get_or_init(|| low_reads(ssa, abi.ptr, (abi.bits == 64).then_some(abi.ret_int)))
-        .read;
+    let read = &reads_of(ctx, ssa, abi).read;
     if results.iter().any(|&v| read.get(v.index()).copied().unwrap_or(false)) {
         return HighHalf::Read;
     }
@@ -708,10 +764,7 @@ fn low_half(ctx: &SiteCtx, ssa: &SsaFunc, abi: &Abi, at: u64) -> HighHalf {
         .copied()
         .filter(|&v| ssa.values[v.index()].location == Location::Slot(lo))
         .collect();
-    let read = &ctx
-        .hi_read
-        .get_or_init(|| low_reads(ssa, abi.ptr, (abi.bits == 64).then_some(abi.ret_int)))
-        .read;
+    let read = &reads_of(ctx, ssa, abi).read;
     if results.iter().any(|&v| read.get(v.index()).copied().unwrap_or(false)) {
         return HighHalf::Read;
     }

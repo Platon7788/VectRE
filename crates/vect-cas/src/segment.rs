@@ -29,6 +29,7 @@ use std::io::{self, Write as _};
 use std::path::Path;
 
 use twox_hash::XxHash3_64;
+use vect_perf::recorded_path::open_own;
 
 mod stream;
 pub use stream::{SegmentError, SegmentFile, SegmentWriter};
@@ -232,7 +233,7 @@ fn read_exact_at(f: &File, buf: &mut [u8], at: u64) -> io::Result<()> {
 
 /// Только заголовок (вытеснение суммирует цену и размер эпох).
 pub(crate) fn read_header(path: &Path) -> Result<(Header, u64), OpenFailure> {
-    let f = File::open(path)?;
+    let f = open_own(path, std::fs::OpenOptions::new().read(true))?;
     let len = f.metadata()?.len();
     let (h, _) = parse_header(&f, len)?;
     Ok((h, len))
@@ -266,7 +267,7 @@ fn parse_header(f: &File, len: u64) -> Result<(Header, u64), OpenFailure> {
 impl Segment {
     /// Открыть и проверить заголовок и индекс (значения — при чтении).
     pub(crate) fn open(path: &Path) -> Result<Self, OpenFailure> {
-        let file = File::open(path)?;
+        let file = open_own(path, std::fs::OpenOptions::new().read(true))?;
         let len = file.metadata()?.len();
         let (header, index_sum) = parse_header(&file, len)?;
         let count = header.count as usize;

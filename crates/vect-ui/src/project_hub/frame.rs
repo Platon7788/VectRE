@@ -310,6 +310,7 @@ fn prepare(
     if let Some(paths) = crate::dialogs::take(DLG_ADD_TO_PROJECT)
         && let Some(to) = state.add_target.take()
     {
+        paths.iter().for_each(|p| state.choose(p));
         let ops = paths
             .into_iter()
             .map(|p| Op::Attach { src: Src::File, meta: SampleMeta::of_path(p), to: to.clone() })
@@ -317,6 +318,7 @@ fn prepare(
         state.stage(current, locale, ops);
     }
     if let Some(paths) = crate::dialogs::take(DLG_ADD_FREE) {
+        paths.iter().for_each(|p| state.choose(p));
         let ops = paths.into_iter().map(|p| Op::AddFree(SampleMeta::of_path(p))).collect();
         state.stage(current, locale, ops);
     }
@@ -327,6 +329,7 @@ fn prepare(
     // пока их несут, пишет строка состояния.
     if !state.os_drops.is_empty() {
         let paths = std::mem::take(&mut state.os_drops);
+        paths.iter().for_each(|p| state.choose(p));
         let target = dnd::os_drop_target(state);
         let ops = paths
             .into_iter()
@@ -449,12 +452,12 @@ fn rebuild(
     for p in &state.view.projects {
         if let model::SamplesView::Ready(samples) = &p.samples {
             for s in samples {
-                state.prober.want(ctx, &s.meta.path, false);
+                state.prober.want_recorded(ctx, &s.meta.path, false);
             }
         }
     }
     for f in &state.view.free {
-        state.prober.want(ctx, &f.meta.path, f.meta.sha256.is_none());
+        state.prober.want_recorded(ctx, &f.meta.path, f.meta.sha256.is_none());
     }
 
     let work = |project: &Path, record: u64| work_state(env.view, env.unlocked, project, record);

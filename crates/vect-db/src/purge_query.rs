@@ -2,7 +2,9 @@
 //! из [`crate::queries`] (там же и реэкспорт: пути `queries::stack_purge`,
 //! `queries::call_purges` прежние).
 
-use vect_analysis::{LiftedFunc, OwnExits, StackEffect, inherit_effect, own_exits as exits_of};
+use vect_analysis::{
+    LiftedFunc, OwnExits, OwnRets, StackEffect, inherit_effect, own_exits as exits_of,
+};
 use vect_ir::{ImageHashMap, OpCode, Space};
 
 use crate::cache::products::{CallPurges, StackPurge};
@@ -16,7 +18,8 @@ use crate::{Db, ImageInput};
 /// его спрашивают о каждом прямом вызываемом, и через мемо `vir_low` это
 /// оставляло бы L2 всех вызываемых до вытеснения.
 ///
-/// Хвостовой переход `jmp g` снимает столько же, сколько `g`: снятие
+/// Хвостовой переход `jmp g` снимает столько же, сколько `g` (у экспорта
+/// соседнего модуля — сколько объявляет его имя, N3): снятие
 /// наследуется по цепочке хвостов ([`vect_analysis::inherit_effect`]) —
 /// по [`own_exits`] звеньев, не по `stack_effect` их самих, так что петля
 /// хвостов (`f → g → f`) — не цикл запросов.
@@ -26,8 +29,13 @@ pub fn stack_effect<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> 
     crate::cache::serve::<StackPurge>(db, img, entry, || {
         let found = functions(db, img);
         inherit_effect(entry, &|g| {
-            (g == entry || found.binary_search(&g).is_ok())
-                .then(|| own_exits(db, img, Function::new(db, g)).clone())
+            if g == entry || found.binary_search(&g).is_ok() {
+                return Some(own_exits(db, img, Function::new(db, g)).clone());
+            }
+            // N3: a tail into a neighbour's export frees what its name
+            // declares.
+            neighbour_purge(db, img, g)
+                .map(|p| OwnExits { rets: vect_analysis::OwnRets::Purge(p), tails: Vec::new() })
         })
     })
 }
@@ -37,6 +45,10 @@ pub fn stack_effect<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> 
 /// транзитно ([`lift_of`], MEM-1a).
 #[salsa::tracked(returns(ref))]
 pub fn own_exits<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> OwnExits {
+    if crate::crt_query::frame_call_effects(db, img).contains_key(&f.entry(db)) {
+        let rets = if img.code_patched(db) { OwnRets::OpaqueFrame } else { OwnRets::Reshapes };
+        return OwnExits { rets, tails: Vec::new() };
+    }
     let g = crate::queries::cfg(db, img, f);
     let starts = |a: u64| g.block_at(a).is_some_and(|id| g.block(id).start == a);
     exits_of(&lift_of(db, img, f), &starts)
@@ -112,6 +124,10 @@ pub struct PurgeSites {
     /// с параметрами по имени MSVC, `_Name@N`): тела нет, но объявление,
     /// которое видел компилятор, названо (`crate::import_purge`).
     pub by_name: ImageHashMap<u64, u32>,
+    /// N3: direct calls of a neighbour module's export (`crate::outside`)
+    /// whose name declares the purge. The site can contradict it
+    /// ([`neighbour_conflicts`]): then the call's purge is unknown.
+    pub by_neighbour: ImageHashMap<u64, u32>,
     /// Вызовы, чьего снятия по телу не узнать: импорт, регистр, цель вне
     /// `functions` или без согласного `ret N`.
     pub unknown: Vec<u64>,
@@ -126,6 +142,7 @@ pub fn purge_sites(db: &dyn Db, img: ImageInput, low: &LiftedFunc) -> PurgeSites
     let found = functions(db, img);
     let mut sites = PurgeSites::default();
     let x86 = low.bits == 32;
+    let frame_calls = crate::crt_query::frame_call_effects(db, img);
     let ops: Vec<(u64, &vect_ir::Op)> =
         low.ir.ops().map(|(id, op)| (low.ir.addr_of(id), op)).collect();
     for (i, &(at, op)) in ops.iter().enumerate() {
@@ -149,6 +166,15 @@ pub fn purge_sites(db: &dyn Db, img: ImageInput, low: &LiftedFunc) -> PurgeSites
         if crate::crt_query::is_sp_shift_target(db, img, target.offset) {
             continue;
         }
+        if frame_calls.contains_key(&target.offset) {
+            // Modeled sites already changed SP after the return-address pop.
+            // For an inapplicable (e.g. patched) certificate, do not infer an ABI purge.
+            let after = ops[i + 1..].iter().take_while(|(addr, _)| *addr == at).map(|&(_, op)| op);
+            if !vect_analysis::has_frame_return(after) {
+                sites.reshaping.push(at);
+            }
+            continue;
+        }
         let effect = (found.binary_search(&target.offset).is_ok())
             .then(|| stack_effect(db, img, Function::new(db, target.offset)));
         match effect {
@@ -156,6 +182,9 @@ pub fn purge_sites(db: &dyn Db, img: ImageInput, low: &LiftedFunc) -> PurgeSites
                 sites.by_body.insert(at, p);
             }
             Some(StackEffect::Reshapes) => sites.reshaping.push(at),
+            None if let Some(p) = neighbour_purge(db, img, target.offset) => {
+                sites.by_neighbour.insert(at, p);
+            }
             Some(StackEffect::Unknown) | None => {
                 // `call thunk` where the thunk is `jmp [slot]`.
                 match x86.then(|| thunk_slot(db, img, target.offset)).flatten() {
@@ -206,12 +235,81 @@ fn thunk_slot(db: &dyn Db, img: ImageInput, addr: u64) -> Option<u32> {
     }
 }
 
+/// The purge a neighbour's export at `target` declares (x86).
+fn neighbour_purge(db: &dyn Db, img: ImageInput, target: u64) -> Option<u32> {
+    crate::outside(db, img, target)?.purge
+}
+
+/// N3: calls of `f` to a neighbour's export whose site contradicts the purge
+/// its name declares — by ascending address. A name can lie (a patched or
+/// hooked export, folded code): the call keeps the name and loses the
+/// declaration, and the function is marked (`crate::decomp_query`).
+///
+/// The evidence is the stack balance of `f` itself
+/// ([`vect_analysis::infer_call_purges`]) with every neighbour's purge
+/// unknown: one it proves (the equations fix it, or an `add esp` right after
+/// the call) other than the declared one is a contradiction. A purge the
+/// balance leaves open is no evidence either way. L1: Low transient
+/// ([`lift_of`]), and only for a function that calls a neighbour.
+#[salsa::tracked(returns(ref))]
+pub fn neighbour_conflicts<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Vec<u64> {
+    if img.parsed(db).neighbours().is_empty()
+        || !crate::call_sites(db, img, f)
+            .iter()
+            .any(|&(_, target)| neighbour_purge(db, img, target).is_some())
+    {
+        return Vec::new();
+    }
+    let low = lift_of(db, img, f);
+    conflicts_of(&low, &purge_sites(db, img, &low))
+}
+
+/// [`neighbour_conflicts`] over a lifted function and its sites.
+fn conflicts_of(low: &LiftedFunc, sites: &PurgeSites) -> Vec<u64> {
+    if sites.by_neighbour.is_empty() {
+        return Vec::new();
+    }
+    let known: ImageHashMap<u64, u32> = sites
+        .by_body
+        .iter()
+        .chain(&sites.by_name)
+        .map(|(&a, &p)| (a, p))
+        .filter(|&(_, p)| p != 0)
+        .collect();
+    let mut unknown: Vec<u64> =
+        sites.unknown.iter().chain(sites.by_neighbour.keys()).copied().collect();
+    unknown.sort_unstable();
+    let Some(inferred) = vect_analysis::infer_call_purges(low, &known, &unknown, &sites.reshaping)
+    else {
+        return Vec::new();
+    };
+    let mut out: Vec<u64> = inferred
+        .proven_purges()
+        .filter(|(at, p)| sites.by_neighbour.get(at).is_some_and(|declared| declared != p))
+        .map(|(at, _)| at)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
 /// Таблица [`call_purges`] по готовому Low `low` — общая с транзитным
 /// конвейером (MEM-1a), который строит Low сам.
 fn purges_of(db: &dyn Db, img: ImageInput, low: &LiftedFunc) -> ImageHashMap<u64, u32> {
-    let sites = purge_sites(db, img, low);
-    let mut purges: ImageHashMap<u64, u32> =
-        sites.by_body.into_iter().chain(sites.by_name).filter(|&(_, p)| p != 0).collect();
+    let mut sites = purge_sites(db, img, low);
+    // A neighbour's declaration its own site contradicts is no purge: the
+    // call's is as unknown as any other's.
+    for at in conflicts_of(low, &sites) {
+        sites.by_neighbour.remove(&at);
+        sites.unknown.push(at);
+    }
+    sites.unknown.sort_unstable();
+    let mut purges: ImageHashMap<u64, u32> = sites
+        .by_body
+        .into_iter()
+        .chain(sites.by_name)
+        .chain(sites.by_neighbour)
+        .filter(|&(_, p)| p != 0)
+        .collect();
     // x86: снятие остальных — из баланса стека самой функции
     // (`vect_analysis::infer_call_purges`). Берутся только доказанные: догадка
     // по месту вызова, которую не задают ни уравнения, ни очистка за вызовом,

@@ -678,8 +678,11 @@ fn transient_matches_memo() {
 /// Review 3c504270: a `Confirmed` return rests on proven facts alone — on
 /// every function of the lua corpus (x86 and x64, `-O2` and `-Od`) its
 /// proof record holds the rule, and every callee's or tail target's fact
-/// it counts as proven is a `Confirmed` return of that target
-/// ([`common::ret_proof`]).
+/// it counts as proven is a `Confirmed` return of that target; the x64
+/// readers' take and the x86 own `edx` facts are recomputed by analyses of
+/// their own (review b936bcd4, [`common::ret_proof`]), and checked by
+/// execution against changed caller inputs (review c9a9b390,
+/// [`common::ret_dyn`]).
 #[test]
 fn a_confirmed_return_rests_on_proven_facts_on_the_lua_corpus() {
     for stem in ["lua-x86-O2", "lua-x86-Od", "lua-x64-O2", "lua-x64-Od"] {
@@ -689,10 +692,42 @@ fn a_confirmed_return_rests_on_proven_facts_on_the_lua_corpus() {
         let bits = img.parsed(&db).bits() as u8;
         let t = common::ret_proof::check_image(&db, img, bits);
         println!(
-            "{stem}: {} functions, {} Confirmed returns, {} callee facts cross-checked",
-            t.functions, t.confirmed, t.callee_facts
+            "{stem}: {} functions, {} Confirmed returns, {} callee facts, {} oracle checks and {} pairs of runs compared",
+            t.functions, t.confirmed, t.callee_facts, t.oracle_checks, t.dynamic_pairs
+        );
+        println!(
+            "{stem}: dynamic: {} facts, {} without a compared pair ({:.1}% covered), {} pairs/sites/callers without a verdict",
+            t.dynamic_facts,
+            t.uncovered.len(),
+            100.0 * t.coverage(),
+            t.dynamic_no_verdict
+        );
+        for u in &t.uncovered {
+            println!("  uncovered {u}");
+        }
+        // The dynamic line's floor (review 0631c4c0 #6), at the numbers of
+        // 2026-12-02: facts with a compared pair, of those it checks. A pair
+        // without a verdict (a run that does not return, diverging paths,
+        // the upper half handed past the depth, callers and sites past the
+        // caps) never counts; fewer covered facts is a weaker oracle.
+        // The x86 images have one fact more since functions with an unknown
+        // instruction are analysed (14 and 21); as many are covered as before.
+        let (covered, share) = match stem {
+            "lua-x86-O2" => (5, 0.35),
+            "lua-x86-Od" => (6, 0.28),
+            "lua-x64-O2" => (6, 0.07),
+            _ => (27, 0.10),
+        };
+        let have = t.dynamic_facts - t.uncovered.len();
+        assert!(
+            have >= covered && t.coverage() >= share,
+            "{stem}: the dynamic oracle covers {have} facts ({:.1}%), the floor is {covered} ({:.0}%)",
+            100.0 * t.coverage(),
+            100.0 * share
         );
         assert!(t.confirmed > 0, "{stem}: no Confirmed return");
+        // The dynamic oracle ran: every x64 dword claim has callers to run.
+        assert!(bits == 32 || t.dynamic_pairs > 0, "{stem}: no run compared");
         assert!(t.violations.is_empty(), "{stem}: {:#?}", t.violations);
     }
 }

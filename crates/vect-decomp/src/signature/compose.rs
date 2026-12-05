@@ -23,18 +23,29 @@
 //!   [`Proof::AssumedCallee`].
 //!
 //! Входы — локальные плюс то, что функция передаёт вызываемым во входы
-//! ([`LocalSummary::passes`]). Слот возврата остаётся выходом, если каждая
-//! точка, от которой он зависит ([`RegDeps::out_sites`]), — неизвестный
-//! вызываемый (ABI: вызов определяет возврат) или определяет его на всех
-//! путях. Переполнение зависимостей ([`RegDeps::overflow`]) — классификация
-//! CS-1 по ABI.
+//! ([`LocalSummary::passes`]).
 //!
-//! Решётка: `may_write` и `inputs` растут, `preserved` и `outputs` убывают
-//! вместе с тем, как растут `may_write` вызываемых и убывают их `outputs`, —
-//! шаг монотонен, неподвижная точка от оптимистичной головы
-//! ([`Callee::Optimistic`]) существует и единственна в пределах решётки.
+//! A return slot is **ignored** ([`Summary::ignores`]) when the function
+//! reads none of its incoming value ([`RetDeps::read`]) and every site the
+//! value may reach ([`RetDeps::sites`]: directly, or behind a callee not
+//! defining the slot) is a callee that defines the slot (its `outputs`; or
+//! never returns), or one that ignores it whose result the function does
+//! not read ([`RetSite::used`]). It is an **output** ([`Summary::outputs`])
+//! when, besides, no `Return` hands the incoming value back
+//! ([`RetDeps::kept`]) and no such site's result reaches one
+//! ([`RetSite::exits`]) unless its callee defines the slot. An unknown
+//! callee (an indirect call or jump, a target not found, a budget) may read
+//! or keep it: neither. Overflowed sites prove neither.
+//!
+//! Решётка: `may_write` и `inputs` растут, `preserved`, `outputs` и
+//! `ignores` убывают вместе с тем, как растут `may_write` вызываемых и
+//! убывают их `outputs` и `ignores`, — шаг монотонен, неподвижная точка от
+//! оптимистичной головы ([`Callee::Optimistic`]) существует и единственна в
+//! пределах решётки.
 
-use super::summary::{Kept, KeptHow, LocalSummary, Proof, WriteBy, Written, summary_registers};
+use super::summary::{
+    Kept, KeptHow, LocalSummary, Proof, RetDeps, WriteBy, Written, summary_registers,
+};
 use super::*;
 
 /// Полная сводка функции.
@@ -47,7 +58,14 @@ pub struct Summary {
     pub stack_inputs: Vec<i64>,
     pub may_write: Vec<Written>,
     pub preserved: Vec<Kept>,
+    /// Return slots whose value at every exit is no incoming value of the
+    /// slot: neither the function nor anything it reaches reads that value,
+    /// and nothing hands it back (module doc). Implies
+    /// [`ignores`](Self::ignores).
     pub outputs: Vec<Varnode>,
+    /// Return slots whose incoming value neither the function nor anything
+    /// it reaches reads (it may hand it back unchanged).
+    pub ignores: Vec<Varnode>,
     pub purge: u32,
     pub noreturn: bool,
     /// Входы, которые функция только спасает в свой домашний слот
@@ -117,6 +135,7 @@ pub fn compose<'a>(local: &LocalSummary, abi: &Abi, callee: impl Fn(u64) -> Call
         may_write: Vec::new(),
         preserved: Vec::new(),
         outputs: Vec::new(),
+        ignores: Vec::new(),
         purge: local.purge,
         noreturn: local.noreturn,
         spilled: local.spilled.iter().copied().filter(|r| !passed.contains(r)).collect(),
@@ -172,17 +191,66 @@ pub fn compose<'a>(local: &LocalSummary, abi: &Abi, callee: impl Fn(u64) -> Call
             s.preserved.push(Kept { reg: r, how, proof });
         }
     }
-    for &r in &local.outputs {
-        let defined = local.deps_of(r).is_none_or(|d| {
-            d.overflow
-                || d.out_sites.iter().all(|&at| match callee(at) {
-                    Callee::Known(c) => c.noreturn || c.outputs.contains(&r),
-                    Callee::Unknown | Callee::Optimistic => true,
-                })
-        });
-        if defined {
-            s.outputs.push(r);
+    for d in &local.ret_deps {
+        let (ignores, output) = ret_slot(d, &callee);
+        if ignores {
+            s.ignores.push(d.reg);
+        }
+        if output {
+            s.outputs.push(d.reg);
         }
     }
     s
+}
+
+/// Whether the return slot of `d` is ignored and whether it is an output
+/// (module doc), by the callees of its sites.
+fn ret_slot<'a>(d: &RetDeps, callee: &impl Fn(u64) -> Callee<'a>) -> (bool, bool) {
+    let r = d.reg;
+    if d.read || d.overflow {
+        return (false, false);
+    }
+    // The callee defines the slot: what reached it is gone.
+    let defines = |at: u64| match callee(at) {
+        Callee::Known(c) => c.noreturn || c.outputs.contains(&r),
+        Callee::Optimistic => true,
+        Callee::Unknown => false,
+    };
+    // The sites the incoming value may reach: directly, or behind a site
+    // whose callee does not define the slot — to a fixpoint.
+    let mut live: Vec<bool> = d.sites.iter().map(|s| s.from_entry).collect();
+    loop {
+        let mut grew = false;
+        for (k, s) in d.sites.iter().enumerate() {
+            if !live[k]
+                && s.via.iter().any(|v| {
+                    d.sites.iter().position(|x| x.at == *v).is_some_and(|j| live[j]) && !defines(*v)
+                })
+            {
+                live[k] = true;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let (mut ignores, mut output) = (true, !d.kept);
+    for (s, _) in d.sites.iter().zip(&live).filter(|&(_, &l)| l) {
+        if defines(s.at) {
+            continue;
+        }
+        let ignored = match callee(s.at) {
+            Callee::Known(c) => c.ignores.contains(&r),
+            Callee::Optimistic => true,
+            Callee::Unknown => false,
+        };
+        if !ignored || s.used {
+            ignores = false;
+        }
+        if s.exits {
+            output = false;
+        }
+    }
+    (ignores, ignores && output)
 }

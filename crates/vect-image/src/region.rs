@@ -154,7 +154,7 @@ static ANSWERS: Mutex<Option<HashMap<PathBuf, RegionParams>>> = Mutex::new(None)
 
 /// Ключ ответа: канонический путь (тот же файл под разными написаниями —
 /// один ответ), иначе путь как дан.
-fn answer_key(path: &Path) -> PathBuf {
+pub(crate) fn answer_key(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -170,33 +170,54 @@ pub fn remember_region(path: &Path, params: RegionParams) {
         .insert(key, params);
 }
 
-/// Запомнить ответ записи (проекта, хранилища), если для пути ответа ещё
-/// нет: явный ответ этого процесса (модалка, `--base`, аргументы MCP)
-/// запись не перебивает. `true` — запомнен.
-pub fn remember_region_if_absent(path: &Path, params: RegionParams) -> bool {
-    let key = answer_key(path);
-    let mut answers = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
-    let map = answers.get_or_insert_default();
-    if map.contains_key(&key) {
-        return false;
+/// Ответы записей (проекта, хранилища): путь по тексту → параметры.
+static RECORDED: Mutex<Option<HashMap<PathBuf, RegionParams>>> = Mutex::new(None);
+
+/// Путь по тексту: полный, без `.` / `..` и без `\\?\` у диска. Диск и сеть
+/// не трогаются.
+fn text_key(path: &Path) -> PathBuf {
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let disk = full.to_str().and_then(|s| s.strip_prefix(r"\\?\"));
+    match disk.filter(|rest| rest.as_bytes().get(1) == Some(&b':')) {
+        Some(rest) => PathBuf::from(rest),
+        None => full,
     }
-    map.insert(key, params);
-    true
 }
 
-/// Забыть ответ для `path`.
+/// Запомнить ответ записи (проекта, хранилища), если у записи того же пути
+/// ответа ещё нет; явный ответ этого процесса ([`remember_region`]) сильнее.
+/// Путь записи — недоверенные данные, и зовут это с открытым проектом, поэтому
+/// сам путь **не трогается**: отключённый диск — десятки секунд ожидания,
+/// `\\host\share` — SMB-сессия с ответом NTLM.
+pub fn remember_recorded_region(path: &Path, params: RegionParams) {
+    let mut recorded = RECORDED.lock().unwrap_or_else(PoisonError::into_inner);
+    recorded.get_or_insert_default().entry(text_key(path)).or_insert(params);
+}
+
+/// Забыть ответы для `path`.
 pub fn forget_region(path: &Path) {
     let key = answer_key(path);
     if let Some(map) = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
         map.remove(&key);
     }
+    if let Some(map) = RECORDED.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+        map.remove(&text_key(path));
+        map.remove(&text_key(&key));
+    }
 }
 
-/// Ответ, запомненный для `path`.
+/// Ответ, запомненный для `path`: явный, иначе — записи.
 #[must_use]
 pub fn region_answer(path: &Path) -> Option<RegionParams> {
     let key = answer_key(path);
-    ANSWERS.lock().unwrap_or_else(PoisonError::into_inner).as_ref()?.get(&key).copied()
+    let answers = ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&params) = answers.as_ref().and_then(|map| map.get(&key)) {
+        return Some(params);
+    }
+    drop(answers);
+    let recorded = RECORDED.lock().unwrap_or_else(PoisonError::into_inner);
+    let map = recorded.as_ref()?;
+    map.get(&text_key(path)).or_else(|| map.get(&text_key(&key))).copied()
 }
 
 /// Что за файл по пути: папка дампа, минидамп и файл, который не
@@ -264,7 +285,7 @@ fn named_bits(path: &Path, name: &RegionName) -> (u32, BitsFrom) {
 #[must_use]
 pub fn region_dump_folder(path: &Path) -> Option<PathBuf> {
     let parent = path.parent()?;
-    parent.join(crate::MANIFEST_NAME).is_file().then(|| parent.to_path_buf())
+    crate::snapshot::has_manifest(parent).then(|| parent.to_path_buf())
 }
 
 /// Префикс хешируемого текста ключа: смена правила — новая версия.

@@ -157,6 +157,23 @@ fn a_switch_fall_has_no_break() {
     assert!(!d.text.contains("break"), "{}", d.text);
 }
 
+/// A label right before `}` is an error in C11 (lua `luaV_concat`).
+#[test]
+fn an_empty_last_switch_arm_is_a_statement() {
+    let (h, e0, sig) = a_param();
+    let mut st = Structured::empty();
+    let leave = st.intern(Region::Return { val: None });
+    let nothing = st.intern(Region::Seq(Vec::new()));
+    st.root = Some(st.intern(Region::Switch {
+        val: e0,
+        cases: vec![(SwitchArm::Dense(0), leave)],
+        default: Some(nothing),
+        dispatch: None,
+    }));
+    let text = emit_c(&h, &st, &sig, 0x1_4000_1000, 64, None).text;
+    assert!(text.contains("default:\n            break;\n    }"), "{text}");
+}
+
 #[test]
 fn a_goto_emits_goto_and_label() {
     let (mut h, _, sig) = a_param();

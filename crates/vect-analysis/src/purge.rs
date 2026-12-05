@@ -39,10 +39,11 @@ pub enum StackEffect {
 
 /// [`StackEffect`] функции по её Low.
 pub fn stack_effect(func: &LiftedFunc) -> StackEffect {
-    if writes_sp_from_memory(func) {
-        return StackEffect::Reshapes;
+    match own_rets(func) {
+        OwnRets::Purge(n) => StackEffect::Purge(n),
+        OwnRets::Reshapes => StackEffect::Reshapes,
+        _ => StackEffect::Unknown,
     }
-    stack_purge_of_rets(func).map_or(StackEffect::Unknown, StackEffect::Purge)
 }
 
 /// Снятие аргументов функции — [`StackEffect::Purge`], иначе `None`.
@@ -70,6 +71,8 @@ pub enum OwnRets {
     Unreadable,
     /// Функция пишет SP из памяти ([`StackEffect::Reshapes`]).
     Reshapes,
+    /// An opaque caller-frame transition disqualifies a conventional purge.
+    OpaqueFrame,
 }
 
 /// Выходы функции по её собственному телу и её хвостовые переходы — звено
@@ -111,8 +114,18 @@ pub fn own_exits(func: &LiftedFunc, block_start: &dyn Fn(u64) -> bool) -> OwnExi
 
 /// [`OwnRets`] функции по её Low.
 fn own_rets(func: &LiftedFunc) -> OwnRets {
+    if crate::frame_calls::has_opaque_frame(func) {
+        return OwnRets::OpaqueFrame;
+    }
     if writes_sp_from_memory(func) {
         return OwnRets::Reshapes;
+    }
+    if func.ir.ops().any(|(id, op)| {
+        matches!(op.code, OpCode::Call | OpCode::CallInd)
+            && crate::frame_calls::is_frame_call(&func.ir, id)
+    }) && !crate::purge_infer::modeled_returns_balance(func)
+    {
+        return OwnRets::OpaqueFrame;
     }
     let (mut any, mut unreadable, mut purge) = (false, false, None);
     for (id, op) in func.ir.ops() {
@@ -155,7 +168,7 @@ pub fn inherit_effect(root: u64, exits: &dyn Fn(u64) -> Option<OwnExits>) -> Sta
     let Some(own) = exits(root) else { return StackEffect::Unknown };
     let mut purge = match own.rets {
         OwnRets::Reshapes => return StackEffect::Reshapes,
-        OwnRets::Disagree => return StackEffect::Unknown,
+        OwnRets::Disagree | OwnRets::OpaqueFrame => return StackEffect::Unknown,
         OwnRets::Purge(p) => Some(p),
         OwnRets::Absent | OwnRets::Unreadable => None,
     };
@@ -175,7 +188,9 @@ pub fn inherit_effect(root: u64, exits: &dyn Fn(u64) -> Option<OwnExits>) -> Sta
                 Some(q) if q != p => return StackEffect::Unknown,
                 _ => purge = Some(p),
             },
-            OwnRets::Disagree | OwnRets::Reshapes => return StackEffect::Unknown,
+            OwnRets::Disagree | OwnRets::Reshapes | OwnRets::OpaqueFrame => {
+                return StackEffect::Unknown;
+            }
             OwnRets::Absent | OwnRets::Unreadable => {}
         }
         work.extend(next.tails);
@@ -202,7 +217,12 @@ fn writes_sp_from_memory(func: &LiftedFunc) -> bool {
         let from_memory = op.code == OpCode::Load || op.inputs.iter().any(|i| loaded.contains(i));
         if let Some(out) = op.output {
             if from_memory && out == sp {
-                return true;
+                // This Load belongs to a projected helper effect, not to the
+                // caller's own prolog. Its exits still need actual proof.
+                return !func.ir.ops_of_insn(id).any(|(cid, call)| {
+                    matches!(call.code, OpCode::Call | OpCode::CallInd)
+                        && crate::frame_calls::is_frame_call(&func.ir, cid)
+                });
             }
             loaded.retain(|v| *v != out);
             if from_memory {
@@ -211,26 +231,6 @@ fn writes_sp_from_memory(func: &LiftedFunc) -> bool {
         }
         false
     })
-}
-
-/// `ret imm` функции по её Low: `imm`, если все `Return` согласны;
-/// `Some(0)` у простого `ret`; `None` — в функции нет `Return`, или у
-/// какого-то из них шаг SP не константа той же инструкции, или они
-/// расходятся (`ret 8` на одном пути, `ret 16` на другом — прототипа у
-/// такой функции нет).
-fn stack_purge_of_rets(func: &LiftedFunc) -> Option<u32> {
-    let mut purge: Option<u32> = None;
-    for (id, op) in func.ir.ops() {
-        if op.code != OpCode::Return {
-            continue;
-        }
-        let this = ret_purge(func, id)?;
-        match purge {
-            Some(p) if p != this => return None,
-            _ => purge = Some(this),
-        }
-    }
-    purge
 }
 
 /// `imm` одного `Return` (операция `id`): шаг SP — константа `IntAdd` той

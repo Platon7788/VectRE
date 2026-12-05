@@ -7,26 +7,26 @@
 //! Eight slots `ST0..ST7` ([`regfile::st`]) hold the logical stack positions,
 //! eight bytes each: the IEEE-754 double the position holds. TOP and the tag
 //! word are not stored — a push and a pop move values between positions
-//! instead, exactly as the hardware's renaming does: a pop makes the old
-//! `ST0` register the new `ST7` (TOP + 1), a push overwrites the old `ST7`
-//! register and makes it `ST0` (TOP − 1). Values, not tags: a stack fault
+//! instead: a pop moves every position one up, a push moves them one down and
+//! overwrites the old `ST7`. Values, not tags: a stack fault
 //! (push onto a full stack, pop of an empty one) is not modelled.
 //!
 //! Eight bytes, not ten: the hardware holds 80 bits, but every form lifted
 //! exactly here moves a double in and out unchanged. `fld m64` widens a
 //! double without loss and `fst m64` narrows it back exactly — except a
-//! signalling NaN, which `fld` quiets (sets the mantissa's top bit), and so
-//! does the lift. Forms that compute or convert (`fadd`, `fmul`, `fst m32`,
-//! `fld m32`, ...) round at 80 or 32 bits: they are `Intrinsic` nodes named
-//! by their encoding, like scalar SSE arithmetic, and say only what they
-//! read and write. `fld m80`/`fstp m80`, integer loads and stores (`fild`,
-//! `fistp`), compares and the status word (`fcom`, `fnstsw`) are refused by
-//! name: none of them is exact in this model.
-use iced_x86::{Instruction, Mnemonic, OpKind};
+//! signalling NaN, which `fld` quiets (sets the mantissa's top bit). That and
+//! the forms that compute or convert (`fadd`, `fmul`, `fst m32`, ...) are
+//! `Intrinsic` nodes named by an encoding, like scalar SSE arithmetic.
+//! `scalar_fp` says what they compute, and which of them round as the control
+//! word says: their result may hold more or fewer bits than a double.
+//! Integers, compares, the status word and the rest are in `x87_ops`;
+//! `fld m80` and `fstp m80` are refused.
+use iced_x86::{Code, Instruction, Mnemonic, OpKind};
 use vect_ir::{IntrinsicId, Op, OpCode, Varnode};
 
 use super::operand::{Emitter, effective_address, op_size};
 use super::regfile::{self, st};
+use super::x87_ops::memory;
 use crate::LiftError;
 
 /// Whether `m` is an x87 instruction this module lifts.
@@ -56,6 +56,24 @@ pub(super) fn is_x87(m: Mnemonic) -> bool {
     )
 }
 
+/// A number above iced's encodings, for a node that is no instruction.
+const X87_CALL: u32 = 0xFFFF;
+
+/// The number of an opaque node for a call that is given values on the x87
+/// stack: part 0 names the values, part `k + 1` is what the call leaves in
+/// `ST(k)`.
+#[must_use]
+pub fn x87_call(part: u8) -> IntrinsicId {
+    super::opaque::part(X87_CALL, part.into())
+}
+
+/// Whether `id` is a node of [`x87_call`].
+#[must_use]
+pub fn is_x87_call(id: IntrinsicId) -> bool {
+    // Part 0 and a value for each of the eight registers.
+    matches!(super::opaque::encoding(id), (X87_CALL, 0..=8))
+}
+
 /// The sign bit of a double.
 const SIGN: u64 = 1 << 63;
 
@@ -83,7 +101,8 @@ impl super::X86Lifter {
                         let addr = effective_address(&mut e, insn, ptr)?;
                         let raw = e.temp(8);
                         e.push(Op::with_output(OpCode::Load, raw, &[addr]));
-                        let quiet = quieted(&mut e, raw);
+                        let quiet = e.temp(8);
+                        e.unary(intrinsic(insn), quiet, raw);
                         push(&mut e, quiet)
                     }
                     Some(4) => {
@@ -151,38 +170,25 @@ impl super::X86Lifter {
     }
 
     /// `fadd`/`fsub`/`fsubr`/`fmul`/`fdiv`/`fdivr` and their popping forms:
-    /// `dst = op(dst, src)` as an intrinsic of the encoding.
+    /// `dst = dst OP src`, with the operands exchanged in the reversed forms.
     fn lift_x87_arith(
         &self,
         insn: &Instruction,
         e: &mut Emitter<'_>,
         ptr: u16,
     ) -> Result<(), LiftError> {
-        let pops = matches!(
-            insn.mnemonic(),
-            Mnemonic::Faddp
-                | Mnemonic::Fsubp
-                | Mnemonic::Fsubrp
-                | Mnemonic::Fmulp
-                | Mnemonic::Fdivp
-                | Mnemonic::Fdivrp
-        );
+        use Mnemonic as M;
+        let m = insn.mnemonic();
+        let pops = matches!(m, M::Faddp | M::Fsubp | M::Fsubrp | M::Fmulp | M::Fdivp | M::Fdivrp);
         let (dst, src) = match (insn.op_count(), insn.op0_kind()) {
             // `fadd m64`: ST0 with the memory operand.
-            (1, OpKind::Memory) => {
-                let size = op_size(insn, 0).filter(|s| matches!(s, 4 | 8));
-                let size = size.ok_or_else(|| refuse(insn, 0))?;
-                let addr = effective_address(e, insn, ptr)?;
-                let v = e.temp(size);
-                e.push(Op::with_output(OpCode::Load, v, &[addr]));
-                (st(0), v)
-            }
+            (1, OpKind::Memory) => (st(0), memory(e, insn, ptr)?),
             (2, OpKind::Register) => (stack_reg(insn, 0)?, stack_reg(insn, 1)?),
             // `faddp` without operands is `faddp st(1), st(0)`.
             (0, _) => (st(1), st(0)),
             _ => return Err(refuse(insn, 0)),
         };
-        e.binary(intrinsic(insn), dst, dst, src);
+        arithmetic(e, m, dst, src);
         if pops {
             pop(e);
         }
@@ -190,13 +196,27 @@ impl super::X86Lifter {
     }
 }
 
+/// `dst = dst OP src` of the mnemonic `m`, as the node of that operation.
+pub(super) fn arithmetic(e: &mut Emitter<'_>, m: Mnemonic, dst: Varnode, src: Varnode) {
+    use Mnemonic as M;
+    let code = match m {
+        M::Fadd | M::Faddp | M::Fiadd => Code::Fadd_st0_sti,
+        M::Fmul | M::Fmulp | M::Fimul => Code::Fmul_st0_sti,
+        M::Fsub | M::Fsubp | M::Fisub | M::Fsubr | M::Fsubrp | M::Fisubr => Code::Fsub_st0_sti,
+        _ => Code::Fdiv_st0_sti,
+    };
+    let reversed = matches!(m, M::Fsubr | M::Fsubrp | M::Fisubr | M::Fdivr | M::Fdivrp | M::Fidivr);
+    let (a, b) = if reversed { (src, dst) } else { (dst, src) };
+    e.binary(OpCode::Intrinsic(IntrinsicId(code as u32)), dst, a, b);
+}
+
 /// The intrinsic of this encoding (iced `Code`), as `lift_intrinsic` names it.
-fn intrinsic(insn: &Instruction) -> OpCode {
+pub(super) fn intrinsic(insn: &Instruction) -> OpCode {
     OpCode::Intrinsic(IntrinsicId(insn.code() as u32))
 }
 
 /// The stack register operand `i` (`st(k)`), or a refusal.
-fn stack_reg(insn: &Instruction, i: u32) -> Result<Varnode, LiftError> {
+pub(super) fn stack_reg(insn: &Instruction, i: u32) -> Result<Varnode, LiftError> {
     if insn.op_kind(i) != OpKind::Register {
         return Err(refuse(insn, i));
     }
@@ -205,13 +225,13 @@ fn stack_reg(insn: &Instruction, i: u32) -> Result<Varnode, LiftError> {
         .ok_or_else(|| refuse(insn, i))
 }
 
-fn refuse(insn: &Instruction, index: u32) -> LiftError {
+pub(super) fn refuse(insn: &Instruction, index: u32) -> LiftError {
     LiftError::UnsupportedOperand { mnemonic: format!("{:?}", insn.mnemonic()), index }
 }
 
 /// Push `v` (read before any position moves): every position moves one down,
 /// the old `ST7` is overwritten.
-fn push(e: &mut Emitter<'_>, v: Varnode) -> Result<(), LiftError> {
+pub(super) fn push(e: &mut Emitter<'_>, v: Varnode) -> Result<(), LiftError> {
     for k in (1..8).rev() {
         e.unary(OpCode::Copy, st(k), st(k - 1));
     }
@@ -219,37 +239,12 @@ fn push(e: &mut Emitter<'_>, v: Varnode) -> Result<(), LiftError> {
     Ok(())
 }
 
-/// Pop: every position moves one up, the old `ST0` becomes `ST7` (its
-/// register, now empty, keeps the value).
-fn pop(e: &mut Emitter<'_>) {
-    let old = e.temp(8);
-    e.unary(OpCode::Copy, old, st(0));
+/// Pop: every position moves one up. The register of the old `ST0` is empty
+/// now, and `ST7` keeps what it held: a call puts its result in `ST0` without
+/// a push, so with the popped value in `ST7` each `call f; fstp` would turn the
+/// stack by one, and a value popped long ago would return to `ST0`.
+pub(super) fn pop(e: &mut Emitter<'_>) {
     for k in 0..7 {
         e.unary(OpCode::Copy, st(k), st(k + 1));
     }
-    e.unary(OpCode::Copy, st(7), old);
-}
-
-/// `v` with a signalling NaN quieted, as `fld m64` converts it: a NaN
-/// (exponent all ones, mantissa non-zero) gets the mantissa's top bit.
-fn quieted(e: &mut Emitter<'_>, v: Varnode) -> Varnode {
-    let exp = e.temp(8);
-    e.binary(OpCode::IntRight, exp, v, Varnode::constant(52, 8));
-    let exp11 = e.temp(8);
-    e.binary(OpCode::IntAnd, exp11, exp, Varnode::constant(0x7FF, 8));
-    let all_ones = e.temp(1);
-    e.binary(OpCode::IntEqual, all_ones, exp11, Varnode::constant(0x7FF, 8));
-    let man = e.temp(8);
-    e.binary(OpCode::IntAnd, man, v, Varnode::constant(0x000F_FFFF_FFFF_FFFF, 8));
-    let nonzero = e.temp(1);
-    e.binary(OpCode::IntNotEqual, nonzero, man, Varnode::constant(0, 8));
-    let nan = e.temp(1);
-    e.binary(OpCode::BoolAnd, nan, all_ones, nonzero);
-    let wide = e.temp(8);
-    e.unary(OpCode::IntZExt, wide, nan);
-    let bit = e.temp(8);
-    e.binary(OpCode::IntLeft, bit, wide, Varnode::constant(51, 8));
-    let out = e.temp(8);
-    e.binary(OpCode::IntOr, out, v, bit);
-    out
 }

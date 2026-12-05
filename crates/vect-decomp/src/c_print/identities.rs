@@ -38,6 +38,11 @@ pub(super) fn pure(high: &HighFunc, id: ExprId) -> bool {
         match high.expr(e) {
             ExprKind::Const { .. } | ExprKind::Var(_) => {}
             ExprKind::Load { .. } => return false,
+            ExprKind::Op { code: OpCode::Intrinsic(id), args, .. }
+                if vect_lift::x86::is_value(*id) =>
+            {
+                stack.extend(args.iter().copied());
+            }
             ExprKind::Op { code, args, size } => {
                 if matches!(code, OpCode::Intrinsic(_))
                     || high.may_trap_expr(e)

@@ -1,6 +1,8 @@
 //! Образы и проект рабочего пространства: `open`, `close`, `images`,
 //! `project_open` / `project_save` / `project_close`.
 
+use vect_perf::recorded_path::asked_path;
+
 use super::*;
 
 /// RGN-3: у сырого региона — откуда база и разрядность и его строки
@@ -39,7 +41,9 @@ impl VectServer {
             return Err(invalid(format!("bits is 32 or 64, not {bits}")));
         }
         let params = vect_image::RegionParams { base, bits, code: args.code.unwrap_or(true) };
-        let file = Path::new(path);
+        // До первого обращения к файлу: путь назвал агент.
+        let file = &*asked_path(Path::new(path))
+            .map_err(|_| open_failed(OpenFailure::NotAFile { path: path.to_owned() }))?;
         let same = |other: &Path| match (std::fs::canonicalize(other), std::fs::canonicalize(file))
         {
             (Ok(a), Ok(b)) => a == b,

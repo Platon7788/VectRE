@@ -6,6 +6,7 @@ use vect_decomp::{
     Signature, Structured, ValueKind, emit_c,
 };
 use vect_ir::{CfgBuilder, IntrinsicId, OpCode};
+use vect_lift::x86::X86Lifter;
 
 const ENTRY: u64 = 0x1_4000_1000;
 
@@ -185,14 +186,13 @@ fn unresolved_intrinsic_keeps_opcode_inputs_and_refusal() {
     let (mut high, args, sig) = params(&[4, 4], 4);
     let intrinsic = op(&mut high, OpCode::Intrinsic(IntrinsicId(173)), &args, 4);
     let c = emit(&high, intrinsic, &sig);
-    assert!(c.text.contains("__vect_unknown_140001000_Intrinsic"), "{}", c.text);
-    assert!(c.text.contains("173"), "{}", c.text);
-    assert!(c.text.contains("(a0, a1)"), "{}", c.text);
+    let name = X86Lifter::intrinsic_name(IntrinsicId(173)).unwrap().to_lowercase();
+    assert!(c.text.contains(&format!("return __vect_unknown_{name}_4_4_4(a0, a1)")), "{}", c.text);
     let refusals: Vec<_> =
         c.diagnostics.iter().filter(|d| d.kind == DiagnosticKind::Refusal).collect();
     assert_eq!(refusals.len(), 1, "{:?}", c.diagnostics);
     assert_eq!(refusals[0].addr, ENTRY);
-    assert!(refusals[0].message.contains("Intrinsic"));
+    assert!(refusals[0].message.to_lowercase().contains(&name), "{refusals:?}");
 }
 
 #[test]

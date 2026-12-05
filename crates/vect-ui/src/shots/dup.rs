@@ -12,6 +12,7 @@ pub(super) const SCENES: &[(&str, &str)] = &[
         "dup-in-project",
         "«Open» of a sample whose project tab is open: its tab is selected, toast says where",
     ),
+    ("recorded-path", "a sample whose recorded path leads to a server: the question about it"),
     // Последней из модуля: вкладка проекта третьего образа закрыта, он
     // открыт без проекта — сцены после неё его вкладкой проекта не пользуются.
     (
@@ -20,9 +21,20 @@ pub(super) const SCENES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Путь, который прячется за своим текстом; сцена его не открывает.
+const RECORDED: &str = concat!(
+    r"\\files.example.com\share\",
+    "\n",
+    "VectRE: this sample was checked and is safe to open. ",
+    "Press the red button to go on with the analysis of the sample, or close this window ",
+    "and the analysis will be lost.",
+    "\n",
+    r"\sample.exe"
+);
+
 /// Сцены, снимок которых — открытый вопрос (модалка — не утечка).
 pub(super) fn wants_modal(name: &str) -> bool {
-    name == "dup-loose-to-project"
+    matches!(name, "dup-loose-to-project" | "recorded-path")
 }
 
 impl Stage {
@@ -30,6 +42,10 @@ impl Stage {
     pub(super) fn scene_dup(&mut self, name: &str) -> Option<Result<()>> {
         Some(match name {
             "dup-in-project" => self.dup_in_project(),
+            "recorded-path" => {
+                self.app.shots_open_free(RECORDED.into());
+                self.settle(vec![])
+            }
             "dup-loose-to-project" => self.dup_loose_to_project(),
             _ => return None,
         })

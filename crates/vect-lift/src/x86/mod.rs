@@ -9,6 +9,7 @@ mod data;
 mod eflags;
 mod intrinsic;
 mod mul;
+mod opaque;
 mod operand;
 pub mod regfile;
 pub mod scalar_fp;
@@ -16,7 +17,17 @@ mod shift;
 mod sse;
 mod string;
 mod x87;
+mod x87_entry;
+mod x87_helper;
+mod x87_ops;
 mod zero_count;
+
+pub use intrinsic::is_trap;
+pub use opaque::is_value;
+pub use x87::{is_x87_call, x87_call};
+pub use x87_entry::takes_x87;
+pub use x87_helper::{X87Helper, is_left_over};
+pub use x87_ops::{is_x87_transfer, status_word, undefined_code};
 
 use iced_x86::{Instruction, Mnemonic};
 use vect_ir::FuncIr;
@@ -101,9 +112,10 @@ use alu::alu_result_flags;
 /// - `bswap r16`: SDM оставляет результат неопределённым.
 /// - Строковые с префиксом размера адреса или `fs:`/`gs:` на источнике:
 ///   считать не тот адрес молча нельзя.
-/// - `ins`/`outs`, `hlt`, и всё, что не названо выше, — отказ по имени:
-///   инструкция, выпавшая из VIR без отказа, превращается в анализ кода,
-///   которого он не видел.
+/// - Всё, что не названо выше, — непрозрачный узел (`opaque`) или, если и
+///   его не хватает (`enter`, `ins`/`outs`), отказ по имени: инструкция,
+///   выпавшая из VIR без отказа, превращается в анализ кода, которого он не
+///   видел.
 ///
 /// Список здесь и перепись в `tests/coverage.rs` обязаны совпадать:
 /// перепись эту таблицу проверяет числом, и если список здесь однажды
@@ -374,9 +386,10 @@ impl Lifter for X86Lifter {
             // После всех честных веток и до отказа: что инструкция не
             // поднимается, ещё не значит, что её можно не назвать.
             m if x87::is_x87(m) => self.lift_x87(insn, out),
+            m if x87_ops::is_x87_op(m) => self.lift_x87_op(insn, out),
             m if intrinsic::is_hint(m) => Ok(()),
             m if intrinsic::is_intrinsic(m) => self.lift_intrinsic(insn, out),
-            m => Err(LiftError::Unsupported(format!("{m:?}"))),
+            _ => self.lift_opaque(insn, out),
         }
     }
 

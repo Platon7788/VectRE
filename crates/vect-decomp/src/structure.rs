@@ -59,8 +59,8 @@ pub enum Region {
         body: RegionId,
     },
     /// `dispatch` — High-блок jump-table (lea ImageBase). Eval исполняет его
-    /// Assigns до взятой руки, как High; печать игнорирует — иначе C грузит
-    /// PE-absolute таблицу.
+    /// Assigns до взятой руки, как High; печать выводит из них только нужное
+    /// рукам (`c_print/dispatch.rs`) — иначе C грузит PE-absolute таблицу.
     Switch {
         val: ExprId,
         cases: Vec<(SwitchArm, RegionId)>,

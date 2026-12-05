@@ -228,6 +228,16 @@ impl App {
     /// number ([`crate::view::project_tab_id`]); the record is looked up in
     /// the list of that project, never of whichever project is active.
     pub(super) fn open_project_sample(&mut self, image_id: u64) {
+        self.open_project_sample_named(image_id, None);
+    }
+
+    /// `named` — файл образца, который назвал человек (или уже открытый тем
+    /// же содержимым); какой путь откроется — [`Self::settle_path`].
+    pub(super) fn open_project_sample_named(
+        &mut self,
+        image_id: u64,
+        named: Option<super::recorded::NamedFile>,
+    ) {
         if !self.view.images().iter().any(|img| img.image_id == image_id) {
             let Some(project) = self.view.project_of_tab(image_id).map(Path::to_path_buf) else {
                 tracing::warn!(image_id, "sample of a project that is not open");
@@ -243,6 +253,9 @@ impl App {
                             if !self.admit_project_tab(&tab) {
                                 return;
                             }
+                            if !self.settle_path(image_id, &mut tab, named) {
+                                return;
+                            }
                             self.view.push_image_ex(tab, true);
                         }
                         None => {
@@ -256,11 +269,11 @@ impl App {
                     return;
                 }
                 Some(project_hub::SamplesPeek::Loading) => {
-                    self.pending_open_sample = Some(image_id);
+                    self.pending_open_sample = Some((image_id, named));
                     return;
                 }
                 None => {
-                    self.pending_open_sample = Some(image_id);
+                    self.pending_open_sample = Some((image_id, named));
                     self.project_modal.set_peek(project.clone(), project_hub::SamplesPeek::Loading);
                     self.send_job(Job::PeekProjectImages { project });
                     return;
@@ -447,6 +460,7 @@ impl App {
                         }
                     }
                     SampleTabEvent::RegionAnswer(iid) => self.ask_region_again(iid),
+                    SampleTabEvent::ModuleFiles(iid) => self.reopen_with_module_files(iid),
                     SampleTabEvent::Reordered(order) => {
                         self.view.reorder_images(&order);
                     }
@@ -512,6 +526,7 @@ impl App {
         self.chunk_failures.retain(|(img, _), _| *img != image_id);
         self.xrefs.remove(&image_id);
         self.slot_images.remove(&image_id);
+        self.emulation.forget_image(image_id);
         self.xrefs_requested.retain(|(img, _), _| *img != image_id);
         self.string_xrefs_requested.retain(|(img, _)| *img != image_id);
         self.dirty_tabs.remove(&image_id);
@@ -597,9 +612,7 @@ impl App {
         if self.manual_reload.as_deref().is_some_and(|p| project_hub::same_path(p, path)) {
             self.manual_reload = None;
         }
-        if self.pending_open_sample.is_some_and(mine) {
-            self.pending_open_sample = None;
-        }
+        self.pending_open_sample.take_if(|(id, _)| mine(*id));
         self.project_watchers.retain(|p, _| !project_hub::same_path(p, path));
         let _ = self.view.close_project(path);
         self.invalidate_search();

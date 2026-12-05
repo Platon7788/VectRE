@@ -53,6 +53,8 @@ const BANNER_MARK: &str = "Pl\u{2200}ton";
 const LUA: &str = "lua-x64-O2.exe";
 const STRINGS: &str = "strings-x64-Od.exe";
 const CALLS: &str = "calls-x64-Od.exe";
+const EMULATE_SCENE: &str = "emulate-function";
+const EMULATE_MODAL: &str = "vect_emulate_function";
 
 /// Угол кадра сцены `tabs` (заголовок, вкладки, навигатор), px кадра.
 const TABS_STRIP: [u32; 2] = [800, 80];
@@ -79,6 +81,7 @@ pub const SCENES: &[(&str, &str)] = &[
     ("graph-tab2", "the Graph window on the third tab: its own CFG"),
     ("typed-data", "the second tab's listing at __security_cookie: a typed global and its xrefs"),
     ("typed-data-tip", "the same line hovered: the proof tip (i18n)"),
+    (EMULATE_SCENE, "the Run function dialog for busy, before executing it"),
     // Последней: кнопка остаётся нажатой, а размер колонки — в памяти egui.
     ("splitter-drag", "the column splitter dragged 60 px to the right, button held"),
 ];
@@ -134,6 +137,9 @@ pub fn run(corpus: &Path, out: &Path, only: &[String]) -> Result<(Vec<PathBuf>, 
                     && !set1::wants_modal(name)
             }) {
                 bail!("scene {name:?}: the {modal} modal is open");
+            }
+            if *name != EMULATE_SCENE && stage.emulate_modal_visible() {
+                bail!("scene {name:?}: the emulation modal is open");
             }
             let path = out.join(format!("{name}.png"));
             let crop = stage.crop.take();
@@ -449,6 +455,7 @@ impl Stage {
                 }
                 self.settle(vec![])
             }
+            EMULATE_SCENE => self.emulate_function(),
             other => match self
                 .scene_ui4(other)
                 .or_else(|| self.scene_ui5(other))
@@ -465,6 +472,31 @@ impl Stage {
                 None => bail!("unknown scene {other:?}"),
             },
         }
+    }
+
+    /// Диалог аргументов выбранной функции, без запуска гостя.
+    fn emulate_function(&mut self) -> Result<()> {
+        let id = self.calls;
+        let entry = self.app.shots_function_named(id, "busy").context("no busy function")?;
+        if !self.app.harness_click_function(id, entry) {
+            bail!("cannot select busy in {CALLS}");
+        }
+        self.wait("the busy function loads", |app| {
+            app.harness_full_snapshot(id, entry) == Some(true)
+        })?;
+        if !self.app.open_emulation(id, entry) {
+            bail!("cannot open the emulation dialog for busy in {CALLS}");
+        }
+        self.settle(vec![])?;
+        let title = self.app.locale().t(crate::i18n::Key::EmulateTitle);
+        if !self.emulate_modal_visible() || self.text_center(title).is_none() {
+            bail!("the emulation dialog is not painted");
+        }
+        Ok(())
+    }
+
+    fn emulate_modal_visible(&self) -> bool {
+        egui_modal::Modal::card_rect(&self.ctx, EMULATE_MODAL).is_some()
     }
 
     /// Листинг второй вкладки на `__security_cookie`, когда фон построил

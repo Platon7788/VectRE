@@ -78,7 +78,7 @@ impl Fixture {
 }
 
 fn check(c: &Decompiled, clears: usize, unknown_stores: usize) {
-    assert_eq!(c.text.matches("memset(").count(), clears, "{}", c.text);
+    assert_eq!(c.text.matches("memset(__vect_frame_").count(), clears, "{}", c.text);
     // One occurrence is the explicit helper declaration, the rest are calls.
     assert_eq!(
         c.text.matches("__vect_unknown_frame_store16(").count(),
@@ -201,7 +201,7 @@ fn a_moved_zero_low_piece_stores_its_nonzero_upper_half() {
     let piece = zero_low_piece(&mut f);
     let body = vec![f.assign(f.x, piece), f.store(f.ex)];
     let c = f.print(vec![body]);
-    assert_eq!(c.text.matches("memset(").count(), 0, "{}", c.text);
+    assert_eq!(c.text.matches("memset(__vect_frame_").count(), 0, "{}", c.text);
     assert!(!c.text.contains("__vect_unknown_frame_store16("), "{}", c.text);
     assert!(c.text.contains("x_hi = 1;") && c.text.contains("= x_hi;"), "{}", c.text);
 }

@@ -204,7 +204,10 @@ fn may_fault(high: &HighFunc, e: ExprId) -> bool {
             ExprKind::Load { class: crate::high::AliasClass::Frame { .. }, addr, .. } => {
                 stack.push(*addr);
             }
-            ExprKind::Load { .. } | ExprKind::Op { code: OpCode::Intrinsic(_), .. } => {
+            ExprKind::Load { .. } => return true,
+            ExprKind::Op { code: code @ OpCode::Intrinsic(_), .. }
+                if !crate::precision::computes_float(*code) =>
+            {
                 return true;
             }
             ExprKind::Op { args, .. } => stack.extend(args.iter().copied()),

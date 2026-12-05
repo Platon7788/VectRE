@@ -1,5 +1,5 @@
 use iced_x86::{Instruction, Mnemonic, OpKind};
-use vect_ir::{OpCode, Varnode};
+use vect_ir::{OpCode, Space, Varnode};
 
 use super::operand::{Emitter, read_operand, write_operand};
 use super::regfile::{self, AF, CF, OF, PF, SF, ZF};
@@ -225,6 +225,12 @@ impl super::X86Lifter {
         }
         let b = b_raw;
         let result = e.temp(a.size);
+        // `or r, -1` и `and r, 0` — тоже запись, не чтение (см. выше).
+        let fixed = |bits: u64| {
+            insn.op_kind(0) == OpKind::Register
+                && b.space == Space::Const
+                && (b.offset ^ bits) << (64 - 8 * u32::from(b.size)) == 0
+        };
 
         match m {
             Mnemonic::Add => {
@@ -242,14 +248,22 @@ impl super::X86Lifter {
                 aux_flag(&mut e, a, b, true);
             }
             Mnemonic::And | Mnemonic::Test => {
-                e.binary(OpCode::IntAnd, result, a, b);
+                if fixed(0) {
+                    e.unary(OpCode::Copy, result, b);
+                } else {
+                    e.binary(OpCode::IntAnd, result, a, b);
+                }
                 e.unary(OpCode::Copy, CF, Varnode::constant(0, 1));
                 e.unary(OpCode::Copy, OF, Varnode::constant(0, 1));
                 // AF после логической операции SDM не задаёт — и он не
                 // пишется. Оракул его для этих мнемоник не сравнивает.
             }
             Mnemonic::Or => {
-                e.binary(OpCode::IntOr, result, a, b);
+                if fixed(u64::MAX) {
+                    e.unary(OpCode::Copy, result, b);
+                } else {
+                    e.binary(OpCode::IntOr, result, a, b);
+                }
                 e.unary(OpCode::Copy, CF, Varnode::constant(0, 1));
                 e.unary(OpCode::Copy, OF, Varnode::constant(0, 1));
             }

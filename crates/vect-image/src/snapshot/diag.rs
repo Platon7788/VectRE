@@ -98,10 +98,13 @@ impl Code {
                  not analysed as code; open its region file alone to read it as code"
             }
             Code::ExecutableByTable => {
-                "a section executable by the module's section table had non-executable pages at                  capture (RW/R in the process's memory map, as protectors and unpackers set them):                  analysed as code"
+                "a section executable by the module's section table had non-executable pages at \
+                 capture (RW/R in the process's memory map, as protectors and unpackers set them): \
+                 analysed as code"
             }
             Code::ForeignWorld => {
-                "a 64-bit module in the 32-bit view of a WOW64 process: its bytes, exports and                  imports are shown, its code is not decoded as 32-bit"
+                "a 64-bit module in the 32-bit view of a WOW64 process: its bytes, exports and \
+                 imports are shown, its code is not decoded as 32-bit"
             }
         }
     }

@@ -14,7 +14,7 @@ use common::corpus::*;
 mod size;
 use size::*;
 
-use vect_analysis::oracle2::seed_machine;
+use vect_analysis::oracle2::seed_machine_with_intrinsics as seed_machine;
 use vect_db::queries::{Function, functions, image_map, vir_low, vir_ssa};
 use vect_db::{Comparison, ImageInput, SsaVerdict, high, ssa_verdict, structure};
 use vect_decomp::{

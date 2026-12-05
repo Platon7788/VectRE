@@ -31,8 +31,22 @@ pub(super) fn fill(
     let mut call_ops = call_ops(ssa);
     neighbours::add_tail_ops(ssa, frame, &mut call_ops);
 
+    let flow = neighbours::Flow {
+        calls: &calls,
+        entries: &entries,
+        entry_slot: &entry_slot,
+        phis: neighbours::phi_args(ssa),
+        reach: sites::EntryReach::new(ssa),
+    };
+
     // 1. Соглашение и снятие — от них зависят номера стековых позиций.
-    let (convention, convention_confidence) = convention(abi, frame, &used, callers);
+    // Регистр, чьё входное значение доходит до подтверждённого регистрового
+    // параметра вызываемого, взят так же, как прочитанный самой функцией.
+    let mut taken = used.clone();
+    if abi.bits == 32 {
+        taken.extend(neighbours::callee_regs(ssa, callees, &call_ops, &flow));
+    }
+    let (convention, convention_confidence) = convention(abi, frame, &taken, callers);
     let purge = if abi.bits == 64 { 0 } else { frame.purge.unwrap_or(0) };
     signature.convention = convention;
     signature.convention_confidence = convention_confidence;
@@ -42,13 +56,6 @@ pub(super) fn fill(
     let mut evidence = Evidence::default();
     own_registers(abi, convention, &used, &mut evidence);
     own_stack_slots(ssa, abi, convention, frame, va, &mut evidence);
-    let flow = neighbours::Flow {
-        calls: &calls,
-        entries: &entries,
-        entry_slot: &entry_slot,
-        phis: neighbours::phi_args(ssa),
-        reach: sites::EntryReach::new(ssa),
-    };
     neighbours::from_callees(
         ssa,
         abi,
@@ -117,6 +124,23 @@ pub(super) fn fill(
         let index = signature.params.len();
         signature.params.push(Param { index, loc, kind, size, confidence });
         position_of.push(position);
+    }
+
+    if abi.bits == 32 {
+        float_params::find(ssa, frame, abi, &callee_at, &mut signature.params, meter)?;
+    }
+
+    // No convention passes arguments in `eax`/`rax`; helpers written in
+    // assembly do (`_aullshr`, `__chkstk`).
+    if used.contains(&abi.ret_int) {
+        signature.params.push(Param {
+            index: signature.params.len(),
+            loc: ParamLoc::Reg(abi.ret_int),
+            kind: ValueKind::Int,
+            size: abi.ptr,
+            confidence: Confidence::Confirmed,
+        });
+        position_of.push(usize::MAX);
     }
 
     // 4. Выход: `Return`, а при их отсутствии — хвосты (выход предположен).

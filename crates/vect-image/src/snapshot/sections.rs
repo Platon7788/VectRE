@@ -36,7 +36,7 @@ pub(super) struct Built {
 
 /// Кусок `[at, …)` с одними правами: до конца одолженного региона или, где
 /// снимок не одалживает, постранично, пока права те же. Не дальше `end`.
-fn run_at(memory: &dyn MemoryTrait, at: u64, end: u64) -> Option<(u64, Permission)> {
+pub(super) fn run_at(memory: &dyn MemoryTrait, at: u64, end: u64) -> Option<(u64, Permission)> {
     if let Some(region) = memory.find_region(at) {
         let stop = region.address.saturating_add(region.data.len() as u64).min(end);
         return (stop > at).then_some((stop, region.permissions));

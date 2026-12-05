@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use vect_decomp::{DataNames, DataSym};
+use vect_decomp::{CellConstant, DataNames, DataSym};
 
 use crate::queries::Function;
 use crate::{DataRefKind, Db, ImageInput};
@@ -30,7 +30,12 @@ pub fn c_data_names(db: &dyn Db, img: ImageInput, f: Function<'_>) -> DataNames 
             continue;
         }
         let Some(sec) = crate::layout_query::section_at(index, r.to) else { continue };
+        let constant = constant(image, r.to, r.size, !sec.executable);
         if sec.executable {
+            if constant.is_some() && r.kind == DataRefKind::Access {
+                let sym = DataSym { name: String::new(), string: None, cell: None, constant };
+                out.insert(r.to, sym);
+            }
             continue;
         }
         let sym = match r.kind {
@@ -44,7 +49,7 @@ pub fn c_data_names(db: &dyn Db, img: ImageInput, f: Function<'_>) -> DataNames 
                     None => continue,
                 };
                 let name = unique(crate::string_label(&text, r.to), r.to, &mut taken);
-                DataSym { name, string: Some(text), cell: None }
+                DataSym { name, string: Some(text), cell: None, constant: None }
             }
             DataRefKind::Access if matches!(r.size, 1 | 2 | 4 | 8) => {
                 let size = u16::from(r.size);
@@ -57,13 +62,28 @@ pub fn c_data_names(db: &dyn Db, img: ImageInput, f: Function<'_>) -> DataNames 
                     .filter(|n| c_identifier(n));
                 let name =
                     named.unwrap_or_else(|| format!("{}{:X}", crate::sized_prefix(r.size), r.to));
-                DataSym { name: unique(name, r.to, &mut taken), string: None, cell: Some(size) }
+                DataSym {
+                    name: unique(name, r.to, &mut taken),
+                    string: None,
+                    cell: Some(size),
+                    constant,
+                }
             }
             _ => continue,
         };
         out.insert(r.to, sym);
     }
     out
+}
+
+/// The number at `addr`, where the image says the program does not write.
+fn constant(image: &vect_image::Image, addr: u64, size: u8, data: bool) -> Option<CellConstant> {
+    if !matches!(size, 4 | 8) || !image.is_read_only(addr, size.into()) {
+        return None;
+    }
+    let bytes = image.bytes_at(addr, size.into())?;
+    let bits = bytes.iter().rev().fold(0, |bits, b| bits << 8 | u64::from(*b));
+    Some(CellConstant { bits, size: size.into(), fixed: data })
 }
 
 /// По `addr` — нулевой байт неизменяемых данных, перед которым тоже ноль

@@ -10,7 +10,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use vect_project::{Error, Project, SCHEMA_VERSION, check_format, samples};
+use vect_project::{
+    Error, FunctionIndex, FunctionIndexRow, IndexSource, ListingBookmark, ListingMark, Project,
+    SCHEMA_VERSION, check_format, samples,
+};
 
 fn tmp_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -48,17 +51,42 @@ fn project_with_schema(dir: &Path, schema: u64, unclean: bool) -> (PathBuf, Tabl
     std::fs::write(&img, b"MDMP\x00\x00").unwrap();
     let p = Project::create(&path).unwrap();
     let id = p.add_image(&img, None).unwrap();
-    p.rename_function(id, 0x1000, "kept").unwrap();
+    fill_every_table(&p, id, &img);
     drop(p);
-    let then = with_schema(tables(&path), schema);
+    let then = tables(&path);
+    let empty: Vec<&String> = then.0.iter().filter(|(_, v)| v.is_empty()).map(|(n, _)| n).collect();
+    assert!(empty.is_empty(), "the comparison says nothing about {empty:?}");
+    let then = with_schema(then, schema);
     set_schema(&path, schema, unclean);
     (path, then)
 }
 
-/// Таблицы файла: имя и число строк каждой, всё `meta` и каждая строка
-/// (ключ и значение) образов, имён и журнала — значения, которые
-/// восстановление redb обязано сохранить.
-type Tables = (Vec<(String, u64)>, BTreeMap<String, u64>, Vec<String>);
+/// Хоть одна строка в каждой таблице файла.
+fn fill_every_table(p: &Project, id: u64, img: &Path) {
+    let index = FunctionIndex {
+        bits: 64,
+        base: 0x1000,
+        entry: None,
+        rows: vec![FunctionIndexRow { rva: 1, addr: 0x1001, name: "f".into() }],
+        facts: "facts".into(),
+    };
+    p.rename_function(id, 0x1000, "kept").unwrap();
+    p.set_comment(id, 0x1000, "a note").unwrap();
+    p.set_region_policy(id, 0x2000, "exclude").unwrap();
+    p.set_encoding_policy(id, Some("windows-1251")).unwrap();
+    p.set_class_name(id, "00ab", "CActor").unwrap();
+    let mark = ListingMark { rgba: [1, 2, 3, 4], label: "here".into() };
+    p.set_listing_marks(id, &[0x1000], Some(&mark)).unwrap();
+    let bookmark = ListingBookmark { slot: Some(3), label: "there".into() };
+    p.set_listing_bookmark(id, 0x1000, Some(&bookmark)).unwrap();
+    p.add_user_function(id, 0x3000).unwrap();
+    // Последним: seed снимает сохранённый индекс.
+    let source = IndexSource::capture(img, &[0x3000], "a").unwrap();
+    p.set_function_index(id, &index, &source).unwrap();
+}
+
+/// Таблицы файла: каждая строка каждой (ключ и значение), `meta` — отдельно.
+type Tables = (BTreeMap<String, Vec<String>>, BTreeMap<String, u64>);
 
 /// `tables`, какими их оставит запись `meta.schema_version = schema`.
 fn with_schema(mut tables: Tables, schema: u64) -> Tables {
@@ -88,35 +116,37 @@ where
         .collect()
 }
 
+/// Строки таблицы `name` файла схемы 7. Таблица, которой здесь нет, — падение:
+/// новая таблица не остаётся без сверки.
+fn rows_of(txn: &redb::ReadTransaction, name: &str) -> Vec<String> {
+    match name {
+        "images" => rows::<u64, (&str, &str, Option<&str>, &[u8])>(txn, name),
+        "overlay" | "comments" | "region_policy" => rows::<(u64, u64), &str>(txn, name),
+        "user_functions" => rows::<(u64, u64), u8>(txn, name),
+        "ops" => rows::<u64, (&str, u64, u64, Option<&str>, &str)>(txn, name),
+        "function_index" | "encoding_policy" => rows::<u64, &str>(txn, name),
+        "class_names" => rows::<(u64, &str), &str>(txn, name),
+        "op_origins" => rows::<u64, (&str, u64, Option<&str>, u64)>(txn, name),
+        "owners" => rows::<(u8, u64, u64), (&str, u64)>(txn, name),
+        "listing_marks" => rows::<(u64, u64), (u32, &str)>(txn, name),
+        "listing_bookmarks" => rows::<(u64, u64), (Option<u8>, &str)>(txn, name),
+        other => panic!("table {other}: its values are not compared"),
+    }
+}
+
 fn tables(path: &Path) -> Tables {
-    use redb::TableHandle as _;
-    use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
+    use redb::{ReadableDatabase as _, ReadableTable as _, TableHandle as _};
     let db = redb::ReadOnlyDatabase::open(path).unwrap();
     let txn = db.begin_read().unwrap();
-    let mut list: Vec<(String, u64)> = txn
-        .list_tables()
-        .unwrap()
-        .map(|h| {
-            let name = h.name().to_owned();
-            (name, txn.open_untyped_table(h).unwrap().len().unwrap())
-        })
-        .collect();
-    list.sort();
+    let names = txn.list_tables().unwrap().map(|h| h.name().to_owned()).filter(|n| n != "meta");
+    let values = names.map(|n| (n.clone(), rows_of(&txn, &n))).collect();
     let def: redb::TableDefinition<&str, u64> = redb::TableDefinition::new("meta");
-    let meta = txn
-        .open_table(def)
-        .unwrap()
-        .iter()
-        .unwrap()
-        .map(|e| {
-            let (k, v) = e.unwrap();
-            (k.value().to_owned(), v.value())
-        })
-        .collect();
-    let mut values = rows::<u64, (&str, &str, Option<&str>, &[u8])>(&txn, "images");
-    values.extend(rows::<(u64, u64), &str>(&txn, "overlay"));
-    values.extend(rows::<u64, (&str, u64, u64, Option<&str>, &str)>(&txn, "ops"));
-    (list, meta, values)
+    let meta = txn.open_table(def).unwrap();
+    let meta = meta.iter().unwrap().map(|e| {
+        let (k, v) = e.unwrap();
+        (k.value().to_owned(), v.value())
+    });
+    (values, meta.collect())
 }
 
 fn names_in(dir: &Path) -> Vec<String> {

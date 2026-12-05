@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use vect_perf::recorded_path::{is_own_dir, is_own_file};
+
 use crate::build::{Builder, Built, name_hash};
 use crate::db::{Relation, SigDb, SigDbError};
 use crate::manifest::{Manifest, ManifestPack, ManifestSegment, WriterLock};
@@ -66,17 +68,18 @@ pub fn default_target(binfmt: &str, arch: &str) -> bool {
 /// семейств; по семейству, затем по `pack_id`.
 #[must_use]
 pub fn pack_dirs(root: &Path) -> Vec<PathBuf> {
-    if root.join("manifest.json").is_file() {
+    if is_own_file(&root.join("manifest.json")) {
         return vec![root.to_path_buf()];
     }
-    let base = if root.join("packs").is_dir() { root.join("packs") } else { root.to_path_buf() };
+    let base =
+        if is_own_dir(&root.join("packs")) { root.join("packs") } else { root.to_path_buf() };
     let sorted = |d: &Path| -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = std::fs::read_dir(d)
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_dir())
+            .filter(|p| is_own_dir(p))
             .collect();
         v.sort();
         v
@@ -84,7 +87,7 @@ pub fn pack_dirs(root: &Path) -> Vec<PathBuf> {
     sorted(&base)
         .iter()
         .flat_map(|fam| sorted(fam))
-        .filter(|p| p.join("manifest.json").is_file())
+        .filter(|p| is_own_file(&p.join("manifest.json")))
         .collect()
 }
 
@@ -92,7 +95,7 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn entry(file: String, b: &Built) -> ManifestSegment {
+pub(crate) fn entry(file: String, b: &Built) -> ManifestSegment {
     ManifestSegment {
         file,
         family: b.meta.family.name().to_owned(),
@@ -117,13 +120,11 @@ fn entry(file: String, b: &Built) -> ManifestSegment {
 /// Сегменты, которых нет в манифесте, — недопубликованное прошлым
 /// писателем (под замком — ничьё).
 fn sweep_orphans(dir: &Path, m: &Manifest) {
-    let listed: std::collections::HashSet<&str> =
-        m.segments.iter().map(|s| s.file.as_str()).collect();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let p = e.path();
         let name = e.file_name();
         let name = name.to_string_lossy();
-        if p.extension().is_some_and(|x| x == "vsig") && !listed.contains(name.as_ref()) {
+        if p.extension().is_some_and(|x| x == "vsig") && !m.lists(&name) {
             let _ = std::fs::remove_file(p);
         }
     }
@@ -192,12 +193,13 @@ pub fn import(db: &Path, corpus: &Path, opts: &ImportOptions) -> Result<ImportRe
         }
         groups.entry(group_of(i.family, &i.arch, &i.endian, i.bits)).or_default().push(pack);
     }
-    let generation = prev.generation + 1;
+    let generation = prev.next_generation().map_err(io)?;
     let mut next = base;
     for (n, ((arch, family, endian, bits), packs)) in groups.into_iter().enumerate() {
-        let file = format!("{arch}-{family}-g{generation}-{n}.vsig");
+        let stem = format!("{arch}-{family}-g{generation}-{n}");
+        let (file, path) = prev.new_segment(db, &stem).map_err(io)?;
         let fam = Family::parse(&family).expect("a family from a pack");
-        let mut b = Builder::new(&db.join(&file), fam, &arch, &endian, bits).map_err(io)?;
+        let mut b = Builder::new(&path, fam, &arch, &endian, bits).map_err(io)?;
         for chunk in packs.chunks(opts.threads.max(1)) {
             for (pack, got) in chunk.iter().zip(read_chunk(chunk)) {
                 match got {
@@ -259,7 +261,7 @@ pub fn compact(db: &Path) -> Result<CompactReport, ImportError> {
         let m = &s.meta;
         groups.entry(group_of(m.family, &m.arch, &m.endian, m.bits)).or_default().push(i);
     }
-    let generation = prev.generation + 1;
+    let generation = prev.next_generation().map_err(io)?;
     let mut report = CompactReport::default();
     let mut next = Manifest { segments: Vec::new(), ..prev.clone() };
     for (n, ((arch, family, endian, bits), members)) in groups.into_iter().enumerate() {
@@ -267,9 +269,10 @@ pub fn compact(db: &Path) -> Result<CompactReport, ImportError> {
             next.segments.push(sdb.segments()[members[0]].entry.clone());
             continue;
         }
-        let file = format!("{arch}-{family}-g{generation}-c{n}.vsig");
+        let stem = format!("{arch}-{family}-g{generation}-c{n}");
+        let (file, path) = prev.new_segment(db, &stem).map_err(io)?;
         let fam = Family::parse(&family).expect("a family of a segment");
-        let mut b = Builder::new(&db.join(&file), fam, &arch, &endian, bits).map_err(io)?;
+        let mut b = Builder::new(&path, fam, &arch, &endian, bits).map_err(io)?;
         for &i in &members {
             let s = &sdb.segments()[i];
             let mut base = None;

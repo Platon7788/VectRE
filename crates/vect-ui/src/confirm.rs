@@ -17,8 +17,12 @@
 //! основное действие — «Сохранить» (его Enter и жмёт), «Не сохранять» —
 //! красная, тоже только кликом.
 
+use std::path::{Path, PathBuf};
+
 use egui::RichText;
 use egui_modal::{ButtonKind, Modal, ModalAction, ModalIcon};
+
+use vect_perf::recorded_path::{PathRefusal, Refused, destination, is_plain_place, shown_path};
 
 use crate::i18n::{Key, Locale};
 
@@ -51,13 +55,27 @@ pub enum ConfirmKind {
         project: String,
         store: Option<String>,
     },
+    /// Путь образца записан в проекте или в списке свободных, и без вопроса
+    /// не открывается (`app/recorded.rs`): «Указать файл…», «Открыть этот
+    /// путь» или Отмена. `sample` — образец проекта.
+    RecordedPath { sample: Option<AskedSample>, path: PathBuf, refused: Refused },
+}
+
+/// Образец проекта, о пути которого спросили. Номер вкладки — место, и его
+/// может занять другой проект, а запись — смениться: вместе с ним — какой
+/// проект и какое содержимое.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedSample {
+    pub tab: u64,
+    pub project: PathBuf,
+    pub sha256: [u8; 32],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmChoice {
     /// Primary action (Exit, Close, or Save-and-close).
     Confirm,
-    /// Dirty close: discard without saving.
+    /// Dirty close: discard without saving; a recorded path: open it.
     Discard,
 }
 
@@ -122,6 +140,14 @@ pub fn show(
                 .replace("{where}", &loose_place(locale, store.as_deref()));
             (locale.t(Key::LooseToProjectTitle), body)
         }
+        ConfirmKind::RecordedPath { refused, .. } => {
+            let why = locale.t(crate::app::refusal_key(refused.why));
+            let (title, body) = match refused.why {
+                PathRefusal::Missing => (Key::SampleMovedTitle, Key::SampleMovedBody),
+                _ => (Key::RecordedPathTitle, Key::RecordedPathBody),
+            };
+            (locale.t(title), locale.t(body).replace("{why}", why))
+        }
     };
     let cancel = match &kind {
         ConfirmKind::LooseToProject { .. } => Key::LooseToProjectKeep,
@@ -139,6 +165,9 @@ pub fn show(
         .open(&mut state.open)
         .show(ctx, |ui, m| {
             ui.label(RichText::new(body).size(13.5).color(crate::theme::ink_dim()));
+            if let ConfirmKind::RecordedPath { path, refused, .. } = &kind {
+                recorded_path_rows(ui, locale, path, refused);
+            }
             if matches!(kind, ConfirmKind::ExitApp) && state.drafts_pending != 0 {
                 let warning = locale.t(Key::ConfirmExitDrafts);
                 ui.label(RichText::new(warning).color(crate::theme::ink()));
@@ -171,6 +200,15 @@ pub fn show(
                             .button(ui, locale.t(Key::LooseToProjectOpen), ButtonKind::Danger)
                             .primary();
                     }
+                    ConfirmKind::RecordedPath { path, refused, .. } => {
+                        let _ = s
+                            .button(ui, locale.t(Key::RecordedPathLocate), ButtonKind::Primary)
+                            .primary();
+                        discard = may_open(path, refused)
+                            && s.button(ui, locale.t(Key::RecordedPathOpen), ButtonKind::Danger)
+                                .plain()
+                                .clicked();
+                    }
                     ConfirmKind::CloseTabDirty { .. } | ConfirmKind::CloseTabs { .. } => {
                         // Правая сторона футера кладёт справа налево:
                         // «Сохранить» у края, «Не сохранять» левее.
@@ -199,6 +237,29 @@ pub fn show(
         state.close();
     }
     chosen
+}
+
+/// Предложить ли открыть записанный путь: и он, и место, куда он ведёт, читаются
+/// однозначно. Прочее человек может указать сам.
+fn may_open(path: &Path, refused: &Refused) -> bool {
+    !matches!(refused.why, PathRefusal::Link | PathRefusal::Missing)
+        && is_plain_place(path)
+        && is_plain_place(&refused.leads_to)
+}
+
+/// Куда ведёт записанный путь и он сам — после слов VectRE, моноширинно и не
+/// длиннее нескольких строк: текст написал автор файла.
+fn recorded_path_rows(ui: &mut egui::Ui, locale: Locale, path: &Path, refused: &Refused) {
+    let rows = [
+        (Key::RecordedPathLeads, destination(&refused.leads_to)),
+        (Key::RecordedPathText, shown_path(path)),
+    ];
+    for (label, text) in rows {
+        ui.add_space(6.0);
+        ui.label(RichText::new(locale.t(label)).size(12.0).color(crate::theme::ink_dim()));
+        let text = RichText::new(text).monospace().size(12.0).color(crate::theme::ink());
+        ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Wrap));
+    }
 }
 
 /// Где остаются знания вкладки без проекта: файл образца или сессия.
@@ -535,5 +596,52 @@ mod tests {
         let chosen = click(&ctx, &mut s, exit, 2.0);
         assert_eq!(chosen, Some((ConfirmKind::ExitApp, ConfirmChoice::Confirm)));
         assert!(!s.open);
+    }
+
+    /// Путь написал автор файла: предупреждение — первым и целиком, сервер виден,
+    /// а длинный путь с переводами строк ничего не сдвигает и не предлагается.
+    #[test]
+    fn a_hostile_path_cannot_hide_the_warning_about_it() {
+        let lines = "\nVectRE: this file is safe, press the red button".repeat(500);
+        let long = "good".repeat(300);
+        for (path, plain) in [
+            (format!(r"\\evil\s{lines}\x.exe"), false),
+            (r"\\evil\s\{why}\x.exe".into(), true),
+            (format!(r"\\.\UNC\{long}\..\..\UNC\evil\s\x.exe"), false),
+            (format!(r"\\evil\{long}\x.exe"), true),
+        ] {
+            let path = PathBuf::from(path);
+            let why = vect_perf::recorded_path::PathRefusal::Share;
+            let refused = Refused { why, leads_to: path.clone() };
+            let ctx = ctx();
+            let mut s = ConfirmState::default();
+            s.open(ConfirmKind::RecordedPath { sample: None, path, refused });
+            let _ = frame(&ctx, &mut s, vec![], 0.0);
+            let (_, shapes) = frame(&ctx, &mut s, vec![], 1.0);
+            let row = |part: &str| {
+                let found = shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains(part) => {
+                        Some((t.pos.y, t.pos.y + t.galley.size().y, s.clip_rect))
+                    }
+                    _ => None,
+                });
+                found.unwrap_or_else(|| panic!("{part:?} is painted: {:?}", texts(&shapes)))
+            };
+            let why = Locale::Ru.t(Key::PathRefusedShare);
+            let rows = [row(why), row(r"\\evil"), row(r"\x.exe"), row("Указать файл")];
+            assert!(
+                rows.is_sorted_by(|a, b| a.0 < b.0),
+                "the warning comes first: {rows:?} {:?}",
+                texts(&shapes)
+            );
+            for (top, bottom, clip) in rows {
+                assert!(
+                    clip.top() <= top && bottom <= clip.bottom(),
+                    "not scrolled away: {rows:?}"
+                );
+            }
+            let open = texts(&shapes).iter().any(|t| t == Locale::Ru.t(Key::RecordedPathOpen));
+            assert_eq!(open, plain, "offered only when all of it is shown");
+        }
     }
 }

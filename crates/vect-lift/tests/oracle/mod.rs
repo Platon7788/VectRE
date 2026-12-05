@@ -11,10 +11,13 @@
 // `vect_vir_interp::states`); здесь — под прежним именем.
 pub use vect_vir_interp::states as state;
 
+mod eval;
+
 use iced_x86::code_asm::{CodeAssembler, CodeLabel, IcedError};
 use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind};
+use remu64::hooks::NoHooks;
 use remu64::memory::{MemoryTrait, OwnedMemory};
-use remu64::{Engine, EngineMode, Flags, Permission, Register as RemuReg};
+use remu64::{Engine, EngineMode, Flags, Permission, Register as RemuReg, RunStop};
 use state::{DATA, PAGE, State, states};
 use vect_ir::{FuncIr, Varnode};
 use vect_lift::x86::{X86Lifter, regfile};
@@ -220,6 +223,39 @@ fn emulate(e: impl std::fmt::Display) -> OracleError {
     OracleError::Emulate(e.to_string())
 }
 
+/// Исполнить `code` с [`CODE`] до его конца, не больше `count` инструкций
+/// (0 — без лимита). Остановка — только `want`: после любой другой регистры и
+/// память — диагностика, не эталон, и сверять с ними лифтер нельзя.
+fn run_engine(
+    engine: &mut Engine<OwnedMemory>,
+    code: &[u8],
+    count: usize,
+    want: RunStop,
+) -> Result<(), OracleError> {
+    let end = CODE + code.len() as u64;
+    let stop = engine.emu_start_with_reason(CODE, end, 0, count, &mut NoHooks).map_err(emulate)?;
+    if stop == want {
+        return Ok(());
+    }
+    let rip = engine.reg_read(RemuReg::RIP);
+    Err(OracleError::Emulate(format!("remu64 stopped at {rip:#x} by {stop:?}, not {want:?}")))
+}
+
+/// Больше инструкций не исполняет ни один проверяемый кусок кода; зациклившийся
+/// останавливается здесь и эталоном не становится.
+const STATE_LIMIT: usize = 100_000;
+
+/// Прогон, остановленный не там, где ждали, — ошибка оракула, а не эталон: ни
+/// зациклившийся код, ни переход, который дошёл до конца раньше лимита.
+#[test]
+fn a_run_that_stops_elsewhere_is_not_a_reference() {
+    let looped = Oracle::new(64).check(|a| a.jmp(CODE));
+    assert!(matches!(looped, Err(OracleError::Emulate(_))), "{looped:?}");
+    // mov, mov, cmp, jmp, nop, nop — 10 + 10 + 3 + 2 + 1 + 1 байт.
+    let ended = Oracle::new(64).check_branch(0, 0, |a, _| a.jmp(CODE + 27));
+    assert!(matches!(ended, Err(OracleError::Emulate(_))), "{ended:?}");
+}
+
 fn interp(e: vect_vir_interp::InterpError) -> OracleError {
     OracleError::Interpret(e.to_string())
 }
@@ -240,11 +276,18 @@ enum Sabotage {
 
 pub struct Oracle {
     bits: u32,
+    /// The x87 control word the emulator starts with; `None` — its own.
+    x87_control: Option<u16>,
 }
 
 impl Oracle {
     pub fn new(bits: u32) -> Self {
-        Self { bits }
+        Self { bits, x87_control: None }
+    }
+
+    /// The emulator starts with the x87 control word `control`.
+    pub fn with_x87_control(bits: u32, control: u16) -> Self {
+        Self { bits, x87_control: Some(control) }
     }
 
     /// Маска значащих битов регистра в текущем режиме.
@@ -342,7 +385,8 @@ impl Oracle {
 
         // Три инструкции подготовки, затем переход: останавливаемся сразу
         // после него и читаем RIP.
-        engine.emu_start(CODE, CODE + code.len() as u64, 0, 4).map_err(emulate)?;
+        // Здесь лимит — и есть точка остановки: до `until` код не доходит.
+        run_engine(&mut engine, &code, 4, RunStop::InstructionLimit)?;
         let emulated_rip = engine.reg_read(RemuReg::RIP);
 
         // Лифтер: поднять те же четыре инструкции и исполнить их.
@@ -442,8 +486,11 @@ impl Oracle {
             engine.xmm_write(*reg, value);
         }
         engine.memory.write(DATA, &st.page).map_err(emulate)?;
+        if let Some(control) = self.x87_control {
+            engine.cpu.fpu.control_word = control;
+        }
 
-        engine.emu_start(CODE, CODE + code.len() as u64, 0, 0).map_err(emulate)?;
+        run_engine(&mut engine, code, STATE_LIMIT, RunStop::Until)?;
 
         // ── Проверяемое: наш лифтер плюс интерпретатор ───────────────────
         //
@@ -478,6 +525,9 @@ impl Oracle {
         // это с них спросит.
         let mut machine = Machine::new(regfile::REG_FILE_BYTES);
         machine.map(DATA, PAGE);
+        if self.x87_control.is_some() {
+            machine.set_intrinsics(eval::intrinsic);
+        }
         for (i, (offset, _, _)) in GP.iter().enumerate() {
             machine.write(&Varnode::reg(*offset, 8), st.gp[i]).map_err(interp)?;
         }

@@ -35,19 +35,16 @@ fn project_file_operations_run_on_the_writer_and_report_back() {
     std::fs::remove_file(&b).expect("drop foreign b");
     assert_eq!(done(ProjectFileOp::Rename { from: a.clone(), to: b.clone() }), Ok(()));
     assert!(b.is_file() && !a.exists());
-    assert_eq!(
-        done(ProjectFileOp::Delete { path: b.clone(), unreadable_ok: false, samples_dir: None }),
-        Ok(())
-    );
+    assert_eq!(done(ProjectFileOp::Delete { path: b.clone(), samples_dir: None }), Ok(()));
     assert!(!b.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// RV-H 11: удаление проекта отдаёт его семплы, прочитанные писателем
-/// прямо перед удалением (добавленный после «Принять» — тоже), а
-/// проект с нечитаемым списком удаляет, только если так подтвердили.
+/// прямо перед удалением (добавленный после «Принять» — тоже); файл с
+/// нечитаемым списком уходит в корзину как есть.
 #[test]
-fn deleting_a_project_returns_its_samples_and_keeps_an_unreadable_one() {
+fn deleting_a_project_returns_its_samples() {
     let exe = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
     if !exe.is_file() {
         vect_image::test_input::missing(format_args!("{}: not present", exe.display()));
@@ -74,76 +71,21 @@ fn deleting_a_project_returns_its_samples_and_keeps_an_unreadable_one() {
         let p = vect_project::Project::create(&a).expect("create");
         p.add_image(&exe, None).expect("add")
     };
-    let (result, released) =
-        done(ProjectFileOp::Delete { path: a.clone(), unreadable_ok: false, samples_dir: None });
+    let (result, released) = done(ProjectFileOp::Delete { path: a.clone(), samples_dir: None });
     assert_eq!(result, Ok(()));
     assert!(!a.exists());
     assert_eq!(released.len(), 1);
     assert_eq!(released[0].image_id, id);
     assert!(released[0].path.ends_with("calls-x64-Od.exe"), "{:?}", released[0].path);
 
-    // Not a project: the list is not read, the file stays…
+    // Not a project: there is nothing to free, and the file is in the bin.
     let bad = dir.join("bad.vectre");
     std::fs::write(&bad, b"not a redb file").expect("bad");
-    let (result, released) =
-        done(ProjectFileOp::Delete { path: bad.clone(), unreadable_ok: false, samples_dir: None });
-    assert!(result.as_ref().is_err_and(|e| e.contains("not deleted")), "{result:?}");
-    assert!(bad.is_file() && released.is_empty());
-    // …unless the user confirmed deleting an unreadable project.
-    let (result, _) =
-        done(ProjectFileOp::Delete { path: bad.clone(), unreadable_ok: true, samples_dir: None });
+    let (result, released) = done(ProjectFileOp::Delete { path: bad.clone(), samples_dir: None });
     assert_eq!(result, Ok(()));
-    assert!(!bad.exists());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// SCR-2b: знания образца не легли в его хранилище (каталог хранилищ —
-/// файл) — проект не удаляется, ответ знаний несёт ту же ошибку; без
-/// знаний хранилище не нужно, и удаление идёт.
-#[test]
-fn a_project_whose_knowledge_cannot_be_kept_is_not_deleted() {
-    let dir = std::env::temp_dir().join(format!("vect-ui-pkeep-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("dir");
-    let img = dir.join("s.dmp");
-    std::fs::write(&img, b"MDMP\0\x06").expect("img");
-    let a = dir.join("a.vectre");
-    let id = {
-        let p = vect_project::Project::create(&a).expect("create");
-        let prepared = vect_project::prepare_image(&img, None).expect("prepare");
-        p.add_prepared(&prepared).expect("add")
-    };
-    let not_a_dir = dir.join("stores-is-a-file");
-    std::fs::write(&not_a_dir, b"x").expect("file");
-    let worker = Worker::spawn(|| {});
-    let delete = |samples_dir: &std::path::Path| {
-        let op = ProjectFileOp::Delete {
-            path: a.clone(),
-            unreadable_ok: false,
-            samples_dir: Some(samples_dir.to_path_buf()),
-        };
-        worker.send(Job::ProjectFile { op });
-        let kept = match recv_until(&worker, |m| matches!(m, Msg::KnowledgeDone { .. })) {
-            Some(Msg::KnowledgeDone { op: KnowledgeOp::ExportProject { .. }, result }) => result,
-            _ => panic!("no KnowledgeDone before the delete"),
-        };
-        match recv_until(&worker, |m| matches!(m, Msg::ProjectFileDone { .. })) {
-            Some(Msg::ProjectFileDone { result, .. }) => (kept, result),
-            _ => panic!("no ProjectFileDone"),
-        }
-    };
-
-    vect_project::Project::open(&a).expect("open").rename_function(id, 0x10, "keep_me").unwrap();
-    let (kept, result) = delete(&not_a_dir);
-    assert!(kept.is_err(), "{kept:?}");
-    assert!(result.as_ref().is_err_and(|e| e.contains("not deleted")), "{result:?}");
-    assert!(a.is_file(), "the knowledge is not lost: the project stays");
-
-    let stores = dir.join("samples");
-    let (kept, result) = delete(&stores);
-    assert_eq!(kept.map(|r| r.names), Ok(1));
-    assert_eq!(result, Ok(()));
-    assert!(!a.exists());
+    assert!(!bad.exists() && released.is_empty());
+    crate::file_moves::bin_double::restore(&bad);
+    assert_eq!(std::fs::read(&bad).expect("restored"), b"not a redb file");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -216,6 +158,61 @@ fn a_moved_sample_keeps_its_names_comments_and_seeds() {
     assert_eq!(dst.user_functions_of_image(new_id).expect("seeds"), vec![0x30]);
     drop(dst);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Путь образа в файле знаний выбрал его автор: сохранённый индекс сверяется с
+/// файлом открытой вкладки, а записанный путь не открывается.
+#[test]
+fn a_saved_index_is_checked_against_the_open_file_not_the_recorded_path() {
+    let corpus =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+    if !corpus.is_file() {
+        vect_image::test_input::missing(format_args!("{}: not present", corpus.display()));
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("vect-ui-recorded-index-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let (recorded, opened) = (dir.join("recorded.exe"), dir.join("opened.exe"));
+    std::fs::copy(&corpus, &recorded).expect("copy");
+    std::fs::copy(&corpus, &opened).expect("copy");
+    let project = dir.join("p.vectre");
+    let _ = std::fs::remove_file(&project);
+    let p = vect_project::Project::create(&project).expect("create project");
+    let image_id = p.add_image(&recorded, None).expect("add image");
+    let (db, img) =
+        vect_db::open_path_with_sidecar(&recorded, &vect_image::Cancel::none()).expect("open");
+    let row = vect_project::FunctionIndexRow { rva: 0, addr: 0x1_4000_1000, name: "one".into() };
+    let index = vect_project::FunctionIndex {
+        bits: 64,
+        base: 0x1_4000_0000,
+        entry: None,
+        rows: vec![row],
+        facts: vect_db::discovery_facts(&db, img),
+    };
+    let source = vect_project::IndexSource::capture(&recorded, &[], vect_db::DISCOVERY_ANALYZER);
+    p.set_function_index(image_id, &index, &source.expect("stat")).expect("save index");
+    drop(p);
+    let load = |path: &PathBuf| {
+        let mut worker = Worker::spawn(|| {});
+        worker.send(Job::LoadFunctions {
+            image_id,
+            path: path.clone(),
+            pdb: None,
+            overlay: BTreeMap::new(),
+            project: Some(project.clone()),
+            sha: None,
+            identity: None,
+        });
+        let rows = match recv_reply(&worker) {
+            Some(Msg::Functions { rows, .. }) => rows.len(),
+            _ => panic!("LoadFunctions"),
+        };
+        assert!(worker.shutdown(Duration::from_secs(60)), "the worker let go of the project");
+        rows
+    };
+    assert_eq!(load(&recorded), 1, "the index fits the file it was taken from");
+    assert!(load(&opened) > 1, "another file is open: the recorded one says nothing about it");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

@@ -53,13 +53,7 @@ pub(super) fn oracle3_constructor(bin: &str, func: &str) -> (usize, usize, usize
     let mut completed = 0usize;
     let mut same_err = 0usize;
     for (i, seed) in states().iter().enumerate() {
-        let ours = oracle3::physical::run_coff_signature(
-            &coff,
-            obj_entry,
-            bits,
-            seed,
-            &vect_db::signature(&db, img, f).value,
-        );
+        let ours = oracle3::run_coff(&coff, obj_entry, bits, seed);
         let orig = run_pe_function(&pe, addr, bits, seed);
         match (ours, orig) {
             (Ok((a, da)), Ok((b, db))) => {
@@ -74,7 +68,7 @@ pub(super) fn oracle3_constructor(bin: &str, func: &str) -> (usize, usize, usize
                     );
                 }
             }
-            (Err(e1), Err(e2)) if err_class(&e1) == err_class(&e2) && err_class(&e1) != "other" => {
+            (Err(e1), Err(e2)) if e1.same_end(&e2) => {
                 same_err += 1;
             }
             (a, b) => {
@@ -83,10 +77,10 @@ pub(super) fn oracle3_constructor(bin: &str, func: &str) -> (usize, usize, usize
                     "{func}@{bin} #{i}: {} vs {}",
                     a.as_ref()
                         .map(|(r, _)| format!("EAX={:#x}", eax(*r)))
-                        .unwrap_or_else(|e| e.clone()),
+                        .unwrap_or_else(|e| e.to_string()),
                     b.as_ref()
                         .map(|(r, _)| format!("EAX={:#x}", eax(*r)))
-                        .unwrap_or_else(|e| e.clone())
+                        .unwrap_or_else(|e| e.to_string())
                 );
             }
         }

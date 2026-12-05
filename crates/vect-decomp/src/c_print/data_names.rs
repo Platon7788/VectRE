@@ -75,6 +75,17 @@ pub(super) fn emit_cell(p: &mut Printer, high: &HighFunc, addr: ExprId, size: u1
     true
 }
 
+/// What the cell at `addr` holds, if `size` is its width.
+pub(super) fn constant(
+    p: &Printer,
+    high: &HighFunc,
+    addr: ExprId,
+    size: u16,
+) -> Option<crate::CellConstant> {
+    let cell = p.data?.get(&const_addr(high, addr)?)?;
+    cell.constant.filter(|c| c.size == size)
+}
+
 /// Адрес-константа выражения адреса.
 fn const_addr(high: &HighFunc, addr: ExprId) -> Option<u64> {
     match high.expr(addr) {

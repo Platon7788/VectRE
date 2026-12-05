@@ -130,6 +130,35 @@ pub fn import_signature(name: &str, bits: u32) -> Option<Signature> {
     })
 }
 
+/// x86: the stack words a variadic function named `name` takes before its
+/// `...` — `this` included, as an x86 variadic member takes it on the stack
+/// (`__cdecl`). `None` off x86, for a name that is no variadic decorated
+/// function, or that leaves a size open.
+#[must_use]
+pub fn variadic_fixed_words(name: &str, bits: u32) -> Option<usize> {
+    if bits != 32 || !name.starts_with('?') {
+        return None;
+    }
+    let answer = rdex::facts::msvc_structured(name).ok()?;
+    let Ok(MsvcSymbol::Function(f)) = answer.structure else { return None };
+    if !f.signature.variadic {
+        return None;
+    }
+    let this = f
+        .class
+        .member
+        .as_ref()
+        .is_some_and(|m| matches!(m.kind, MemberKind::Instance | MemberKind::Virtual));
+    let mut words = usize::from(this);
+    for t in &f.signature.parameters {
+        if matches!(t, MsvcType::Builtin { kind: Builtin::Void, .. }) {
+            continue;
+        }
+        words += stack_size(t)?.div_ceil(4) as usize;
+    }
+    Some(words)
+}
+
 /// The return of type `t`: an integer or pointer in `eax`/`rax` (`edx:eax`
 /// for a 64-bit integer on x86), a float in `xmm0` on x64, a `double` in
 /// `st(0)` on x86. An x86 `float` (`st(0)` holding a widened value) and a
@@ -169,6 +198,17 @@ mod tests {
     use super::import_signature;
     use vect_decomp::abi::{RCX, RDX};
     use vect_decomp::{Convention, ParamLoc, ValueKind};
+
+    #[test]
+    fn a_variadic_name_counts_its_fixed_words() {
+        use super::variadic_fixed_words;
+        assert_eq!(variadic_fixed_words("?debugf@@YAXPB_WZZ", 32), Some(1));
+        assert_eq!(variadic_fixed_words("?Logf@FOutputDevice@@QAAXW4EName@@PB_WZZ", 32), Some(3));
+        assert_eq!(variadic_fixed_words("?f@@YAXNZZ", 32), Some(2), "a double");
+        assert_eq!(variadic_fixed_words("?f@@YAXZZ", 32), Some(0));
+        assert_eq!(variadic_fixed_words("?f@A@@QAEXH@Z", 32), None, "not variadic");
+        assert_eq!(variadic_fixed_words("?debugf@@YAXPB_WZZ", 64), None);
+    }
 
     /// `int f(int, ...)` declares only its fixed arguments: no signature,
     /// not one that reads as `int f(int)`.

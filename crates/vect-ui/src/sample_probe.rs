@@ -97,7 +97,7 @@ impl SampleProbe {
         let magic = read_at(&mut file, file_size, 0, 4).map_err(read_err)?;
         let pdb = {
             let p = path.with_extension("pdb");
-            p.is_file().then_some(p)
+            vect_perf::recorded_path::is_own_file(&p).then_some(p)
         };
         if magic.starts_with(b"MDMP") {
             drop(file);

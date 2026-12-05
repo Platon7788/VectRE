@@ -1,5 +1,14 @@
 use super::*;
 
+/// Файл образца на месте: иначе VectRE спросила бы, где он.
+fn sample_file() -> std::path::PathBuf {
+    let path = std::env::temp_dir().join("p.exe");
+    if !path.exists() {
+        std::fs::write(&path, b"MZ").expect("a sample file");
+    }
+    path
+}
+
 #[test]
 fn agent_tags_do_not_collide_with_hub_tags_or_epochs() {
     let t = agent_tag();
@@ -20,12 +29,7 @@ fn an_agent_open_of_an_open_sample_gets_its_tab() {
     let mut app = App::new(|| {});
     let project =
         std::env::temp_dir().join(format!("vect-ui-dup-agent-{}.vectre", std::process::id()));
-    let record = ImageTab::from_path_with_hash(
-        7,
-        std::path::Path::new("p.exe"),
-        vect_project::ImageKind::Pe,
-        sha,
-    );
+    let record = ImageTab::from_path_with_hash(7, &sample_file(), vect_project::ImageKind::Pe, sha);
     app.handle_msg(Msg::OpenedProject {
         path: project,
         images: vec![record],
@@ -71,12 +75,8 @@ fn two_projects_with(sha: [u8; 32]) -> (App, std::path::PathBuf, std::path::Path
         dir.join(format!("vect-ui-mp3-agent-b-{}.vectre", std::process::id())),
     );
     for (path, record) in [(&a, 1), (&b, 2)] {
-        let tab = ImageTab::from_path_with_hash(
-            record,
-            std::path::Path::new("p.exe"),
-            vect_project::ImageKind::Pe,
-            sha,
-        );
+        let tab =
+            ImageTab::from_path_with_hash(record, &sample_file(), vect_project::ImageKind::Pe, sha);
         app.handle_msg(Msg::OpenedProject {
             path: path.clone(),
             images: vec![tab],

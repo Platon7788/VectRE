@@ -26,16 +26,20 @@ pub enum Job {
     Open { path: PathBuf },
     /// Persist a PE/minidump into an open `.vectre` and return its tab.
     AddImage { project: PathBuf, path: PathBuf },
+    /// Файл образа `image_id` (номер записи) проекта `project` — `path`: его
+    /// указал пользователь. Ответ — [`Msg::ImageRelocated`].
+    RelocateImage { project: PathBuf, image_id: u64, path: PathBuf },
     /// Образ `image_id` уходит из проекта `project` в свободные. SCR-2:
     /// `samples_dir` известен — знания проекта о нём сначала ложатся в его
-    /// хранилище ([`KnowledgeOp::Export`], ответ — отдельным
-    /// `Msg::KnowledgeDone`), и запись удаляется, только если они там: не
+    /// хранилище (ответ — отдельным
+    /// [`Msg::KnowledgeKept`]), и запись удаляется, только если они там: не
     /// сохранились (хранилище другого формата, ввод-вывод, …) — запись и
-    /// знания остаются, ошибка — итог задания.
+    /// знания остаются, ошибка — итог задания. `None` — хранить негде: уходит
+    /// только запись без знаний.
     RemoveImage { project: PathBuf, image_id: u64, samples_dir: Option<PathBuf> },
-    /// RV-D 14: перенести образ `image_id` из проекта `from` в `to` вместе
-    /// с именами, комментариями, seed'ами и индексом функций (одна
-    /// транзакция в `to`, затем удаление из `from`).
+    /// RV-D 14: перенести образ `image_id` из проекта `from` в `to` со всеми
+    /// знаниями о нём и индексом функций (одна транзакция в `to`, затем
+    /// удаление из `from`).
     MoveImage { from: PathBuf, image_id: u64, to: PathBuf },
     /// Вкладка закрыта: забыть образ (salsa `Database` + `ImageInput`).
     /// Id теперь на файл, и без этого каждый когда-либо открытый образец
@@ -327,19 +331,16 @@ pub enum ProjectFileOp {
         from: PathBuf,
         to: PathBuf,
     },
-    /// Удалить `.vectre`. Писатель сначала читает его список семплов
-    /// (RV-H 11) и возвращает его в [`Msg::ProjectFileDone::released`] —
-    /// они становятся свободными. Список не прочитан — файл не удаляется,
-    /// если только `unreadable_ok` (пользователь подтвердил удаление
-    /// проекта, чей список хаб уже не смог прочитать).
+    /// Удалить `.vectre` — в корзину Windows (`worker::project_delete`). Писатель
+    /// сначала читает его образцы (RV-H 11) и возвращает их в
+    /// [`Msg::ProjectFileDone::released`] — они становятся свободными; список не
+    /// читается — освобождать нечего.
     ///
-    /// SCR-2b: `samples_dir` — каталог хранилищ образцов известен: до
-    /// удаления знания каждого образа проекта ложатся в его хранилище
-    /// ([`KnowledgeOp::ExportProject`], ответ — отдельным
-    /// `Msg::KnowledgeDone`); не сохранились — файл не удаляется.
+    /// SCR-2b: `samples_dir` — каталог хранилищ образцов: знания каждого образца
+    /// потом ложатся в его хранилище (ответ — [`Msg::KnowledgeKept`]); `None` —
+    /// остаются только в файле проекта.
     Delete {
         path: PathBuf,
-        unreadable_ok: bool,
         samples_dir: Option<PathBuf>,
     },
 }
@@ -366,16 +367,19 @@ pub enum KnowledgeOp {
     /// проекте» вкладки без проекта, «Импортировать сохранённый анализ».
     /// Нет файла хранилища — ничего (пустой отчёт).
     Import { store: PathBuf, project: PathBuf, image_id: u64 },
-    /// Образ `image_id` проекта `project` → его хранилище образца в
-    /// каталоге `samples_dir` (создаётся, если знания есть): образец уходит
-    /// из проекта в свободные — его знания не теряются.
-    Export { project: PathBuf, image_id: u64, samples_dir: PathBuf },
-    /// Все образы проекта `project` → их хранилища (как [`Self::Export`]
-    /// по каждому): проект удаляется — знания его образцов не теряются
-    /// (SCR-2b; писатель делает это сам перед [`ProjectFileOp::Delete`]).
-    ExportProject { project: PathBuf, samples_dir: PathBuf },
     /// Удалить хранилище образца `store` («Очистить сохранённый анализ»).
     Clear { store: PathBuf },
+}
+
+/// Что из знаний проекта легло в хранилища образцов ([`Msg::KnowledgeKept`]);
+/// чего там нет, есть в файле проекта в корзине.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Kept {
+    pub report: vect_project::ImportReport,
+    /// Образцы, в чьём хранилище остались другие значения (`report.kept`).
+    pub clashing: Vec<String>,
+    /// Что не перенесено вовсе и почему.
+    pub failed: Vec<String>,
 }
 
 /// MCP-1: элемент с владельцем: `(образ, вид, rva)`.
@@ -481,10 +485,22 @@ pub enum Msg {
         /// SCR-2: проект, куда добавлен образ (импорт сохранённого анализа).
         project: PathBuf,
     },
+    /// Путь файла, который указал пользователь, записан в проект (как
+    /// записан) или нет (почему).
+    ImageRelocated {
+        result: Result<PathBuf, String>,
+    },
     /// SCR-2: ответ на [`Job::Knowledge`].
     KnowledgeDone {
         op: KnowledgeOp,
         result: Result<vect_project::ImportReport, String>,
+    },
+    /// SCR-2: знания проекта `project` легли в хранилища образцов: образец ушёл в
+    /// свободные или проект удалён (`deleted`).
+    KnowledgeKept {
+        project: PathBuf,
+        deleted: bool,
+        kept: Kept,
     },
     RemovedImage {
         image_id: u64,

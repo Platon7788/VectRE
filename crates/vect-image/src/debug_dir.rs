@@ -146,23 +146,6 @@ impl Image {
 /// Only the basename may be searched next to an image. Build-machine paths
 /// from RSDS never grant access to a share, device, parent, or alternate stream.
 pub fn pdb_basename(recorded: &str) -> Option<&str> {
-    let name = recorded.rsplit(['\\', '/']).next()?;
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.chars().any(|c| c.is_control() || ":*?\"<>|".contains(c))
-        || name.ends_with([' ', '.'])
-        || !name.to_ascii_lowercase().ends_with(".pdb")
-    {
-        return None;
-    }
-    let stem = name.split('.').next()?.trim_end().to_ascii_uppercase();
-    if ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
-        || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")).is_some_and(|suffix| {
-            matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
-        })
-    {
-        return None;
-    }
-    Some(name)
+    let name = vect_perf::recorded_path::plain_file_name(recorded.rsplit(['\\', '/']).next()?)?;
+    name.to_ascii_lowercase().ends_with(".pdb").then_some(name)
 }

@@ -11,10 +11,9 @@
 //! ([`crate::origin::import`]): её видно у элемента, и
 //! [`Project::undo_origin`] откатывает импорт целиком. Решения об областях
 //! журнала не имеют (как и их правка из UI) — переносятся только туда, где
-//! решения нет.
+//! решения нет; так же — кодовая страница, имена классов, маркеры и закладки.
 
 use super::origin::{ItemKind, owner_in, record};
-use super::region_policy::REGION_POLICY;
 use super::samples::Knowledge;
 use super::*;
 
@@ -25,21 +24,37 @@ pub struct ImportReport {
     pub comments: usize,
     pub seeds: usize,
     pub regions: usize,
+    /// Кодовая страница, имена классов, маркеры, закладки и PDB.
+    pub other: usize,
     /// В цели уже было другое значение — оставлено как есть.
     pub kept: usize,
+    /// В цели указан другой PDB — оставлен он. Не в `kept`: человек запись не
+    /// правит, и переносу остального это не мешает.
+    pub other_pdb: bool,
+}
+
+impl std::ops::AddAssign for ImportReport {
+    fn add_assign(&mut self, r: Self) {
+        self.names += r.names;
+        self.comments += r.comments;
+        self.seeds += r.seeds;
+        self.regions += r.regions;
+        self.other += r.other;
+        self.kept += r.kept;
+        self.other_pdb |= r.other_pdb;
+    }
 }
 
 impl ImportReport {
     /// Перенесено элементов.
     #[must_use]
     pub fn imported(&self) -> usize {
-        self.names + self.comments + self.seeds + self.regions
+        self.names + self.comments + self.seeds + self.regions + self.other
     }
 }
 
 impl Project {
-    /// Знания образа `image_id`: имена, комментарии, seed'ы, решения об
-    /// областях (ключи — RVA).
+    /// Знания образа `image_id` — все ([`Knowledge`]).
     ///
     /// # Errors
     /// Ошибка чтения.
@@ -49,6 +64,12 @@ impl Project {
             comments: self.comments_of_image(image_id)?,
             seeds: self.user_functions_of_image(image_id)?,
             regions: self.region_policies_of_image(image_id)?,
+            encoding: self.encoding_policy(image_id)?,
+            class_names: self.class_names_of_image(image_id)?,
+            marks: self.listing_marks_of_image(image_id)?,
+            pdb: self
+                .image(image_id)?
+                .and_then(|r| r.pdb.filter(|p| *p != r.path.with_extension("pdb"))),
         })
     }
 
@@ -62,6 +83,30 @@ impl Project {
         image_id: u64,
         from: &Knowledge,
         origin: &str,
+    ) -> Result<ImportReport, Error> {
+        self.import(image_id, from, origin, false)
+    }
+
+    /// [`Self::import_knowledge`], но целиком или ничего: в цели хоть одно
+    /// другое значение (`kept > 0`) — цель не меняется вовсе.
+    ///
+    /// # Errors
+    /// Ошибка записи, нет образа.
+    pub fn import_all_knowledge(
+        &self,
+        image_id: u64,
+        from: &Knowledge,
+        origin: &str,
+    ) -> Result<ImportReport, Error> {
+        self.import(image_id, from, origin, true)
+    }
+
+    fn import(
+        &self,
+        image_id: u64,
+        from: &Knowledge,
+        origin: &str,
+        all: bool,
     ) -> Result<ImportReport, Error> {
         let txn = self.write()?;
         require_image(&txn, image_id)?;
@@ -118,29 +163,44 @@ impl Project {
             let mut index = txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
             index.remove(image_id).map_err(Error::from_redb)?;
         }
-        {
-            let mut table = txn.open_table(REGION_POLICY).map_err(Error::from_redb)?;
-            for (&rva, policy) in &from.regions {
-                if policy.is_empty() || policy == "auto" {
-                    continue;
-                }
-                let key = (image_id, rva);
-                let old = table.get(key).map_err(Error::from_redb)?.map(|v| v.value().to_owned());
-                match old {
-                    Some(old) => report.kept += usize::from(old != *policy),
-                    None => {
-                        table.insert(key, policy.as_str()).map_err(Error::from_redb)?;
-                        report.regions += 1;
-                    }
-                }
-            }
+        knowledge::import(&txn, image_id, from, &mut report)?;
+        if let Some(pdb) = &from.pdb {
+            self.import_pdb(&txn, image_id, pdb, &mut report)?;
         }
-        if report.imported() == 0 {
-            // Нечего писать — без ревизии и без строки журнала.
+        if report.imported() == 0 || (all && report.kept > 0) {
+            // Нечего писать (или не всё) — без ревизии и без строки журнала.
             txn.abort().map_err(Error::from_redb)?;
             return Ok(report);
         }
         txn.commit().map_err(Error::from_redb)?;
         Ok(report)
+    }
+
+    /// PDB образа — в его запись, если там своего нет (соседний `<имя>.pdb` — не
+    /// свой: он находится сам).
+    fn import_pdb(
+        &self,
+        txn: &WriteTransaction,
+        image_id: u64,
+        pdb: &Path,
+        report: &mut ImportReport,
+    ) -> Result<(), Error> {
+        let mut images = txn.open_table(IMAGES).map_err(Error::from_redb)?;
+        let row = {
+            let row = images.get(image_id).map_err(Error::from_redb)?;
+            let Some(row) = row else { return Ok(()) };
+            let (path, kind, old, sha) = row.value();
+            let beside = self.resolve(path).with_extension("pdb");
+            if let Some(old) = old.map(|old| self.resolve(old)).filter(|old| *old != beside) {
+                report.other_pdb = old != pdb;
+                return Ok(());
+            }
+            (path.to_owned(), kind.to_owned(), sha.to_vec())
+        };
+        let (path, kind, sha) = &row;
+        let value = (path.as_str(), kind.as_str(), Some(images::path_utf8(pdb)?), sha.as_slice());
+        images.insert(image_id, value).map_err(Error::from_redb)?;
+        report.other += 1;
+        Ok(())
     }
 }

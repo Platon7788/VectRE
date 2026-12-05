@@ -138,14 +138,13 @@ fn x64_a_phi_is_as_wide_as_its_readers_take_it() {
         a.mov(qword_ptr(rsi), rbx)
     });
     assert!(stored.ret_full, "{stored:?}");
-    // An operation absorbing its operand (`or rax, -1`) passes nothing on:
-    // `add rax, 1; or rax, -1; mov [rbx], rax` reads nothing of `rax` whole.
+    // `or rax, -1` takes nothing from its operand.
     let absorbed = caller(|a| {
         a.add(rax, 1)?;
         a.or(rax, -1)?;
         a.mov(qword_ptr(rbx), rax)
     });
-    dword(&absorbed);
+    assert_eq!(absorbed.ret_lo, HighHalf::Unused, "{absorbed:?}");
 }
 
 #[test]

@@ -181,7 +181,7 @@ impl Machine {
             for op in &block.ops {
                 self.next = None;
                 let low = self.materialize(f, vals, op)?;
-                if crate::is_control(&low) {
+                if crate::is_control(&low) && !self.joined_jumps.contains(&op.addr) {
                     if spent == fuel {
                         return Err(InterpError::OutOfFuel { fuel, at: Some(op.addr) });
                     }

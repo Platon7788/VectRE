@@ -9,4 +9,8 @@
 
 pub mod completeness;
 pub mod corpus;
+pub mod oracle_ssa;
+pub mod ret_dyn;
+pub mod ret_oracle_x64;
+pub mod ret_oracle_x86;
 pub mod ret_proof;

@@ -130,7 +130,7 @@ fn never_leaves(ssa: &SsaFunc, noreturn_calls: &[u64]) -> bool {
             && (!b.succs.is_empty()
                 // Ловушка (`int 29h` — `__fastfail`, `ud2`): дизассемблер
                 // кончает на ней блок без преемников, подъём — `Intrinsic`.
-                || b.ops.last().is_some_and(|last| matches!(last.code, OpCode::Intrinsic(_)))
+                || b.ops.last().is_some_and(|last| matches!(last.code, OpCode::Intrinsic(id) if vect_lift::x86::is_trap(id)))
                 || b.ops.last().is_some_and(|last| {
                     noreturn_calls.binary_search(&last.addr).is_ok()
                         && b.ops

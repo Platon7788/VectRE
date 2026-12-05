@@ -487,7 +487,9 @@ pub(super) fn load_catalog(
         });
     }
     let pdb_bytes = match pdb {
-        Some(p) if p.is_file() => std::fs::read(p).ok(),
+        Some(p) if vect_perf::recorded_path::is_own_file(p) => {
+            vect_perf::recorded_path::read_own(p).ok()
+        }
         _ => vect_db::sidecar_pdb_for_image(path, &image),
     };
     let types = match pdb_bytes {

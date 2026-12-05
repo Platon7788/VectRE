@@ -117,3 +117,26 @@ fn an_unreadable_import_directory_is_named_in_diagnostics() {
     let diag = image.diagnostics();
     assert!(diag.iter().any(|d| d.starts_with("import directory: ")), "{diag:?}");
 }
+
+/// SYNC-FIX: отказы двух директорий — две строки: склеенные получили бы один
+/// уровень на двоих, по первому коду.
+#[test]
+fn two_refused_import_directories_are_two_lines() {
+    let mut file = pe_fixture::x64().build();
+    let import = pe_fixture::export_directory_size_offset() - 4 + 8;
+    let at = pe_fixture::SIZE_OF_HEADERS as usize;
+    // Обычные импорты (индекс 1) и отложенные (13): дескриптор каждой — в
+    // `.text`, все его RVA далеко за образом.
+    for (slot, offset, size) in [(import, 0, 40), (import + 12 * 8, 64, 64)] {
+        pe_fixture::write32(&mut file, slot, pe_fixture::TEXT_RVA + offset);
+        pe_fixture::write32(&mut file, slot + 4, size);
+        for field in (0..32).step_by(4) {
+            pe_fixture::write32(&mut file, at + offset as usize + field, 0x7FFF_0000);
+        }
+    }
+    let image = Image::open(&file).expect("an import table must not close the image");
+    let diag = image.diagnostics();
+    let of = |what: &str| diag.iter().filter(|d| d.starts_with(what)).count();
+    assert_eq!(of("import directory: "), 1, "{diag:?}");
+    assert_eq!(of("delay-load import directory: "), 1, "{diag:?}");
+}

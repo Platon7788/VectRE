@@ -370,3 +370,174 @@ fn readers_on_other_threads_never_fail_while_the_writer_publishes() {
     });
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Имена файлов в манифестах выбрал автор пакета или базы. Манифест здесь —
+/// только текст: на диск такой не пишется.
+#[test]
+fn a_manifest_names_files_of_its_own_folder_only() {
+    let dir = Path::new(r"C:\received");
+    let pack = |records: &str, relations: &str, arch: &str| {
+        let text = serde_json::json!({
+            "schema": "vectre-sigpack/2", "pack_id": "p", "family": "raw", "record_schema": "raw/2",
+            "target": {"arch": arch, "bits": 64, "endian": "le", "os": "windows", "binfmt": "pe"},
+            "library": {"name": "p"}, "provenance": {"kind": "built"},
+            "license": {"spdx": "MIT", "redistributable": true},
+            "content": {"file": records, "records": 1, "sha256": "",
+                "relations": {"file": relations, "sha256": ""}}
+        });
+        crate::pack::Pack::parse(dir, &text.to_string()).map(drop).map_err(|e| e.to_string())
+    };
+    let base = |file: &str| {
+        let text = serde_json::json!({
+            "schema": crate::manifest::SCHEMA, "generation": 1,
+            "segments": [{"file": file, "family": "raw", "arch": "x64", "endian": "le", "bits": 64,
+                "records": 1, "bytes": 1, "epoch": "", "format_ver": 1, "norm_ver": 1,
+                "priority": 1, "redistributable": true, "packs": []}]
+        });
+        crate::Manifest::parse(dir, &text.to_string()).map(drop).map_err(|e| e.to_string())
+    };
+    assert_eq!(pack("a.zst", "b.zst", "x64"), Ok(()));
+    assert_eq!(base("a.vsig"), Ok(()));
+    for bad in [r"\\host\share\a.vsig", "//host/a.vsig", r"C:\a.vsig", r"..\a.vsig", "a.vsig:s"] {
+        assert!(pack(bad, "b.zst", "x64").is_err(), "records {bad}");
+        assert!(pack("a.zst", bad, "x64").is_err(), "relations {bad}");
+        assert!(pack("a.zst", "b.zst", bad).is_err(), "arch {bad}");
+        assert!(base(bad).is_err(), "segment {bad}");
+    }
+    assert!(base("manifest.json").is_err(), "only segments are read and deleted");
+}
+
+/// База с сегментами `raw` архитектуры `arch` под именами `files`.
+fn received(root: &Path, arch: &str, files: &[&str], generation: u64) -> PathBuf {
+    let db = root.join("sigdb");
+    std::fs::create_dir_all(&db).unwrap();
+    let segments = files.iter().enumerate().map(|(n, file)| {
+        let pack = write_pack(
+            &root.join(format!("p{n}")),
+            Family::Raw,
+            &format!("pack-{n}"),
+            "x64",
+            "pe",
+            &[raw_line(&format!("f{n}"), None)],
+            None,
+        );
+        let pack = crate::Pack::open(&pack).unwrap();
+        let path = db.join(file);
+        let mut b = crate::build::Builder::new(&path, Family::Raw, arch, "le", 64).unwrap();
+        b.add_pack(pack.info.clone());
+        for record in pack.records(0).unwrap() {
+            b.push(&record).unwrap();
+        }
+        crate::import::entry((*file).to_owned(), &b.finish().unwrap().unwrap())
+    });
+    let manifest =
+        crate::Manifest { generation, segments: segments.collect(), ..Default::default() };
+    manifest.write(&db).unwrap();
+    db
+}
+
+/// Архитектура сегмента присланной базы стоит в имени нового: слияние не
+/// выходит из папки базы.
+#[test]
+fn merging_a_received_database_writes_in_its_folder_only() {
+    let root = scratch("received-arch");
+    let db = received(&root, r"..\out", &["a.vsig", "b.vsig"], 1);
+    let refused = compact(&db).map(drop).unwrap_err().to_string();
+    let outside: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("out"))
+        .collect();
+    assert!(refused.contains("is not the name of a segment") && outside.is_empty(), "{refused}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Присланный манифест называет сегмент другими буквами или именем, которое
+/// займёт следующий импорт: живой сегмент остаётся.
+#[test]
+fn an_import_keeps_every_listed_segment_of_a_received_database() {
+    let root = scratch("received-names");
+    let db = received(&root, "x64", &["x64-raw-G2-1.vsig", "other.vsig"], 1);
+    std::fs::rename(db.join("other.vsig"), db.join("OTHER.vsig")).unwrap();
+    import(&db, &corpus(&root), &ImportOptions::default()).unwrap();
+    let s = SigDb::open(&db).unwrap();
+    assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+    for name in ["f0", "f1", "inflate"] {
+        assert_eq!(s.find(Some("x64"), Query::Name(name)).len(), 1, "{name}");
+    }
+    drop(s);
+    let mut twice = crate::Manifest::read(&db).unwrap();
+    let mut again = twice.segments[0].clone();
+    again.file = again.file.to_ascii_uppercase().replace(".VSIG", ".vsig");
+    twice.segments.push(again);
+    twice.write(&db).unwrap();
+    assert!(crate::Manifest::read(&db).unwrap_err().to_string().contains("listed twice"));
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let root = scratch("received-generation");
+    let db = received(&root, "x64", &["a.vsig"], u64::MAX);
+    let refused = import(&db, &corpus(&root), &ImportOptions::default()).map(drop);
+    assert!(refused.unwrap_err().to_string().contains("is the last one"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(windows)]
+#[path = "../../vect-perf/tests/common/odd_link.rs"]
+mod odd_link;
+
+/// На место `at` — ссылка, которую правило не пропускает; сам файл или папка —
+/// рядом с `root`.
+#[cfg(windows)]
+fn replace_with_link(root: &Path, at: &Path) -> bool {
+    let real = root.join("moved");
+    std::fs::rename(at, &real).unwrap();
+    odd_link::odd_link(&real, at)
+}
+
+/// Корпус могли прислать: по ссылке из него не идут ни за папкой, ни за
+/// манифестом, ни за записями пакета.
+#[cfg(windows)]
+#[test]
+fn a_link_out_of_a_received_corpus_is_not_followed() {
+    let levels = ["packs", "packs/raw", "packs/raw/p", "packs/raw/p/manifest.json"];
+    for (n, level) in levels.into_iter().enumerate() {
+        let root = scratch(&format!("corpus-link-{n}"));
+        let c = root.join("corpus");
+        let pack = write_pack(&c, Family::Raw, "p", "x64", "pe", &[raw_line("f", None)], None);
+        assert_eq!(pack_dirs(&c), std::slice::from_ref(&pack));
+        if !replace_with_link(&root, &c.join(level)) {
+            return;
+        }
+        assert!(pack_dirs(&c).is_empty(), "{level}");
+        // Папка самого пакета: её назвал пользователь, манифест — нет.
+        assert!(level != levels[3] || pack_dirs(&pack).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    let root = scratch("records-link");
+    let pack = write_pack(&root, Family::Raw, "p", "x64", "pe", &[raw_line("f", None)], None);
+    assert!(replace_with_link(&root, &pack.join("records.jsonl.zst")));
+    assert!(crate::Pack::open(&pack).unwrap().records(0).is_err());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// То же для базы: её манифест, замок и сегменты.
+#[cfg(windows)]
+#[test]
+fn a_link_out_of_a_received_database_is_not_followed() {
+    for file in ["a.vsig", "manifest.json", ".lock"] {
+        let root = scratch("database-link");
+        let db = received(&root, "x64", &["a.vsig"], 1);
+        std::fs::write(db.join(".lock"), b"").unwrap();
+        assert!(SigDb::open(&db).unwrap().warnings().is_empty());
+        if !replace_with_link(&root, &db.join(file)) {
+            return;
+        }
+        let refused = match file {
+            "a.vsig" => SigDb::open(&db).unwrap().warnings().first().map(|w| w.why.clone()),
+            "manifest.json" => crate::Manifest::read(&db).err().map(|e| e.to_string()),
+            _ => crate::manifest::WriterLock::acquire(&db).err().map(|e| e.to_string()),
+        };
+        assert!(refused.is_some_and(|why| why.contains("file of this folder")), "{file}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

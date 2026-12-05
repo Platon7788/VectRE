@@ -55,7 +55,6 @@ pub(super) fn lower(
     loop {
         let mut projected = high.clone();
         fp::normalize(&mut projected);
-        fp::split_compares(&mut projected);
         let groups = project(&mut projected, st, ret.map(|r| r.offset), abi, &keep);
         if abi.bits == 32 {
             return_bits::project_gp32(&mut projected, st, abi);

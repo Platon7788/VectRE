@@ -8,11 +8,11 @@
 
 mod json;
 
-use std::fs::File;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
+use vect_perf::recorded_path::{open_own, plain_file_name, read_own_text};
 
 use crate::record::{Family, Record};
 use crate::table::PackInfo;
@@ -84,9 +84,15 @@ impl Pack {
     /// Нет файла, не JSON, не `vectre-sigpack/2`, нет обязательного поля.
     pub fn open(dir: &Path) -> Result<Self, PackError> {
         let path = dir.join("manifest.json");
-        let text = std::fs::read_to_string(&path).map_err(|e| PackError::Io(path.clone(), e))?;
+        let text = read_own_text(&path).map_err(|e| PackError::Io(path, e))?;
+        Self::parse(dir, &text)
+    }
+
+    /// Пакет в `dir` по тексту его манифеста.
+    pub(crate) fn parse(dir: &Path, text: &str) -> Result<Self, PackError> {
+        let path = dir.join("manifest.json");
         let bad = |why: &str| PackError::Manifest(path.clone(), why.to_owned());
-        let m: serde_json::Value = serde_json::from_str(&text).map_err(|e| bad(&e.to_string()))?;
+        let m: serde_json::Value = serde_json::from_str(text).map_err(|e| bad(&e.to_string()))?;
         if str_at(&m, &["schema"]).as_deref() != Some("vectre-sigpack/2") {
             return Err(bad("schema is not vectre-sigpack/2"));
         }
@@ -105,10 +111,15 @@ impl Pack {
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| bad("no content.records"))?;
         let provenance = req(&["provenance", "kind"])?;
+        // Из архитектуры складывается имя файла сегмента.
+        let arch = req(&["target", "arch"])?;
+        if plain_file_name(&arch).is_none() {
+            return Err(bad(&format!("target.arch {arch:?} is not a plain name")));
+        }
         let info = PackInfo {
             id: req(&["pack_id"])?,
             family,
-            arch: req(&["target", "arch"])?,
+            arch,
             bits,
             endian: req(&["target", "endian"])?,
             os: req(&["target", "os"])?,
@@ -124,11 +135,16 @@ impl Pack {
             records,
             sha256: req(&["content", "sha256"])?,
         };
-        let records_file = dir.join(req(&["content", "file"])?);
+        // Имя выбрал автор пакета: `join` с полным путём увёл бы из `dir`.
+        let file_in_pack = |name: String| match plain_file_name(&name) {
+            Some(name) => Ok(dir.join(name)),
+            None => Err(bad(&format!("{name:?} is not a file name in the pack's folder"))),
+        };
+        let records_file = file_in_pack(req(&["content", "file"])?)?;
         let relations = match s(&m, &["content", "relations"]) {
             None | Some(serde_json::Value::Null) => None,
             Some(r) => Some(Relations {
-                file: dir.join(str_at(r, &["file"]).ok_or_else(|| bad("no relations.file"))?),
+                file: file_in_pack(str_at(r, &["file"]).ok_or_else(|| bad("no relations.file"))?)?,
                 sha256: str_at(r, &["sha256"]).ok_or_else(|| bad("no relations.sha256"))?,
                 superior: r.get("superior").and_then(serde_json::Value::as_u64).unwrap_or(0),
                 inferior: r.get("inferior").and_then(serde_json::Value::as_u64).unwrap_or(0),
@@ -217,7 +233,9 @@ fn for_each_line(
     mut f: impl FnMut(&str, u64) -> Result<(), PackError>,
 ) -> Result<(u64, String), PackError> {
     let io = |e| PackError::Io(path.to_path_buf(), e);
-    let mut src = BufReader::with_capacity(1 << 20, File::open(path).map_err(io)?);
+    // Пакет могли прислать: вместо файла — ссылка на сервер.
+    let file = open_own(path, std::fs::OpenOptions::new().read(true)).map_err(io)?;
+    let mut src = BufReader::with_capacity(1 << 20, file);
     let mut sha = Sha256::new();
     let mut carry: Vec<u8> = Vec::new();
     let mut buf = vec![0u8; 1 << 20];

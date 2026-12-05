@@ -41,9 +41,8 @@ fn witness(
             seed.gp[1] = u64::from(n);
             let original = run_pe_function(&pe, ENTRY32, 32, &seed).unwrap();
             assert_eq!(original.0 as u32, model(n), "{name}: original n={n:#x}");
-            let compiled =
-                oracle3::physical::run_coff_signature(&coff, entry, 32, &seed, &sig.value)
-                    .unwrap_or_else(|e| panic!("{name} {opt} n={n:#x}: {e}\n{c}"));
+            let compiled = oracle3::run_coff(&coff, entry, 32, &seed)
+                .unwrap_or_else(|e| panic!("{name} {opt} n={n:#x}: {e}\n{c}"));
             assert_eq!(compiled.0 as u32, model(n), "{name} {opt} n={n:#x}\n{c}");
         }
     }

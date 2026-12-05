@@ -52,7 +52,8 @@ pub(super) fn demanded(ssa: &SsaFunc) -> Vec<bool> {
 }
 
 /// Whether `v` only moves values the function did not make: through `Copy`
-/// and φ, every root is an entry value or a call's result.
+/// and φ, every root is an entry value, a call's result or what a call may
+/// have left below it (`vect_lift::x86::x87_call`).
 pub(super) fn moved_only(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId) -> bool {
     let phis: FxHashMap<ValueId, Vec<ValueId>> = ssa
         .blocks
@@ -78,6 +79,7 @@ pub(super) fn moved_only(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: Valu
         let op = &ssa.blocks[b].ops[i];
         match (op.code, op.inputs.as_slice()) {
             (OpCode::Copy, [Operand::Value(src)]) => work.push(*src),
+            (OpCode::Intrinsic(id), _) if vect_lift::x86::is_x87_call(id) => {}
             _ => return false,
         }
     }

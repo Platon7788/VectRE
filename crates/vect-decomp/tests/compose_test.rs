@@ -36,6 +36,7 @@ fn callee(writes: &[Varnode], inputs: &[Varnode], outputs: &[Varnode]) -> Summar
             .map(|reg| Kept { reg, how: KeptHow::Untouched, proof: Proof::Proven })
             .collect(),
         outputs: outputs.to_vec(),
+        ignores: outputs.to_vec(),
         purge: 0,
         noreturn: false,
         spilled: Vec::new(),
@@ -86,7 +87,9 @@ fn an_unknown_callee_gives_the_abi_classification() {
         assert_eq!(s.keeps(k.reg), Some(*k));
     }
     assert_eq!(s.inputs, l.inputs);
-    assert_eq!(s.outputs, l.outputs);
+    // `rax` reaches `g`, which may keep it: no output, nothing ignored.
+    assert_eq!(l.outputs, vec![RAX, xmm(0)]);
+    assert!(s.outputs.is_empty() && s.ignores.is_empty(), "{s:?}");
     assert_partition(&s);
 }
 
@@ -197,7 +200,151 @@ fn the_output_follows_the_callee() {
     assert_eq!(l.outputs, vec![RAX, xmm(0)]);
     assert!(with(&l, &callee(&[RAX], &[], &[])).outputs.is_empty());
     assert_eq!(with(&l, &callee(&[RAX], &[], &[RAX])).outputs, vec![RAX]);
-    assert_eq!(unknown(&l).outputs, l.outputs);
+    assert!(unknown(&l).outputs.is_empty());
+}
+
+/// Review c9a9b390 #4: `outputs` is what every exit writes on every path
+/// into it — `if (c) rax = 0;` writes `rax` on one and hands the entry
+/// value on the other; sites lost to the overflow may keep it.
+#[test]
+fn an_output_is_written_on_every_path() {
+    let one_path = build(64, |a| {
+        let mut skip = a.create_label();
+        a.test(ecx, ecx)?;
+        a.je(skip)?;
+        a.xor(eax, eax)?;
+        a.set_label(&mut skip)?;
+        a.ret()
+    });
+    assert!(!local(&one_path).outputs.contains(&RAX));
+    let both = build(64, |a| {
+        let mut skip = a.create_label();
+        a.xor(eax, eax)?;
+        a.test(ecx, ecx)?;
+        a.je(skip)?;
+        a.mov(eax, 1)?;
+        a.set_label(&mut skip)?;
+        a.ret()
+    });
+    assert!(local(&both).outputs.contains(&RAX));
+    let mut l = local(&calls_g());
+    for d in l.ret_deps.iter_mut().filter(|d| d.reg == RAX) {
+        d.overflow = true;
+        d.sites.clear();
+    }
+    assert!(!with(&l, &callee(&[RAX], &[], &[RAX])).outputs.contains(&RAX));
+}
+
+/// A callee keeping `rax`: writes nothing, reads nothing, defines nothing.
+fn keeper() -> Summary {
+    let mut c = callee(&[], &[], &[]);
+    c.ignores = vec![RAX];
+    c
+}
+
+/// Review 0631c4c0 #1: an own write and a call's result meeting — in one
+/// exit (a φ) or across exits (a `Return` and a tail) — are an output only
+/// if the callee defines `rax`; the entry value reaches it and it may keep
+/// it.
+#[test]
+fn an_own_write_beside_a_keeping_call_is_no_output() {
+    let phi = build(64, |a| {
+        let (mut skip, mut join, mut g) = (a.create_label(), a.create_label(), a.create_label());
+        a.sub(rsp, 0x28)?;
+        a.test(ecx, ecx)?;
+        a.je(skip)?;
+        a.xor(eax, eax)?;
+        a.jmp(join)?;
+        a.set_label(&mut skip)?;
+        a.call(g)?;
+        a.set_label(&mut join)?;
+        a.add(rsp, 0x28)?;
+        a.ret()?;
+        a.set_label(&mut g)?;
+        a.ret()
+    });
+    let tail = build(64, |a| {
+        let mut skip = a.create_label();
+        a.test(ecx, ecx)?;
+        a.je(skip)?;
+        a.xor(eax, eax)?;
+        a.ret()?;
+        a.set_label(&mut skip)?;
+        a.jmp(ORIGIN + 0x1000)
+    });
+    for (what, ssa) in [("phi", &phi), ("tail", &tail)] {
+        let l = local(ssa);
+        assert!(l.outputs.contains(&RAX), "{what}: the candidate: {:?}", l.ret_deps);
+        assert!(!with(&l, &keeper()).outputs.contains(&RAX), "{what}");
+        assert!(with(&l, &keeper()).ignores.contains(&RAX), "{what}");
+        assert!(!unknown(&l).outputs.contains(&RAX), "{what}");
+        assert!(with(&l, &callee(&[RAX], &[], &[RAX])).outputs.contains(&RAX), "{what}");
+    }
+}
+
+/// Review 0631c4c0 #2: a memory round trip of `rax` (a spill and a reload,
+/// `push`/`pop`, one path reloading) stores the incoming value — a read:
+/// no output, whatever the reload is classified as.
+#[test]
+fn a_round_trip_of_rax_is_no_output() {
+    let spill = build(64, |a| {
+        a.mov(qword_ptr(rsp + 8), rax)?;
+        a.xor(eax, eax)?;
+        a.mov(rax, qword_ptr(rsp + 8))?;
+        a.ret()
+    });
+    let push = build(64, |a| {
+        a.push(rax)?;
+        a.xor(eax, eax)?;
+        a.pop(rax)?;
+        a.ret()
+    });
+    let one_path = build(64, |a| {
+        let (mut l, mut r) = (a.create_label(), a.create_label());
+        a.mov(qword_ptr(rsp + 8), rax)?;
+        a.test(ecx, ecx)?;
+        a.jne(l)?;
+        a.mov(rax, qword_ptr(rsp + 8))?;
+        a.jmp(r)?;
+        a.set_label(&mut l)?;
+        a.xor(eax, eax)?;
+        a.set_label(&mut r)?;
+        a.ret()
+    });
+    for (what, ssa) in [("spill", &spill), ("push", &push), ("one path", &one_path)] {
+        let l = local(ssa);
+        assert!(!l.outputs.contains(&RAX), "{what}: {:?}", l.ret_deps);
+        assert!(!unknown(&l).ignores.contains(&RAX), "{what}");
+    }
+}
+
+/// A callee before the own write that ignores `rax` (a `void` one) leaves
+/// the output standing; one reading `rax`, or one whose result the
+/// function reads, does not.
+#[test]
+fn a_callee_ignoring_rax_before_the_write_keeps_the_output() {
+    let ssa = |read: bool| {
+        build(64, move |a| {
+            let mut g = a.create_label();
+            a.sub(rsp, 0x28)?;
+            a.call(g)?;
+            if read {
+                a.mov(qword_ptr(rbx), rax)?;
+            }
+            a.xor(eax, eax)?;
+            a.add(rsp, 0x28)?;
+            a.ret()?;
+            a.set_label(&mut g)?;
+            a.ret()
+        })
+    };
+    let l = local(&ssa(false));
+    assert!(with(&l, &keeper()).outputs.contains(&RAX));
+    assert!(!with(&l, &callee(&[], &[RAX], &[])).outputs.contains(&RAX));
+    assert!(!unknown(&l).outputs.contains(&RAX));
+    let l = local(&ssa(true));
+    assert!(!with(&l, &keeper()).outputs.contains(&RAX));
+    assert!(with(&l, &callee(&[RAX], &[], &[RAX])).outputs.contains(&RAX));
 }
 
 /// Хвост в цель, которая `rdx` и `xmm0` не трогает: у переходника они

@@ -2,10 +2,12 @@
 
 Every phase of analysing an image ends with a report of how long it took and
 what it cost — in the GUI, the CLI and the MCP server alike. One type
-(`vect_perf::PerfReport`, crate `crates/vect-perf`), two renderings:
+(`vect_perf::PerfReport`, crate `crates/vect-perf`), three renderings:
 
 - a **human line** in the program's language, e.g.
   `kernel32.dll: автоанализ — 2 631 функция за 41,2 с (63,9 фн/с), CPU пула 5 мин 12 с, пик памяти 1,1 ГБ`;
+- a **block** — the same for a file: a separator with the time, the file and
+  the phase, then one value per line ([example](#perflog));
 - a **machine line** — `perf v=5 key=value …` with a fixed key set per phase,
   the version, commit and profile of the build, so runs of different builds
   can be grepped and compared.
@@ -28,11 +30,12 @@ running one).
 ## Where the reports go
 
 - **GUI**: the console (the human line — target `vect_ui::perf`; the machine
-  line — target `vect_perf`) and, always, `logs/perf.log` next to the
+  line — target `vect_perf`) and, always, two files in `logs` next to the
   executable (where the console autosave and `panic-*.log` live; the config
-  `VectRE.app` is there too). Both lines per report. Rotation at 1 MiB: the
-  previous file is `perf.1.log`, so at most 2 MiB on disk (~7 000 reports).
-  The language of the human line follows the interface language.
+  `VectRE.app` is there too): `perf.log` for people, a block per report, and
+  `perf-machine.log` for scripts, a machine line per report. Each rotates at
+  1 MiB: the previous file is `perf.1.log` / `perf-machine.1.log`. Blocks and
+  the human line are in the interface language.
 - **CLI**: measured always, printed with `--perf`: after the command's output,
   to **stderr**, per report the English human line and the machine line;
   stdout is the same as without the flag (gates and the MCP mirror compare
@@ -45,6 +48,28 @@ running one).
   `census` / `ssa_census` (task results too); text and structured content
   stay the mirror of `vectre`. The tool `perf` (`limit`, default 20, at most
   64) returns the last reports of the server process.
+
+## perf.log
+
+```text
+══ 04.12.2026 14:31:58 ══ Запуск VectRE 0.1.0 ══════════════════════════
+   Сборка           acfc9ca8, release
+
+── 04.12.2026 14:32:15 ── Engine.dll ── Поиск функций ──────────────────
+   Время            4,6 с
+   Найдено          60 699 функций
+     поиск прологов 29 747
+     вызовы         19 411
+     экспорты       11 541
+   CPU потока       4,4 с
+   Память (пик)     1,7 ГБ
+
+```
+
+Reports of several tabs mix, so each block names its file. The program's start
+has a block of its own, written with the first report. Time of a walk leaves
+out its pauses. Sources of the found functions go from the largest down; those
+that found nothing are left out. No line is longer than 100 characters.
 
 ## Machine line
 
@@ -94,9 +119,9 @@ CPU and memory come from Win32 (`GetThreadTimes`, `GetProcessTimes`,
 
 ```pwsh
 # all autoanalyze runs of kernel32 in the GUI log
-Select-String -Path logs\perf.log, logs\perf.1.log -Pattern '^perf v=5 phase=autoanalyze image=kernel32.dll '
+Select-String -Path logs\perf-machine.log, logs\perf-machine.1.log -Pattern '^perf v=5 phase=autoanalyze image=kernel32.dll '
 # throughput per build
-Select-String logs\perf.log -Pattern 'phase=autoanalyze .*outcome=completed' |
+Select-String logs\perf-machine.log -Pattern 'phase=autoanalyze .*outcome=completed' |
   ForEach-Object { $k = @{}; $_.Line.Split(' ') | Where-Object { $_ -match '=' } |
     ForEach-Object { $a = $_.Split('=', 2); $k[$a[0]] = $a[1] }; "{0} {1} {2} fn/s" -f $k.build, $k.image, $k.fn_per_s }
 ```
@@ -117,6 +142,8 @@ other tabs).
 kernel32.dll through the real `App` without a window (the harness of
 `profiler_cpu_cost`, `VECTRE_CPU_MODE=off VECTRE_CPU_CLICKS=0`, release,
 commit `8d52105`, 2026-09-27; the session line comes from `App::shutdown`):
+
+The console lines and the machine lines:
 
 ```text
 kernel32.dll: открыт за 54 мс (PE, 64 бит, 817 КБ, 8 секций)

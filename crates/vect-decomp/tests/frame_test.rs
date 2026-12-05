@@ -719,6 +719,64 @@ fn a_local_the_function_reads_back_is_not_an_outgoing_argument() {
     assert_eq!(f.calls[0].stack_args, vec![]);
 }
 
+/// `push ecx` makes room for a local, which only an x87 load reads back after the
+/// call (the passes gave the load the stored value): no argument of the call.
+#[test]
+fn a_local_an_x87_load_reads_back_is_not_an_outgoing_argument() {
+    let ssa = build(32, |a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.push(ecx)?;
+        a.push(esi)?;
+        a.call(ebx)?;
+        a.movss(dword_ptr(ebp - 4), xmm1)?;
+        a.fld(dword_ptr(ebp - 4))?;
+        a.pop(esi)?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    assert!(!ssa.spills.is_empty());
+    let f = analyze_frame(&ssa, &Abi::for_bits(32), budget()).value;
+    assert_eq!(f.calls[0].stack_args, vec![]);
+    let slot = f.slots.iter().find(|s| s.offset == -8).unwrap();
+    assert_eq!(slot.kind, SlotKind::Local);
+}
+
+/// The place of an argument may hold a number on its way to the x87 stack first.
+#[test]
+fn an_argument_stored_where_a_number_was_loaded_from_is_one() {
+    let ssa = build(32, |a| {
+        a.push(ecx)?;
+        a.mov(dword_ptr(esp), eax)?;
+        a.fild(dword_ptr(esp))?;
+        a.fstp(dword_ptr(esp))?;
+        a.call(ebx)?;
+        a.add(esp, 4)?;
+        a.ret()
+    });
+    assert!(!ssa.spills.is_empty());
+    let f = analyze_frame(&ssa, &Abi::for_bits(32), budget()).value;
+    assert_eq!(f.calls[0].stack_args, vec![StackArg { index: 0, size: 4 }]);
+}
+
+/// Popped and pushed again, the place holds an argument and then a number.
+#[test]
+fn an_argument_is_one_though_its_place_is_pushed_again_for_a_number() {
+    let ssa = build(32, |a| {
+        a.push(ecx)?;
+        a.call(ebx)?;
+        a.add(esp, 4)?;
+        a.push(eax)?;
+        a.fild(dword_ptr(esp))?;
+        a.add(esp, 4)?;
+        a.ret()
+    });
+    assert!(!ssa.spills.is_empty());
+    let f = analyze_frame(&ssa, &Abi::for_bits(32), budget()).value;
+    assert_eq!(f.calls[0].stack_args.len(), 1, "{:?}", f.slots);
+}
+
 /// Запись между двумя вызовами относится ко **второму**, а не к обоим.
 ///
 /// `sub rsp, 56; mov [rsp+32], 1; call rbx; mov [rsp+40], 2; call rbx;

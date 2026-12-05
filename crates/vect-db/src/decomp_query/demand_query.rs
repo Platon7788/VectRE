@@ -92,12 +92,19 @@ pub(crate) fn float_demand<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'d
 /// handing the result on (`return f(x)`, a tail onto the entry), by every
 /// reading site's width — one taking all of `rax`
 /// ([`CallerSite::ret_full`]) decides `Full`, a reader of the low dword
-/// alone ([`CallerSite::ret_dword`]) makes `Dword`, one whose take no
-/// operation shows `Unproven`. What the walk does not see (a caller past
-/// [`CALLERS_MAX`] or in an excluded region, a forwarder whose address is
-/// taken, the visits past [`DEMAND_VISITS_MAX`]) may read all of `rax`:
-/// `Unproven` ([`width_walk`]) — a missing reader proves no width. No
-/// signature is read, as for the demand.
+/// alone ([`CallerSite::ret_dword`]: by its own operations) makes `Dword`,
+/// one whose take no operation shows `Unproven`; a reader also handing the
+/// value to its own exit ([`CallerSite::ret_handed`]) is walked through as
+/// well — its own read and what it hands on count apart (`int g() { int r
+/// = f(); if (r < 0) log(); return r; }` is `Dword` where every reader
+/// above `g` takes the low dword alone). What the
+/// walk does not see (a caller past [`CALLERS_MAX`] or in an excluded
+/// region, a caller without a site for the callee — its SSA refused —, a
+/// forwarder whose address is taken or with no caller and no jumper at
+/// all, the visits past [`DEMAND_VISITS_MAX`]) may read all of `rax`:
+/// `Unproven` ([`width_walk`]) — a missing reader proves no width, as
+/// [`walk`] takes it for the demand. No signature is read, as for the
+/// demand.
 #[salsa::tracked]
 pub(crate) fn read_width<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> ReadWidth {
     let graph = call_graph(db, img);
@@ -109,16 +116,34 @@ pub(crate) fn read_width<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>
         |caller| excluded_region(db, img, caller).is_some(),
         |caller, entry| {
             let facts = call_facts(db, img, Function::new(db, caller));
-            sites_for(&facts.sites, entry).map(|s| (s.ret_lo, s.ret_full, s.ret_dword)).collect()
+            sites_for(&facts.sites, entry)
+                .map(|s| WalkSite {
+                    lo: s.ret_lo,
+                    full: s.ret_full,
+                    dword: s.ret_dword,
+                    handed: s.ret_handed,
+                })
+                .collect()
         },
         |entry| address_taken(db, img, entry),
     )
 }
 
+/// What [`width_walk`] takes of one call site: [`CallerSite::ret_lo`],
+/// [`CallerSite::ret_full`], [`CallerSite::ret_dword`] and
+/// [`CallerSite::ret_handed`].
+#[derive(Clone, Copy, Debug)]
+struct WalkSite {
+    lo: HighHalf,
+    full: bool,
+    dword: bool,
+    handed: bool,
+}
+
 /// [`read_width`] over what the base says: the direct `callers` of a
 /// function, those `jumpers` onto its entry, which caller lies in an
-/// `excluded` region, a caller's `sites` for a callee (`ret_lo`, `ret_full`,
-/// `ret_dword`), and which forwarder's address is `taken` (its callers not
+/// `excluded` region, a caller's `sites` for a callee (none: no site, its
+/// SSA refused), and which forwarder's address is `taken` (its callers not
 /// all seen). The walk cut short by [`DEMAND_VISITS_MAX`] is `Unproven` (a
 /// `Full` seen decides before): it visits the callers of address-taken
 /// forwarders [`ret_demand`] skips, so it may run out of visits before a
@@ -130,7 +155,7 @@ fn width_walk<'g>(
     callers: impl Fn(u64) -> &'g [u64],
     jumpers: impl Fn(u64) -> &'g [u64],
     excluded: impl Fn(u64) -> bool,
-    sites: impl Fn(u64, u64) -> Vec<(HighHalf, bool, bool)>,
+    sites: impl Fn(u64, u64) -> Vec<WalkSite>,
     taken: impl Fn(u64) -> bool,
 ) -> ReadWidth {
     let mut width = ReadWidth::None;
@@ -151,18 +176,34 @@ fn width_walk<'g>(
             width = width.max(ReadWidth::Unproven);
             continue;
         }
+        // A forwarder nobody calls or jumps onto: its result's readers are
+        // past the graph (`walk`: `Unknown`).
+        if entry != f && of.is_empty() && jumpers(entry).is_empty() {
+            width = width.max(ReadWidth::Unproven);
+        }
         for &caller in of {
             if excluded(caller) {
                 width = width.max(ReadWidth::Unproven);
                 continue;
             }
-            for (ret_lo, ret_full, ret_dword) in sites(caller, entry) {
-                match ret_lo {
-                    HighHalf::Read if ret_full => return ReadWidth::Full,
-                    HighHalf::Read if ret_dword => width = width.max(ReadWidth::Dword),
+            let found = sites(caller, entry);
+            // A caller without a site for `entry` (its SSA refused): what
+            // it takes is not seen.
+            if found.is_empty() {
+                width = width.max(ReadWidth::Unproven);
+            }
+            for s in found {
+                match s.lo {
+                    HighHalf::Read if s.full => return ReadWidth::Full,
+                    HighHalf::Read if s.dword => width = width.max(ReadWidth::Dword),
                     HighHalf::Read => width = width.max(ReadWidth::Unproven),
                     HighHalf::Forwarded => work.push_back(caller),
                     HighHalf::Unused => {}
+                }
+                // Read and handed to the caller's exit too: the caller's
+                // readers take it as well (a `Full` one decides).
+                if s.lo == HighHalf::Read && s.handed {
+                    work.push_back(caller);
                 }
             }
         }
@@ -343,7 +384,12 @@ mod tests {
                 |caller, _| {
                     let lo = if caller == r { HighHalf::Read } else { HighHalf::Forwarded };
                     let at_r = caller == r;
-                    vec![(lo, at_r && reads == ReadWidth::Full, at_r && reads == ReadWidth::Dword)]
+                    vec![WalkSite {
+                        lo,
+                        full: at_r && reads == ReadWidth::Full,
+                        dword: at_r && reads == ReadWidth::Dword,
+                        handed: false,
+                    }]
                 },
                 |e| taken && e == a,
             )
@@ -351,8 +397,9 @@ mod tests {
         // Cut short, the walk proves no width (was `Dword`: four bytes past
         // a reader of all of `rax` not visited).
         assert_eq!(walk(&callers, ReadWidth::Dword, true), ReadWidth::Unproven);
-        // Within the visits, the reader decides as it reads.
-        callers.insert(a, Vec::new());
+        // Within the visits, the reader decides as it reads (`a` read by
+        // `r` too).
+        callers.insert(a, vec![r]);
         assert_eq!(walk(&callers, ReadWidth::Dword, false), ReadWidth::Dword);
         assert_eq!(walk(&callers, ReadWidth::Full, false), ReadWidth::Full);
         // A reader whose take no operation shows, or a forwarder whose
@@ -360,8 +407,72 @@ mod tests {
         assert_eq!(walk(&callers, ReadWidth::Unproven, false), ReadWidth::Unproven);
         assert_eq!(walk(&callers, ReadWidth::Dword, true), ReadWidth::Unproven);
         assert_eq!(walk(&callers, ReadWidth::Full, true), ReadWidth::Full);
+        // A forwarder with no caller and no jumper (`c40` cut off `r`): its
+        // readers are past the graph (review b936bcd4 #3). `r` above `a`
+        // taking the low dword proves no width then (was `Dword`); one
+        // taking all of `rax` still decides.
         callers.insert(*cs.last().unwrap(), Vec::new());
-        assert_eq!(walk(&callers, ReadWidth::Full, false), ReadWidth::None);
+        assert_eq!(walk(&callers, ReadWidth::Dword, false), ReadWidth::Unproven);
+        assert_eq!(walk(&callers, ReadWidth::Full, false), ReadWidth::Full);
+    }
+
+    /// `f` read by `a` taking the low dword; `b` — a second caller — as
+    /// `sites` says (empty: no site, its SSA refused), `g` above `b`.
+    fn two_callers(b_sites: Vec<WalkSite>, g_reads: Option<WalkSite>) -> ReadWidth {
+        let (f, a, b, g) = (1u64, 2u64, 3u64, 4u64);
+        let dword = WalkSite { lo: HighHalf::Read, full: false, dword: true, handed: false };
+        let mut callers: HashMap<u64, Vec<u64>> = HashMap::new();
+        callers.insert(f, vec![a, b]);
+        callers.insert(b, g_reads.map(|_| vec![g]).unwrap_or_default());
+        width_walk(
+            f,
+            |e| callers.get(&e).map_or(&[][..], Vec::as_slice),
+            |_| &[][..],
+            |_| false,
+            |caller, _| match caller {
+                c if c == a => vec![dword],
+                c if c == b => b_sites.clone(),
+                _ => g_reads.into_iter().collect(),
+            },
+            |_| false,
+        )
+    }
+
+    #[test]
+    fn a_caller_without_a_site_proves_no_width() {
+        // review b936bcd4 #3: `b`'s SSA refused (no site): `walk` takes it
+        // as unknown, this walk dropped it — `Dword` by `a` alone, and `f`
+        // `Int:4 Confirmed` past `b`'s `add rsi, rax`.
+        assert_eq!(two_callers(Vec::new(), None), ReadWidth::Unproven);
+        let dword = WalkSite { lo: HighHalf::Read, full: false, dword: true, handed: false };
+        assert_eq!(two_callers(vec![dword], None), ReadWidth::Dword);
+    }
+
+    #[test]
+    fn a_reader_handing_the_value_on_is_walked_through() {
+        // review b936bcd4 #1: `b` reads the low dword and hands `rax` to its
+        // exit (no dword proven there: `ret_dword` false), `g` above it
+        // adds all of `rax` — eight bytes; a `g` taking the low dword
+        // proves nothing past `b`.
+        let handed = WalkSite { lo: HighHalf::Read, full: false, dword: false, handed: true };
+        let full = WalkSite { lo: HighHalf::Read, full: true, dword: false, handed: false };
+        let dword = WalkSite { lo: HighHalf::Read, full: false, dword: true, handed: false };
+        assert_eq!(two_callers(vec![handed], Some(full)), ReadWidth::Full);
+        assert_eq!(two_callers(vec![handed], Some(dword)), ReadWidth::Unproven);
+        // `b` reading the low dword itself and handing `rax` on (review
+        // 01646f1a #6): `g` above decides — the dword, all of `rax`, an
+        // unseen take, or none at all (`b` uncalled).
+        let both = WalkSite { lo: HighHalf::Read, full: false, dword: true, handed: true };
+        let unseen = WalkSite { lo: HighHalf::Read, full: false, dword: false, handed: false };
+        assert_eq!(two_callers(vec![both], Some(dword)), ReadWidth::Dword);
+        assert_eq!(two_callers(vec![both], Some(full)), ReadWidth::Full);
+        assert_eq!(two_callers(vec![both], Some(unseen)), ReadWidth::Unproven);
+        assert_eq!(two_callers(vec![both], None), ReadWidth::Unproven);
+        // `b` forwarding alone: `g` decides.
+        let fwd = WalkSite { lo: HighHalf::Forwarded, full: false, dword: false, handed: true };
+        assert_eq!(two_callers(vec![fwd], Some(dword)), ReadWidth::Dword);
+        // `b` a forwarder nobody calls.
+        assert_eq!(two_callers(vec![fwd], None), ReadWidth::Unproven);
     }
 
     #[test]

@@ -19,6 +19,22 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// One more level of an expression; `false`: past the limits, and a stub is
+    /// printed instead. The caller leaves the level.
+    pub(super) fn enter_expr(&mut self) -> bool {
+        if self.expr_depth == 0 {
+            self.expr_nodes = 0;
+        }
+        self.expr_nodes = self.expr_nodes.saturating_add(1);
+        if self.expr_depth >= MAX_PRINT_DEPTH || self.expr_nodes > MAX_PRINT_NODES {
+            self.elide_expr();
+            self.last_out = UNKNOWN;
+            return false;
+        }
+        self.expr_depth += 1;
+        true
+    }
+
     pub(super) fn new(
         abi: Abi,
         types: Option<&'a TypeStore>,
@@ -37,9 +53,13 @@ impl<'a> Printer<'a> {
             void_returns: rustc_hash::FxHashSet::default(),
             wide_ret: false,
             ret_ty: None,
+            own_returns: Default::default(),
+            own_convention: Default::default(),
+            callees: Default::default(),
+            libc: BTreeSet::new(),
             tail_jumps: HashSet::new(),
             elided_noted: false,
-            last_src: HashMap::new(),
+            last_assign: None,
             emitted_labels: HashSet::new(),
             used_vars: HashSet::new(),
             environment: HashMap::new(),
@@ -53,6 +73,9 @@ impl<'a> Printer<'a> {
             data: None,
             single_defs: HashMap::new(),
             elided_vars: HashSet::new(),
+            floats: HashMap::new(),
+            seen_bits: HashSet::new(),
+            uses: None,
             unread_rets: HashSet::new(),
             param_ty: HashMap::new(),
             param_alias: crate::infer::ParamAliases::default(),
@@ -72,8 +95,26 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// The C identifier of the function at `addr` (C2,
+    /// [`crate::c_function_name`]); `sub_{ADDR}` without a name.
     pub(super) fn func_name(&self, addr: u64) -> String {
-        self.names.and_then(|m| m.function_name(addr)).unwrap_or_else(|| format!("sub_{addr:X}"))
+        self.names
+            .and_then(|m| m.function_name(addr))
+            .and_then(|n| crate::c_function_name(&n))
+            .unwrap_or_else(|| format!("sub_{addr:X}"))
+    }
+
+    /// `/* name */` over a declaration of `symbol` whose name C cannot
+    /// write as it is (C2): the readable name, `*/` broken.
+    pub(super) fn name_comment(&mut self, symbol: Symbol) {
+        let raw = match symbol {
+            Symbol::Function(a) => self.names.and_then(|m| m.function_name(a)),
+            Symbol::Import(slot) => self.imports.and_then(|m| m.get(&slot)).cloned(),
+        };
+        let Some(raw) = raw else { return };
+        if crate::c_function_name(&raw).as_deref() != Some(raw.as_str()) {
+            self.write(&format!("/* {} */\n", raw.replace("*/", "* /")));
+        }
     }
 
     /// Имя импорта, если цель косвенного вызова — чтение указательной

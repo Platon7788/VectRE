@@ -12,6 +12,8 @@ impl<'a> Builder<'a> {
         budget: Budget,
     ) -> Self {
         let n = ssa.values.len();
+        let mut sites = SiteCtx::new(ssa);
+        sites.takes = passing::stack_bytes(ssa, abi, callees);
         Builder {
             ssa,
             frame,
@@ -30,12 +32,13 @@ impl<'a> Builder<'a> {
             live_out_reg: live_out_reg_slots(ssa),
             diagnostics: Vec::new(),
             budget_noted: false,
-            sites: SiteCtx::new(ssa),
+            sites,
             defs: first_defs(ssa),
             escape_floor: crate::frame_dead::escape_floor(ssa, frame, abi),
             merge_writes: Vec::new(),
             callee_writes: Vec::new(),
-            tail_arg_stores: Vec::new(),
+            call_types: Vec::new(),
+            silent_stores: Vec::new(),
             indexed_loads: Vec::new(),
             indexed_stores: Vec::new(),
             param_slots: ParamSlots::new(ssa, frame, abi, self_sig),
@@ -217,12 +220,21 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn build(&mut self) {
+        let spills = crate::frame_dead::unread_spills(
+            self.ssa,
+            self.frame,
+            self.abi,
+            self.escape_floor,
+            &mut self.meter,
+        );
+        self.silent_stores = spills.unwrap_or_default();
         let uses = collect_uses(
             self.ssa,
             self.frame,
             self.abi,
             self.callees,
             &self.sites,
+            &self.silent_stores,
             &mut self.meter,
         );
         if self.meter.exhausted().is_some() {

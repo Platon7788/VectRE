@@ -249,6 +249,10 @@ struct Building {
     /// it): a proven argument gives the reads back ([`reach()`]).
     indexed_reads: u32,
     indexed_writes: u32,
+    /// The owners of the writes an x87 load read back ([`SsaFunc::spills`]).
+    spills: Vec<Option<usize>>,
+    /// What the other writes store.
+    plain: Vec<Option<ValueId>>,
     /// What the slot is to an indexed object's walk ([`roles::roles`]);
     /// set only when the function has an indexed access.
     role: Role,
@@ -263,6 +267,21 @@ impl Building {
     /// One past the slot's last byte.
     fn end(&self) -> i64 {
         self.slot.offset.saturating_add(i64::from(self.slot.size))
+    }
+
+    /// `push ecx` makes room for a local as short as it can: what it stores is
+    /// the caller's. A number an x87 load read back from that place later shows
+    /// that it outlives the call after the `push`: a local, not its argument.
+    /// A place pushed again is another argument each time.
+    fn disown_reserved(&mut self, entry: impl Fn(ValueId) -> bool) {
+        if !matches!(self.plain[..], [Some(v)] if entry(v)) {
+            return;
+        }
+        let spills = &self.spills;
+        self.owners.retain(|&c| spills.iter().all(|&s| s == Some(c)));
+        if self.owners.is_empty() && self.slot.kind == SlotKind::Outgoing {
+            self.slot.kind = SlotKind::Local;
+        }
     }
 
     fn own(&mut self, owner: Option<usize>) {
@@ -306,6 +325,7 @@ pub(super) fn slots(
         let end = a.offset.saturating_add(i64::from(a.size));
         let known = !a.indexed && !a.maybe;
         let known_read = known && !a.write && pops.binary_search(&a.at).is_err();
+        let spill = known && a.write && !a.pushed && ssa.spills.binary_search(&a.at).is_ok();
         match building.last_mut() {
             // Пересечение по байтам — тот же слот; соседство — нет.
             Some(last) if a.offset < last.slot.offset.saturating_add(i64::from(last.slot.size)) => {
@@ -324,6 +344,11 @@ pub(super) fn slots(
                         last.known_stored.push(a.stored);
                         last.unowned |= a.owner.is_none();
                         last.pushed &= a.pushed;
+                    }
+                    if spill {
+                        last.spills.push(a.owner);
+                    } else {
+                        last.plain.push(a.stored);
                     }
                     last.own(a.owner);
                 } else {
@@ -353,6 +378,8 @@ pub(super) fn slots(
                     pushed: !(a.write && known) || a.pushed,
                     indexed_reads: u32::from(a.indexed && !a.maybe && !a.write),
                     indexed_writes: u32::from(a.indexed && !a.maybe && a.write),
+                    spills: if spill { vec![a.owner] } else { Vec::new() },
+                    plain: if a.write && !spill { vec![a.stored] } else { Vec::new() },
                     role: Role::Bytes,
                 };
                 if a.write {
@@ -377,7 +404,10 @@ pub(super) fn slots(
     }
     let mut out =
         Slots { slots: Vec::with_capacity(building.len()), owners: Vec::new(), indexed: objects };
-    for b in building {
+    for mut b in building {
+        if !b.spills.is_empty() {
+            b.disown_reserved(|v| entry_register(ssa, abi, defs, v).is_some());
+        }
         out.slots.push(b.slot);
         out.owners.push(b.owners);
     }

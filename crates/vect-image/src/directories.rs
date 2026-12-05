@@ -74,17 +74,19 @@ impl ExportedSymbol {
     }
 }
 
-/// Что rdex прочитал — и одна строка, если отказал. Отказ не закрывает
-/// образ: директория, которая коду не нужна, не должна этого делать; но и
-/// молчать о ней нельзя.
+/// Что rdex прочитал — и что сказал: отказы и замечания, **по строке на
+/// каждое** (SYNC-FIX). Склеенные, они получали бы один уровень — по первому
+/// коду строки (`vect_db::diagnostic_level`), и отказ показался бы
+/// предупреждением или наоборот. Отказ не закрывает образ: директория,
+/// которая коду не нужна, не должна этого делать; но и молчать о ней нельзя.
 pub(crate) struct Read<T> {
     pub items: Vec<T>,
-    pub refused: Option<String>,
+    pub refused: Vec<String>,
 }
 
 impl<T> Read<T> {
     fn refused(text: String) -> Self {
-        Read { items: Vec::new(), refused: Some(text) }
+        Read { items: Vec::new(), refused: vec![text] }
     }
 }
 
@@ -161,7 +163,7 @@ pub(crate) fn exports_of_pe(
     let mut items: Vec<ExportedSymbol> =
         raw.iter().filter_map(|e| ExportedSymbol::of_rdex(base, e)).collect();
     items.sort_by_key(|s| s.ordinal);
-    Read { items, refused: None }
+    Read { items, refused: Vec::new() }
 }
 
 /// F14: заметки обхода экспорта (`PE1004`…`PE1016` — всё, что rdex принял
@@ -209,7 +211,7 @@ pub(crate) fn bounds_of_pe(
     match table {
         Ok(table) => {
             let memory = pe.as_memory();
-            Read { items: bounds_from_table(pe.base(), table, &memory), refused: None }
+            Read { items: bounds_from_table(pe.base(), table, &memory), refused: Vec::new() }
         }
         Err(e) => Read::refused(format!("exception directory: {e}")),
     }
@@ -224,7 +226,7 @@ pub(crate) fn bounds_of_dump_module(
     base: u64,
 ) -> Read<FunctionBounds> {
     match read_pe_exception_directory_from_memory_typed(memory, base) {
-        Ok(table) => Read { items: bounds_from_table(base, &table, memory), refused: None },
+        Ok(table) => Read { items: bounds_from_table(base, &table, memory), refused: Vec::new() },
         // F22: PE32+ не AMD64 (ARM64, ARM64EC-модуль в дампе) — `.pdata`
         // другой формы, rdex её не читает. Это не изъян модуля: границы
         // функций берутся из кода, как у x86 (у PE32 `.pdata` нет вовсе, и
@@ -293,16 +295,20 @@ impl crate::Image {
     /// `mapped_data_directory` вне фасада — просьба после F30).
     #[must_use]
     pub fn exception_directory_at(&self, addr: u64) -> Option<(u64, u64)> {
+        self.directory_at(addr, DIR_EXCEPTION)
+    }
+
+    /// Директория `index` модуля, содержащего `addr`, — так же.
+    pub(crate) fn directory_at(&self, addr: u64, index: usize) -> Option<(u64, u64)> {
         let (base, rva, size) = match &self.inner {
             crate::pe::Inner::Pe(pe) => {
-                let (rva, size) = pe.data_directory(DIR_EXCEPTION)?;
+                let (rva, size) = pe.data_directory(index)?;
                 (pe.base(), rva, size)
             }
             crate::pe::Inner::Dump(d) => {
                 let base = self.module_at(addr)?.base;
                 let headers = mapped_headers(d.memory(), base).ok()?;
-                let slot =
-                    base.checked_add(u64::from(headers.directory_slot_rva(DIR_EXCEPTION)?))?;
+                let slot = base.checked_add(u64::from(headers.directory_slot_rva(index)?))?;
                 let mut raw = [0u8; 8];
                 d.memory().read(slot, &mut raw).ok()?;
                 let rva = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
@@ -393,7 +399,7 @@ mod tests {
         let dirs = PeDirectories::read(&pe);
         let refusal = dirs.pdata.as_ref().expect_err("a size that is not whole entries");
         let bounds = bounds_of_pe(&pe, &dirs.pdata);
-        assert_eq!(bounds.refused, Some(format!("exception directory: {refusal}")));
+        assert_eq!(bounds.refused, [format!("exception directory: {refusal}")]);
         let parsed = dirs.parsed(&pe);
         let got = parsed.exception_directory().expect_err("the refusal, not an empty table");
         assert_eq!(got.to_string(), refusal.to_string());

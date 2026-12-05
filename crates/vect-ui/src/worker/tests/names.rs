@@ -74,13 +74,16 @@ fn the_snapshot_prints_c_names_and_shows_xrefs_in_the_mode() {
             .expect("snapshot")
     };
     let short = snap(NameDisplay::Short);
-    // C: имя без параметров — `ns::busy(...)`, не `ns::busy(int)(...)`.
-    assert!(short.c.contains("ns::busy("), "{}", short.c);
-    assert!(!short.c.contains("ns::busy(int)") && !short.c.contains("?busy@"), "{}", short.c);
+    // C: имя без параметров, идентификатором C (C2) — `ns_busy(...)`, не
+    // `ns::busy(int)(...)`; читаемое имя — в комментарии над объявлением.
+    assert!(short.c.contains("ns_busy("), "{}", short.c);
+    assert!(short.c.contains("/* ns::busy */"), "{}", short.c);
+    assert!(!short.c.contains("ns::busy(") && !short.c.contains("?busy@"), "{}", short.c);
     let callee = short.xrefs_to.iter().find(|x| x.addr == busy).expect("main calls busy");
     assert_eq!(callee.name, "ns::busy(int)");
     let raw = snap(NameDisplay::Mangled);
-    assert!(raw.c.contains("?busy@ns@@YAHH@Z"), "{}", raw.c);
+    assert!(raw.c.contains("/* ?busy@ns@@YAHH@Z */"), "{}", raw.c);
+    assert!(raw.c.contains("busy_ns_YAHH_Z("), "{}", raw.c);
     let callee = raw.xrefs_to.iter().find(|x| x.addr == busy).expect("main calls busy");
     assert_eq!(callee.name, "?busy@ns@@YAHH@Z");
 }

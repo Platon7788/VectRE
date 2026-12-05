@@ -28,6 +28,7 @@ use vect_ui::single_instance::InstanceName;
 const EXIT_LAUNCH: u8 = 2;
 
 fn main() -> ExitCode {
+    vect_perf::own_libraries_only();
     let mut args = match launch::parse_args(std::env::args_os().skip(1)) {
         Ok(args) => args,
         Err(e) => {

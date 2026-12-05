@@ -39,7 +39,9 @@ pub use noreturn::{
 pub(crate) use seeds::{SeedSets, seed_sets};
 
 use crate::cache::products::{CfgOf, Functions, HoleFunctions};
-pub use crate::purge_query::{PurgeSites, call_purges, purge_sites, stack_effect, stack_purge};
+pub use crate::purge_query::{
+    PurgeSites, call_purges, neighbour_conflicts, purge_sites, stack_effect, stack_purge,
+};
 use crate::{Db, ImageInput, PageSource};
 
 /// Функция — интернированный адрес входа: два `Function::new` с одним
@@ -397,9 +399,12 @@ pub(crate) fn lift_of<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -
     let dis = disassembler(bits);
     let low =
         lift_function(&PageSource::new(db, img), &dis, cfg(db, img, f), &X86Lifter::new(bits));
+    let low = crate::guard_query::without_guard_calls(db, img, f.entry(db), low);
     // F30c: x86-проба alloca опускает `esp` на `eax` — сдвиг перед вызовом
     // (`crt_query`); на x64 таблица пуста, и Low тот же.
-    vect_analysis::apply_call_sp_effects(low, crate::call_sp_effects(db, img))
+    let low = vect_analysis::apply_call_sp_effects(low, crate::call_sp_effects(db, img));
+    let low = crate::x87_query::with_x87_calls(db, img, low);
+    crate::crt_query::with_frame_calls(db, img, low)
 }
 
 /// SSA функции `f` как её построил построитель — до проходов. `Err` —

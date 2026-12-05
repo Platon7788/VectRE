@@ -56,6 +56,8 @@ pub struct Args {
     pub only: Option<String>,
     /// STR-1: эталон строк `corpus/strings/literals.c` вместо корпуса.
     pub strings: bool,
+    /// The x87 programs `corpus/x87` instead of the corpus.
+    pub x87: bool,
 }
 
 pub fn parse_args(args: &[String]) -> anyhow::Result<Args> {
@@ -65,11 +67,12 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Args> {
         match a.as_str() {
             "--rebuild" => out.rebuild = true,
             "--strings" => out.strings = true,
+            "--x87" => out.x87 = true,
             "--only" => {
                 out.only = Some(it.next().context("--only needs a name")?.clone());
             }
             other => bail!(
-                "unknown argument {other:?}; usage: cargo xtask corpus [--rebuild] [--only <name>] [--strings]"
+                "unknown argument {other:?}; usage: cargo xtask corpus [--rebuild] [--only <name>] [--strings] [--x87]"
             ),
         }
     }
@@ -377,9 +380,40 @@ fn strings_corpus(root: &Path, rebuild: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `corpus/x87/src/x87.c` for the x87 stack: 32-bit, `/arch:IA32`, both
+/// floating-point models × `/Od`, `/O2`, in `corpus/x87/build` (not
+/// `corpus/build`: the corpus gates count what is there).
+fn x87_corpus(root: &Path, rebuild: bool) -> anyhow::Result<()> {
+    let dir = root.join("corpus").join("x87");
+    let build_dir = dir.join("build");
+    let inputs = [dir.join("src").join("x87.c")];
+    let Some(msvc) = find_msvc(Arch::X86) else {
+        println!("MSVC not found: corpus/x87 stays as committed");
+        return Ok(());
+    };
+    for model in ["precise", "fast"] {
+        for opt in ["Od", "O2"] {
+            let stem = format!("x87-{model}-{opt}");
+            let built = ["exe", "pdb"].map(|e| build_dir.join(format!("{stem}.{e}")));
+            if !rebuild && built.iter().all(|p| p.is_file()) {
+                continue;
+            }
+            let obj_dir = root.join("target").join("corpus-obj").join(&stem);
+            let extra = ["/arch:IA32", &format!("/fp:{model}")];
+            let keep = Keep::Referenced;
+            cl_link_in(&build_dir, &msvc, &obj_dir, &stem, opt, &inputs, keep, &extra)?;
+        }
+    }
+    println!("x87: corpus/x87/build");
+    Ok(())
+}
+
 pub fn corpus(raw: &[String]) -> anyhow::Result<()> {
     let args = parse_args(raw)?;
     let root = repo_root();
+    if args.x87 {
+        return x87_corpus(&root, args.rebuild);
+    }
     if args.strings {
         return strings_corpus(&root, args.rebuild);
     }
@@ -433,8 +467,10 @@ mod tests {
     #[test]
     fn args_parse_rebuild_and_only() {
         let a = parse_args(&["--rebuild".into(), "--only".into(), "lua".into()]).unwrap();
-        assert_eq!(a, Args { rebuild: true, only: Some("lua".into()), strings: false });
+        let want = Args { rebuild: true, only: Some("lua".into()), ..Args::default() };
+        assert_eq!(a, want);
         assert!(parse_args(&["--strings".into()]).unwrap().strings);
+        assert!(parse_args(&["--x87".into()]).unwrap().x87);
         assert_eq!(parse_args(&[]).unwrap(), Args::default());
         assert!(parse_args(&["--what".into()]).is_err());
         assert!(parse_args(&["--only".into()]).is_err());

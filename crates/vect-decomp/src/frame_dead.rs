@@ -5,8 +5,10 @@ use vect_ir::{OpCode, Operand, SsaFunc, SsaOp};
 
 mod out_calls;
 mod popped;
+mod spills;
 pub(crate) use out_calls::{OutArgs, dead_before_read, no_out_args};
 pub(crate) use popped::never_observed;
+pub(crate) use spills::unread_spills;
 
 /// Machine instructions [`overwritten`] looks ahead for the overwrite.
 const OVERWRITE_WINDOW: usize = 32;
@@ -82,6 +84,7 @@ pub(crate) fn overwritten(
             OpCode::Call | OpCode::CallInd
                 if floor.is_some_and(|f| hi <= f) && above_arguments(frame, abi, next.addr, lo) => {
             }
+            OpCode::Intrinsic(_) if crate::precision::computes_float(op.code) => {}
             OpCode::Call
             | OpCode::CallInd
             | OpCode::Intrinsic(_)
@@ -127,10 +130,13 @@ pub(crate) fn arguments_window(call: &crate::frame::CallSite, abi: &crate::Abi) 
     (abi.shadow + ptr * args).max(removed)
 }
 
-/// Lowest frame offset an escaped frame address points at
-/// ([`crate::frame::frame_escapes`]): a callee holding it may reach that slot
-/// and everything above. `Some(i64::MAX)` — nothing escapes; `None` — an
-/// address with a lost offset escapes and may point anywhere in the frame.
+/// Lowest frame offset an escaped frame address points at (an address
+/// derived from SP stored to memory, handed to a call or an intrinsic, or
+/// left in a register but SP and the frame pointer): a callee holding it
+/// may reach that slot and everything above, and below it no pointer
+/// reaches the frame (arithmetic below an object's start is undefined in
+/// C). `Some(i64::MAX)` — nothing escapes; `None` — an address with a lost
+/// offset escapes and may point anywhere in the frame.
 pub(crate) fn escape_floor(ssa: &SsaFunc, frame: &Frame, abi: &crate::Abi) -> Option<i64> {
     let mut floor = i64::MAX;
     for e in crate::frame::frame_escapes(ssa, abi, &frame.rel, &frame.choices) {

@@ -277,7 +277,11 @@ pub(super) fn expr_effect(high: &HighFunc, id: ExprId) -> Effect {
         match high.expr(e) {
             ExprKind::Const { .. } | ExprKind::Var(_) => {}
             ExprKind::Load { .. } => return Effect::Other,
-            ExprKind::Op { code: OpCode::Intrinsic(_), .. } => return Effect::Other,
+            ExprKind::Op { code: code @ OpCode::Intrinsic(_), .. }
+                if !crate::precision::computes_float(*code) =>
+            {
+                return Effect::Other;
+            }
             ExprKind::Op { args, .. } => {
                 if high.may_trap_expr(e) {
                     effect = Effect::Traps;

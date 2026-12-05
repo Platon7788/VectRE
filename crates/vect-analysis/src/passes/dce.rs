@@ -148,6 +148,9 @@ pub fn eliminate_dead(f: &mut SsaFunc) -> Vec<Option<ValueId>> {
 
 /// Операция, которую нельзя удалить независимо от того, читают ли её выход.
 fn has_effect(c: OpCode) -> bool {
+    if let OpCode::Intrinsic(id) = c {
+        return !vect_lift::x86::is_value(id);
+    }
     matches!(
         c,
         OpCode::Store
@@ -158,7 +161,6 @@ fn has_effect(c: OpCode) -> bool {
             | OpCode::Call
             | OpCode::CallInd
             | OpCode::Return
-            | OpCode::Intrinsic(_)
     )
 }
 

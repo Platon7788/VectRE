@@ -38,7 +38,7 @@ pub fn store_path(samples_dir: &Path, sha256: &[u8; 32]) -> PathBuf {
 /// отказ файла другого формата говорит о хранилище, а не о проекте, и когда
 /// его `meta` не прочитать).
 #[must_use]
-pub(crate) fn is_store_path(path: &Path) -> bool {
+pub fn is_store_path(path: &Path) -> bool {
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let parent = path.parent().and_then(Path::file_name).map(|s| s.to_string_lossy().into_owned());
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("vectre"))
@@ -49,7 +49,10 @@ pub(crate) fn is_store_path(path: &Path) -> bool {
 
 /// Знания пользователя об образе ([`Project::sample_knowledge`],
 /// [`Project::image_knowledge`]): ключи — RVA (ключ аннотации,
-/// [`annotation_key`]).
+/// [`annotation_key`]). Здесь **всё**, что человек сказал об образе и что
+/// уходит с его записью ([`Project::remove_image`]): чего здесь нет, того
+/// уход образца из проекта и удаление проекта не сохранят. Не знания —
+/// журнал правок и индекс функций (история и вычисленное).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Knowledge {
     pub names: BTreeMap<u64, String>,
@@ -57,15 +60,32 @@ pub struct Knowledge {
     pub seeds: Vec<u64>,
     /// Решения об областях кода: RVA начала → `include` / `exclude`.
     pub regions: BTreeMap<u64, String>,
+    /// Кодовая страница строк образа.
+    pub encoding: Option<String>,
+    /// Имена классов: `class_key` (hex) → имя.
+    pub class_names: BTreeMap<String, String>,
+    /// Маркеры и закладки листинга (подписи пишет человек).
+    pub marks: ListingMarks,
+    /// PDB, указанный для образа; соседний `<имя>.pdb` — не знание: он
+    /// находится сам.
+    pub pdb: Option<PathBuf>,
 }
 
 impl Knowledge {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.names.is_empty()
-            && self.comments.is_empty()
-            && self.seeds.is_empty()
-            && self.regions.is_empty()
+        *self == Self::default()
+    }
+
+    /// Сколько здесь сверх имён, комментариев, seed'ов и решений об областях:
+    /// кодовая страница, имена классов, маркеры, закладки и PDB.
+    #[must_use]
+    pub fn other(&self) -> usize {
+        usize::from(self.encoding.is_some())
+            + usize::from(self.pdb.is_some())
+            + self.class_names.len()
+            + self.marks.marks.len()
+            + self.marks.bookmarks.len()
     }
 }
 
@@ -77,6 +97,8 @@ pub struct StoreSummary {
     pub comments: usize,
     pub seeds: usize,
     pub regions: usize,
+    /// Прочее ([`Knowledge::other`]).
+    pub other: usize,
     /// Сохранён индекс функций (для текущей версии обнаружения или нет).
     pub function_index: bool,
 }
@@ -109,6 +131,7 @@ pub fn summary(path: &Path) -> Result<Option<StoreSummary>, Error> {
         comments: k.comments.len(),
         seeds: k.seeds.len(),
         regions: k.regions.len(),
+        other: k.other(),
         function_index: held.has_function_index(id)?,
     }))
 }
@@ -205,6 +228,16 @@ pub fn create(path: &Path, image: &PreparedImage) -> Result<(), Error> {
     });
     let _ = std::fs::remove_file(&tmp);
     linked
+}
+
+/// Файл транзакции — хранилище образца: отказ. Запись оттуда не убрать и
+/// вторую не добавить — образец потерял бы сохранённый анализ; он очищается
+/// целиком («Очистить сохранённый анализ»).
+pub(crate) fn refuse_store(txn: &WriteTransaction) -> Result<(), Error> {
+    let meta = txn.open_table(META).map_err(Error::from_redb)?;
+    let store =
+        meta.get(KEY_SAMPLE_STORE).map_err(Error::from_redb)?.is_some_and(|v| v.value() == 1);
+    if store { Err(Error::SavedAnalysis) } else { Ok(()) }
 }
 
 impl Project {

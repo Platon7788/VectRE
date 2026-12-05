@@ -96,6 +96,42 @@ fn a_mark_and_a_bookmark_survive_reopening_the_project() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Импорт сохранённого анализа в открытый проект приносит и маркеры — сразу в
+/// открытую вкладку.
+#[test]
+fn imported_marks_appear_in_the_open_tab() {
+    let sample =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+    if !sample.is_file() {
+        vect_image::test_input::missing(format_args!("{}: not present", sample.display()));
+        return;
+    }
+    let dir = vect_perf::app_dir::for_tests();
+    let (project, store) = (dir.join("marks.vectre"), dir.join("store.vectre"));
+    let image = vect_project::prepare_image(&sample, None).expect("prepare");
+    let id = {
+        let p = vect_project::Project::create(&project).expect("create project");
+        p.add_prepared(&image).expect("add image")
+    };
+    {
+        let s = vect_project::samples::ensure(&store, &image).expect("store");
+        let mark = vect_project::ListingMark { rgba: [214, 84, 84, 255], label: "check".into() };
+        s.set_listing_marks(s.sample_image_id().expect("id"), &[0x1000], Some(&mark)).expect("set");
+    }
+    let mut app = open_app(&project, id);
+    // Чтения маркеров при открытии вкладки (последнее — с открытым слотом) уже
+    // в очереди писателя, раньше импорта.
+    pump_until(&mut app, "the slot opens", |app| app.slot_images.contains_key(&id));
+    let marked = app.view.known_base(id).expect("base") + 0x1000;
+    let op = crate::worker::KnowledgeOp::Import { store, project, image_id: id };
+    app.send_job(crate::worker::Job::Knowledge { op });
+    pump_until(&mut app, "the imported mark is shown", |app| {
+        app.tables.get(&id).is_some_and(|t| t.listing.marks.contains(marked))
+    });
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn restoring_keeps_what_the_user_set_meanwhile_and_takes_slots() {
     let mut state = egui_listing::ListingState::new();
