@@ -12,7 +12,7 @@
 что пакеты превращаются и как по ним ищут.
 
 > **Обновление 2026-09-24.** Обменный формат пакетов поднят до
-> **`vectre-sigpack/2`** — нормативная спецификация в `D:\vt\VECTRE-SIGPACK-V2.md`
+> **`vectre-sigpack/2`** — нормативная спецификация в `<private-corpus-root>\VECTRE-SIGPACK-V2.md`
 > (закрытые словари `target.{arch,bits,endian,os,binfmt,abi}`, нормализованные
 > типы релокаций, relations для Ghidra FID, четвёртое семейство **`bnsig`**
 > — Binary Ninja BNSG: шаблон + маска + callees). Импортёр `vsig` читает v2;

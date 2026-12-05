@@ -167,7 +167,7 @@ An isolated execution probe confirmed a separate emulator defect:
 before the existing quotient range check. It should report the existing
 divide-error outcome instead of unwinding. The probe caught the panic; its
 zero process exit is not an emulator success. Source and execution evidence:
-`D:/tmp/vectre-audit-20261011/remu-idiv-probe/src/main.rs`.
+`<scratch>/vectre-audit-20261011/remu-idiv-probe/src/main.rs`.
 No sibling source was changed during that initial inspection. The recommended separate correction was:
 checked division before remainder calculation, plus the above r64 regression
 and ordinary divide/overflow controls. Emulator-dependent gates alone cannot
@@ -352,7 +352,7 @@ the new snapshot evidence controls and /Od-/O2 runtime witnesses, sign-word and
 high-product arithmetic, and FS/GS poisoned uint64_t providers/native wrap with
 both observed counters exactly one. Runtime was 78.87 seconds; including the
 release build, xtask reported 342.7 seconds. Evidence:
-`D:/tmp/vectre-audit-20261011/final-c-reliability-native-roots.log`.
+`<scratch>/vectre-audit-20261011/final-c-reliability-native-roots.log`.
 This is the final native-environment/root-guard source; earlier 27/1 results
 above remain historical failures, not current gate status. The final full fast,
 oracle3/hostile, fmt/lint and public/private documentation checks are pending.
@@ -363,7 +363,7 @@ existing ignored measurement (288.89 seconds runtime), and hostile **1/1**
 The disk guard initially refused while debug was building above the 40 GB cap;
 after that profile released its build lock the standard idle-cache cleanup
 allowed the retry. The cap was not changed. Evidence:
-`D:/tmp/vectre-audit-20261011/final-native-oracle-hostile-retry.log`.
+`<scratch>/vectre-audit-20261011/final-native-oracle-hostile-retry.log`.
 
 Both strict clippy variants and public/private workspace docs passed on this
 final core (208.3/70.6/54.6/56.4 seconds). Fmt only found the new Piece test
@@ -374,7 +374,7 @@ and verifies clean emission after explicitly selecting native four-byte return
 and argument contracts. This is a stricter completeness test, not added wide
 ABI support. All **76 tests across 12 C-consumer targets passed** afterward.
 The affected fmt/all-target clippy recheck passed (7.1/17.7 seconds).
-Evidence: `D:/tmp/vectre-audit-20261011/final-test-contract-strict.log`.
+Evidence: `<scratch>/vectre-audit-20261011/final-test-contract-strict.log`.
 At that intermediate checkpoint the final full fast run was pending;
 the shipped/doc source has not changed since their successful strict run.
 
@@ -385,7 +385,7 @@ The final full fast workspace run passed: **2450 passed, 33 ignored**, across
 zero failed result groups; xtask returned exit 0 and reported 1452.7 seconds.
 Ignored measurements/manual-input cases remain ignored, not successful evidence.
 Both repository size and hostile-image hash guards passed in this run.
-Evidence: `D:/tmp/vectre-audit-20261011/final-fast-wide-contract.log`.
+Evidence: `<scratch>/vectre-audit-20261011/final-fast-wide-contract.log`.
 
 | Final check | Result |
 | --- | --- |

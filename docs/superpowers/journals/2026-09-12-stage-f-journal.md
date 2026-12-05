@@ -566,16 +566,16 @@ Added HTTP MCP server vectre-live with URL: http://127.0.0.1:7391/mcp to user co
 Headers: {
   "Authorization": "[REDACTED]"
 }
-File modified: C:\Users\Platon\.claude.json
+File modified: <user-profile>\.claude.json
 > claude mcp list
 Checking MCP server health…
 …
-vectre: D:\GitHub\Rust_Projects\VectRE\target\release\vectre-mcp.exe --stdio - ✓ Connected
+vectre: <vectre-checkout>\target\release\vectre-mcp.exe --stdio - ✓ Connected
 vectre-live: http://127.0.0.1:7391/mcp (HTTP) - ✓ Connected
 …
 > claude mcp remove --scope user vectre-live
 Removed MCP server vectre-live from user config
-File modified: C:\Users\Platon\.claude.json
+File modified: <user-profile>\.claude.json
 ```
 
 `claude mcp list` — 2.8 с на всё; в stderr сервера проверка здоровья видна

@@ -11,14 +11,13 @@ import sys
 import time
 
 REPO = Path(__file__).resolve().parents[3]
-# Owner-machine samples; another machine sets VECTRE_PROBE_X64 / VECTRE_PROBE_X86
-# (the same variables as ../gui-pipeline-20261008/common.py).
+# Authorized local inputs; set VECTRE_PROBE_X64 / VECTRE_PROBE_X86.
 SAMPLES = [
     (Path(os.environ.get('VECTRE_PROBE_X64',
-                         r"D:\GitHub\VsProjects\NxT-Bundle\x64\bootstrap\build\Debug\lu4.dll")),
+                         REPO/'target/private-inputs/fixture-x64.dll')).resolve(),
      [0x180009FC0, 0x18000A670, 0x180022BF0]),
     (Path(os.environ.get('VECTRE_PROBE_X86',
-                         r"D:\GitHub\VsProjects\NxT-Bundle\x32\bootstrap\build_reborn\Debug\reborn_base.dll")),
+                         REPO/'target/private-inputs/fixture-x86.dll')).resolve(),
      [0x10007400, 0x1000A890]),
 ]
 

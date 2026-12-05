@@ -16,7 +16,7 @@ Nothing in the repository's gates depends on these runners or on `openspec/`.
 
 ```powershell
 cd <repo root>
-$env:VECTRE_C_QUALITY_ARTIFACTS = 'D:\GitHub\Rust_Projects\VectRE\target\c-quality-repeat'
+$env:VECTRE_C_QUALITY_ARTIFACTS = '<vectre-checkout>\target\c-quality-repeat'
 $env:TEMP = "$env:VECTRE_C_QUALITY_ARTIFACTS\tmp"
 $env:TMP = $env:TEMP
 New-Item -ItemType Directory -Force $env:TEMP | Out-Null
@@ -89,3 +89,7 @@ frame_gate signature_gate oracle3_gate mirror_test gui_mirror_test`. Ratchets on
 shrink after review. Old GUI binary results do not certify the new build.
 On a disk-constrained host, equivalent direct Cargo gates with jobs4/release
 debug0 reduce PDB footprint; do not weaken strict inputs, guards or thresholds.
+
+The original analysis inputs are not distributed. Set the documented environment
+variables to authorized paths for that experiment. The `target/private-inputs/`
+paths are local placeholders, not fixtures provided by the project.

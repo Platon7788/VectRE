@@ -19,7 +19,7 @@
 
 
 Spec: docs/superpowers/specs/2026-09-10-vectre-architecture-design.md §4, §6.1 (read)
-Worktree: D:\GitHub\Rust_Projects\VectRE-a2 on branch `stage-a2`, forked from master @d0d0e0a
+Worktree: <vectre-checkout> on branch `stage-a2`, forked from master @d0d0e0a
 Baseline: cargo test --workspace — 45 passed, 0 failed (stage A1, already merged)
 Predecessor ledger: stage A1 completed and merged; its workspace was deleted, its rulings are in
 the A1 final message and in the git history.

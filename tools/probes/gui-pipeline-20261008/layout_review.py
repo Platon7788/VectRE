@@ -5,7 +5,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from common import ROOT,load,save
+from common import REPO,ROOT,load,save
 
 out=ROOT/'layout';out.mkdir(exist_ok=True)
 source=ROOT/'compiler/x64-180022BF0.raw.c'
@@ -17,7 +17,7 @@ assert len(extras)==2
 disp,imm=extras
 main=main.replace('struct <unnamed-tag> imm','struct printed_imm imm').replace('struct <unnamed-tag> disp','struct printed_disp disp')
 variant='#include <stdint.h>\n#include <stddef.h>\n'+f'struct printed_imm {{{imm}\n}};\nstruct printed_disp {{{disp}\n}};\nstruct printed_hde64s {{{main}\n}};\n'
-hde64_h=Path(os.environ.get('VECTRE_PROBE_HDE64_H','D:/GitHub/VsProjects/xhook/src/hde/hde64.h')).as_posix()
+hde64_h=Path(os.environ.get('VECTRE_PROBE_HDE64_H', REPO/'target/private-inputs/hde64.h')).resolve().as_posix()
 reference='#include <stddef.h>\n#include "'+hde64_h+'"\n'
 receipts=[]
 for name,code,ty in [('reference',reference,'hde64s'),('printed_names_order_only',variant,'struct printed_hde64s')]:

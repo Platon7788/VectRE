@@ -62,7 +62,7 @@ the invariants each stage protects.
   (the profiler core, `../useful-lib/prof-*`; `prof-shm` also needs
   `../xshm`). All are pulled live from their `main` branches; no
   revisions are pinned.
-- xshm 1.1 builds its C core (xipc) from `D:/GitHub/VsProjects/xhook/ipc`
+- xshm 1.1 builds its C core (xipc) from `<source-workspace>/xhook/ipc`
   (`XIPC_SOURCE_DIR`, set in `.cargo/config.toml` relative to the repo) —
   needs CMake and MSVC. For a prebuilt SDK, drop that line locally and set
   `XIPC_SDK_PREFIX` instead (exactly one of the two).

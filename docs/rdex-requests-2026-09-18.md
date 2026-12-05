@@ -40,7 +40,7 @@ Memory64List, wow64, function tables), `PeSymbolizer` (RSDS + PDB за feature).
    принял offset за size.
 
 5a. **`read_pe_exports`: таблицы экспорта вне диапазона data-directory** (найдено 2026-09-18 вечером на
-   `F:\Games\AdenLand\system-aden.land\Engine.dll`, x86, base `0x10000000`, `SizeOfImage 0x2f63000`).
+   `<private-input>`, x86, base `0x10000000`, `SizeOfImage 0x2f63000`).
    Сегодня директория передаётся в `object::ExportTable::parse(&image[start..end], directory_rva)`, и
    `AddressOfFunctions`/`AddressOfNames`/`AddressOfNameOrdinals`/строки имён резолвятся относительно
    **начала директории**: если таблица лежит раньше директории или вне её размера, `wrapping_sub`

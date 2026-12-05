@@ -2,7 +2,7 @@
 
 Шесть самостоятельных заданий: каждое можно запускать по-отдельности,
 результаты вернуть отчётом в свободной форме, но с явными числами и
-цитатами команд. Все пути — относительно `D:/GitHub/Rust_Projects/VectRE`;
+цитатами команд. Все пути — относительно `<vectre-checkout>`;
 сибблинги (`../remu64`, `../egui-custom-mods`) уже на месте на main.
 
 Общий контекст: недавно интегрирован `rdex::pointer_tables` из T6b как
@@ -159,7 +159,7 @@ UI и MCP они пока НЕ выведены. Прежде чем строи�
 **Что запустить (по-отдельности, каждый ~2-3 мин):**
 
 ```pwsh
-cd D:/GitHub/Rust_Projects/VectRE
+cd <vectre-checkout>
 cargo test -p vect-lift --test oracle_mode64 --release 2>&1 | Select-String "test result"
 cargo test -p vect-lift --test oracle_mode32 --release 2>&1 | Select-String "test result"
 cargo test -p vect-analysis --test oracle2_test --release 2>&1 | Select-String "test result"

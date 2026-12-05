@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Работать в `D:\GitHub\Rust_Projects\VectRE` на ветке `stage-cleanup`; sibling-worktree не создавать.
+- Работать в `<vectre-checkout>` на ветке `stage-cleanup`; sibling-worktree не создавать.
 - Ворота перед каждым коммитом: `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings` (кроме задач 1–3, где clippy ещё красный по определению — там гоняется только `cargo fmt --all --check` с задачи 3).
 - `../remu64` не трогать. Ничего в `corpus/` не переписывать (в том числе переводы строк).
 - Никаких `#[allow(...)]` без однострочной причины рядом. Разрешены ровно три `allow(clippy::too_many_arguments)` (задача 5, шаг 4) — это долг, не решение.

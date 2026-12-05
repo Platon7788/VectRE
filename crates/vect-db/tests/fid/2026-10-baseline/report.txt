@@ -105,9 +105,9 @@ system32: 3181 DLLs, every 1th by name, <= 32 MiB, native x64: 3145 picked
      1370   1370    457   117  3e6a90ca9351  -
   collisions: shallow with different (bytes, insns): 0; deep with different shallow: 0
 
-pairs in: D:/GitHub/Rust_Projects/VectRE/crates/vect-db/tests/fid/2026-10-pairs.tsv — 300 listed, 300 kept, 0 excluded
+pairs in: <vectre-checkout>/crates/vect-db/tests/fid/2026-10-pairs.tsv — 300 listed, 300 kept, 0 excluded
 
-== version pairs: WinSxS amd64, oldest vs newest version of one component's DLL (300 pairs, frozen list D:/GitHub/Rust_Projects/VectRE/crates/vect-db/tests/fid/2026-10-pairs.tsv, 300 of 300 listed, 0 excluded); new functions with an identical fingerprint in the old: count / bytes / insns
+== version pairs: WinSxS amd64, oldest vs newest version of one component's DLL (300 pairs, frozen list <vectre-checkout>/crates/vect-db/tests/fid/2026-10-pairs.tsv, 300 of 300 listed, 0 excluded); new functions with an identical fingerprint in the old: count / bytes / insns
   aadauthhelper.dll 10.0.26100.1591 -> 10.0.26100.7920           1410 ->   1454  shallow   91.0%   80.4%   80.8%  deep   82.9%   66.0%   66.6%
   aboutsettingshandlers.dll 10.0.26100.1301 -> 10.0.26100.7920   1592 ->   2725  shallow   54.7%   33.6%   34.8%  deep   48.3%   27.8%   29.1%
   acpbackgroundmanagerpolicy.dll 10.0.26100.1150 -> 10.0.26100.7705    831 ->    941  shallow   86.7%   86.9%   86.2%  deep   83.4%   79.8%   79.6%

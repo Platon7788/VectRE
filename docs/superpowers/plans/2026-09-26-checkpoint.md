@@ -2940,7 +2940,7 @@ CS.
    экспорта; `Engine.dll.i64` владельца — та же дата и размер; экспорт
    байт в байт как ручной), корпус (`traps-x86-Od`, `traps-x64-Od`),
    `powrprof.dll` с PDB Microsoft из локального кэша.
-5. Чистота: копии баз IDA и экспорты удалены (`D:\tmp\vectre-lst3`);
+5. Чистота: копии баз IDA и экспорты удалены (`<scratch>\vectre-lst3`);
    `target/lst3`, `target/lst3x` (release для замеров) удалены, `target/debug`
    после проверки — `cargo clean --profile dev` (было 63 ГБ, осталось 4,7 ГБ
    чужого `release`). Смок-прогон `idat` в начале батча (ещё с пользовательским
@@ -3052,7 +3052,7 @@ warn/error; данные — `Job::Diagnostics` → `Msg::Diagnostics`. MCP: у
 5. Чистота: экспорты IDA и копии баз удалены (`target/tmp/ida-*`),
    `target/lst4` удалён, временный пример `vect-db/examples` удалён.
 6. `../remu64` за батч не сдвигался (`90f6d214`, FACTS 18). Замечено: на
-   машине работает чужой `D:\tmp\vectre-inv1\bin\vect-ui.exe` (запущен
+   машине работает чужой `<scratch>\vectre-inv1\bin\vect-ui.exe` (запущен
    2026-10-05 07:23, ~52 ГБ рабочего набора) — не трогал; из-за него раз
    кончился файл подкачки (os error 1455) при сборке.
 
@@ -3240,7 +3240,7 @@ Job Object, хлебные крошки, правдоподобие област
    `--document-private-items` — PASS.
 4. Замеры: `call_budgets` (корпус + 3145 DLL + Engine.dll + L2.exe),
    `stack_probe`, FID-2, `vectre warm` и `gui_hostile` на L2Reborn (копия в
-   `D:\tmp\mem1a`, удалена), сторож памяти процесса (убить свой процесс
+   `<scratch>\mem1a`, удалена), сторож памяти процесса (убить свой процесс
    выше 16 ГБ) — не сработал ни разу. GUI владельца (`vect-ui.exe`) не
    запускался.
 5. `../remu64` за батч не сдвигался (`90f6d214`, FACTS 18).
@@ -3438,7 +3438,7 @@ regions to change»). CLI: `vectre regions [--project]`, решения прое
    16 ГБ) не сработал ни разу. GUI владельца (`vect-ui.exe`) не запускался.
 4. `../remu64` за батч: `90f6d214` → `69239e55` (только документация rdex), FACTS 18.
 5. По ходу: D: заполнился до 0 байт (чужие сборки + `target/debug` 41 ГБ) —
-   удалён `target/debug`; `target/mem1b` и `D:\tmp\mem1b` удалены в конце.
+   удалён `target/debug`; `target/mem1b` и `<scratch>\mem1b` удалены в конце.
 
 
 ## MEM-2 — память и задержка под агентами, одна модель бюджета (сделано 2026-10-06, ветка `stage-mem-2`, не влита)
@@ -3946,7 +3946,7 @@ Done-функций с неопределённым чтением: reborn 115 (
 корпус MSVC 984; пар 282 / 111 / 1 899, без диагностик все.
 
 **Ресурсы.** Все `TMP`/`TEMP` и временные файлы компиляторов — на D:;
-release в `target/verify1` и `D:\tmp\verify1` удалены в конце пачки.
+release в `target/verify1` и `<scratch>\verify1` удалены в конце пачки.
 
 ## CS-0 — честность напечатанного C (сделано 2026-10-09, ветка `stage-cs-0`, не влита)
 
@@ -4004,7 +4004,7 @@ memory, hostile, mirror, gui_mirror — PASS; structure — PASS после дв
 восемь отказов `Packuswb` по адресам. `cargo xtask check` одним прогоном на `8c4b8ac8` — PASS (все 11 шагов).
 
 **Ресурсы.** `TMP`/`TEMP`, release-сборки, популяции, матрица и копии образцов владельца — в
-`E:/tmp/cs0`, удалено в конце пачки; отладочный `target/` очищен (`cargo clean`, 44 ГиБ) перед
+`<scratch>/cs0`, удалено в конце пачки; отладочный `target/` очищен (`cargo clean`, 44 ГиБ) перед
 полным `cargo xtask check`.
 
 ## DBG-1 — ключ PDB читает rdex (сделано 2026-10-09, ветка `stage-dbg-1`, не влита)
@@ -4023,7 +4023,7 @@ Ambiguous(n) }`, `pdb_basename`; `PdbInfo` — тип rdex, реэкспорт.
 
 **Сверка до/после** (проба `pdb_lookup_probe`, временная, не в дереве):
 `corpus/build` (рекурсивно), `C:/Windows/System32`, `SysWOW64`,
-`System32/drivers`, `D:/Dll_DUMP` (рекурсивно) — 11 748 файлов, из них
+`System32/drivers`, `<private-input>` (рекурсивно) — 11 748 файлов, из них
 7 005 открываются как PE (остальное — `.bin` регионов дампов и .NET).
 GUID / age / путь и найденный рядом PDB (sha256, accepted) совпали у всех,
 кроме пяти строк, и все пять — в пользу байтов, ни одного потерянного ключа:
@@ -4031,7 +4031,7 @@ GUID / age / путь и найденный рядом PDB (sha256, accepted) с
 | Образ | До | После | Байты |
 |---|---|---|---|
 | `SysWOW64/crtdll.dll` | ошибка «invalid CodeView payload location» | ключа нет | единственная запись — CodeView `NB10`, `AddressOfRawData = 0` (только в файле): ключа `RSDS` нет |
-| `ntdll.dll`, выгруженный из памяти L2 (4 папки `D:/Dll_DUMP`) | ключа нет (молча) | `PE0241` | на месте каталога — UTF-16 текст (`ation Layer Legacy…`), записи с типом 6357068 и размером 0x650079: каталог мусорный, отказ честнее |
+| `ntdll.dll`, выгруженный из памяти L2 (4 папки `<private-input>`) | ключа нет (молча) | `PE0241` | на месте каталога — UTF-16 текст (`ation Layer Legacy…`), записи с типом 6357068 и размером 0x650079: каталог мусорный, отказ честнее |
 
 PDB рядом с образом (корпус): 84 из 84 accepted до и после. Дверь по памяти
 (новое — у дампа раньше ключа не было): 209 модулей двух дампов L2Reborn
@@ -4075,7 +4075,7 @@ ended while computing: vectre ssa notepad.exe» (прогон 703 с под на
 `cargo xtask check` одним прогоном на `7bfd8d00` (код `d84b97e9`) — PASS, все 11 шагов
 (fmt, clippy, clippy-shipped, doc, doc-private, tests, tests-db, tests-lift, tests-mcp, tests-cli, deny).
 
-**Ресурсы.** `TMP`/`TEMP` — `target/tmp`; проба и выводы — `E:/tmp/dbg1`,
+**Ресурсы.** `TMP`/`TEMP` — `target/tmp`; проба и выводы — `<scratch>/dbg1`,
 удалено в конце пачки.
 
 ## APPDIR-1 — каталог приложения одним правилом (сделано 2026-10-10, ветка `stage-appdir-1`, не влита)
@@ -4131,7 +4131,7 @@ tests-cli, deny); первый прогон поймал `every_test_target_is_i
 `%LOCALAPPDATA%\VectRE` владельца — только чтение (`crumbs` пуст, изменён в
 01:19, до ветки).
 
-**Ресурсы.** `TMP`/`TEMP` — `target/tmp`; скретч — `E:/tmp/appdir1`, удалён
+**Ресурсы.** `TMP`/`TEMP` — `target/tmp`; скретч — `<scratch>/appdir1`, удалён
 в конце пачки.
 
 ## TGT-1 — размер `target` (сделано 2026-10-10, ветка `stage-tgt-1`, не влита)
@@ -4197,7 +4197,7 @@ doctests, deny). `cargo xtask gates` — 17/18 PASS; `mirror_test` FAIL до з�
 `cargo test -p xtask` — 81 PASS (ограды: покрытие таргетов, уникальность имён
 ворот/замеров, `--workspace` у шагов; страж: вторая ступень и отказ).
 
-**Ресурсы.** `TMP`/`TEMP` — `target/tmp`; скретч — `E:/tmp/tgt1`, удалён в конце.
+**Ресурсы.** `TMP`/`TEMP` — `target/tmp`; скретч — `<scratch>/tgt1`, удалён в конце.
 
 ## SCR-1 — хранилище образца, схема 5, F10 (2026-10-10)
 
@@ -4297,9 +4297,8 @@ doctests, deny). `cargo xtask gates` — 17/18 PASS; `mirror_test` FAIL до з�
    Отвергнуто: `vect-project` зависит от `vect-analysis` (тяжёлый граф ради
    константы); слить с `facts` (сверка только у GUI).
 
-**Миграция на копиях.** Настоящих `.vectre` на D:/E: — 4 (`D:\VectRE-Projects`:
-AdenLand-bin 168 образов, AdenLand-exe 44, Reborn-bin-Essence 168, Reborn-exe
-42; прочие найденные — пустые файлы-остатки тестов). Копии в `E:\tmp\scr1` →
+**Миграция на копиях.** Проверены четыре рабочих проекта `.vectre`;
+остальные найденные файлы были пустыми остатками тестов. Копии в `<scratch>\scr1` →
 `migrate_copies` (`--ignored`): 4/4 схема 4 → 5, образы/имена/комментарии/
 seed'ы/области до = после, 0 отказов; оригиналы не тронуты (mtime прежние).
 Имён и комментариев в проектах владельца нет; сохранённые индексы функций
@@ -4312,8 +4311,8 @@ projectless; «Сделать функцией», решения об облас
 `vectre`. Строка «Поиск: эпохи курсора после закрытия/перезапуска, Unicode»
 очереди — в §8 дизайна её нет, не делалась.
 
-**Как перенести на D:** Настройки → «Каталог артефактов» = `D:\VectRE\artifacts`
-(или строка `artifacts_dir = D:\VectRE\artifacts` в
+**Как перенести на D:** Настройки → «Каталог артефактов» = `<vectre-install>\artifacts`
+(или строка `artifacts_dir = <vectre-install>\artifacts` в
 `%LOCALAPPDATA%\VectRE\locations.txt`); `vectre-mcp --check` покажет путь.
 Сам `locations.txt` остаётся на C: (одна строка).
 
@@ -4332,7 +4331,7 @@ mirror_test gui_mirror_test` (на `0e68668c`, один прогон) — 6/6 PA
 с тех пор модульные тесты хранилищ и `locations.txt` не получают.
 
 **Ресурсы.** `TMP`/`TEMP` — `target/tmp`; скретч и копии проектов —
-`E:\tmp\scr1`, удалён в конце.
+`<scratch>\scr1`, удалён в конце.
 
 ## PROF-1 — профайлер на организации egui-prof (сделано 2026-10-10, ветка `stage-prof-1`, не влита)
 
@@ -4394,7 +4393,7 @@ PASS (1287 с). Перед прогоном страж размера отказ
 — PASS (5 тестов, 1417 с со сборкой release).
 
 **Ресурсы.** `CARGO_BUILD_JOBS=4`, `TMP`/`TEMP` — `target/tmp`, скретч
-`E:/tmp/prof1` (удалён). Диск C: — 0 байт свободно на всём протяжении
+`<scratch>/prof1` (удалён). Диск C: — 0 байт свободно на всём протяжении
 (Bash-инструмент сессии не мог писать вывод; работа шла через PowerShell).
 FACTS — 20.
 
@@ -4478,7 +4477,7 @@ FAIL не по коду: сторож диска (`target` 41,3 ГБ > 40) уд�
 «До» не снимали (решение владельца).
 
 **Ресурсы.** `CARGO_BUILD_JOBS=6`, `TMP`/`TEMP` — `target/tmp`, скретч
-`E:/tmp/ui1` (удалён). FACTS — 20.
+`<scratch>/ui1` (удалён). FACTS — 20.
 
 ## UI-2 — сплиттеры, «Окна ▾», «Типы», подпись баннера (сделано 2026-10-11, ветка `stage-ui-2`, не влита)
 
@@ -4558,7 +4557,7 @@ PASS, 5 тестов. Снимки: `target/shots/ui-2/{main,splitter-hover,spli
 «До» не снимали (решение владельца).
 
 **Ресурсы.** `CARGO_BUILD_JOBS=6`, `TMP`/`TEMP` — `target/tmp`, скретч
-`E:/tmp/ui2` (удалён). FACTS — 20 (у rdex в рабочем дереве агента — 21, в
+`<scratch>/ui2` (удалён). FACTS — 20 (у rdex в рабочем дереве агента — 21, в
 `main` — 20).
 
 ## UI-3 — UIB-1: ни один отказ компонента не молчит (сделано 2026-10-11, ветка `stage-ui-3`, не влита)
@@ -4628,7 +4627,7 @@ debug_dir_test` на 21 — 2 FAIL (поведение `pe_debug` R30.2) — п�
 «До» не снимали.
 
 **Ресурсы.** `CARGO_BUILD_JOBS=6`, `TMP`/`TEMP` — `target/tmp`, скретч
-`E:/tmp/ui3` (удалён). `VECTRE-FEEDBACK.md` egui-custom-mods — дописан
+`<scratch>/ui3` (удалён). `VECTRE-FEEDBACK.md` egui-custom-mods — дописан
 раздел «UI-3» (5 просьб).
 
 ## F21 — FACTS 21: карта данных модуля (K3), R30.2 (сделано 2026-10-11, ветка `stage-f21`, не влита)
@@ -4734,7 +4733,7 @@ file`); модальных окон нет.
 UI-TB.
 
 **Ресурсы.** `CARGO_BUILD_JOBS=6`, `TMP`/`TEMP` — `target/tmp`, скретч
-`E:/tmp/f21` (удалён). Страж диска остановил `measure`/`gates` (target
+`<scratch>/f21` (удалён). Страж диска остановил `measure`/`gates` (target
 56 ГБ) → `cargo clean` без живых cargo, повтор.
 
 **Проверки.** По ходу: `cargo test -p vect-image` (debug_dir 11/11),
@@ -4825,7 +4824,7 @@ strings-copy-truncated,diagnostics,conflicts,sessions,debug,debug-threads}.png`.
 подкладывает `app/shots_ui4.rs` (фича `test-harness`). «До» не снимали.
 
 **Ресурсы.** `CARGO_BUILD_JOBS=6`, `TMP`/`TEMP` — `target/tmp`, скретч
-`E:/tmp/ui4` (удалён). `VECTRE-FEEDBACK.md` egui-custom-mods — раздел
+`<scratch>/ui4` (удалён). `VECTRE-FEEDBACK.md` egui-custom-mods — раздел
 «UI-4» (5 просьб).
 
 ## UI-5 — UIB-7: окно «Кучи» (сделано 2026-10-11, ветка `stage-ui-5`, не влита)
@@ -4862,7 +4861,7 @@ UI-4); ниже — блок (состояние, размер, польз. ди
 (куча, строка, прокрутка; фильтр, который его прятал, сброшен). Hex —
 пункт меню; листинг — Ctrl+Shift+W по курсору.
 
-**Замер** (`heaps_window_measure`, release, `D:\Dll_DUMP\L2Reborn\L2.bin_2268_state.dmp`,
+**Замер** (`heaps_window_measure`, release, `<private-input>`,
 1,6 ГБ, только чтение): открытие 650 мс; 18 куч, 201 148 блоков (самая
 большая куча — 197 880), отказов 3 (PE0145 ×2, мир 32 бит), занято
 343,1 МБ, свободно 13,3 МБ. Обход: прямой `walk_dump_heaps` на свежем
@@ -4902,7 +4901,7 @@ clippy-shipped, doc, doctests, deny — PASS; doc-private — FAIL (ссылки
 (tests 1 202 с).
 
 **Ресурсы.** `CARGO_BUILD_JOBS=6`, `TMP`/`TEMP` — `target/tmp`, скретч
-`E:/tmp/ui5` (удалён). `target` дорос до 62 ГБ (чужая `cargo build
+`<scratch>/ui5` (удалён). `target` дорос до 62 ГБ (чужая `cargo build
 --release` шла в тот же `target`) — `cargo clean` после её конца (66,5 ГиБ);
 снимки прежних пачек в `target/shots` ушли с ним (переснять `cargo xtask
 shots --batch …`). `../remu64` — 99ff51ef, FACTS 21 всю пачку. Просьбы:
@@ -4974,7 +4973,7 @@ heaps-census-tip`, RTX 3060 DX12): `target/shots/ui-6/*.png`. Найдено
 **Проверки.** `cargo xtask check` (8 шагов: fmt, clippy, clippy-shipped, doc, doc-private, tests, doctests, deny) — PASS с первого прогона (tests: 2 396 тестов в 223 целях, 0 отказов). `cargo xtask gates gui_mirror_test` (release) — PASS, 5 тестов, 1 254 с.
 
 **Ресурсы.** `CARGO_BUILD_JOBS=6`, `TMP`/`TEMP` — `target/tmp`, скретч
-`E:/tmp/ui6` (удалён). `target` дорос до 48 ГБ — `cargo clean` в конце (чужих сборок в этом `target` не было; снимки `target/shots/ui-6` вынесены и возвращены). `../remu64` — FACTS 21 всю
+`<scratch>/ui6` (удалён). `target` дорос до 48 ГБ — `cargo clean` в конце (чужих сборок в этом `target` не было; снимки `target/shots/ui-6` вынесены и возвращены). `../remu64` — FACTS 21 всю
 пачку. Просьбы egui-custom-mods — раздел «UI-6» (6).
 
 ## UI-7 — UIA-2: геометрия окон между запусками (сделано 2026-10-12, ветка `stage-uia-2`, не влита)
@@ -5046,7 +5045,7 @@ gui_mirror_test` (release) — PASS, 5 тестов, 762 с. Параллель�
 `expect` → `conflict`.
 
 **Воспроизведение на копии** (`target/tmp/fix-rn/OrionTown.vectre` + дамп
-`D:\Dll_DUMP\OrionTown\L2.exe_dump_11-10-2026_15_41_45\Engine.dll`, образ 46,
+`<private-input>`, образ 46,
 база `0x78DE0000`, GUI-хост в харнессе): `function 0x79317224` → «1 blocks,
 sub_79317224»; `rename` → «0x79317224 is not a function in …». Причина 1:
 `function` строит CFG от любого адреса кода, `rename` (`check_target`,
@@ -5109,11 +5108,11 @@ drawn_rect) и `886a438` (слоты закладок — умолчание к�
 
 ## APPDIR — где лежат файлы (сделано 2026-10-12, ветка `stage-appdir`, не влита)
 
-**Жалоба.** Владелец запускает `D:\Новая папка\vect-ui.exe`: `VectRE.app` и
+**Жалоба.** Владелец запускает `<local-install>`: `VectRE.app` и
 `VectRE.samples.json` рядом с exe, а `locations.txt` (`artifacts_dir =
-D:\VectRE-scratch`, его записал `adopt_shared_locations` SCR-1) и `crumbs\` —
+<scratch>`, его записал `adopt_shared_locations` SCR-1) и `crumbs\` —
 в `%LOCALAPPDATA%\VectRE` на C:. Где лежит анализ образцов без проекта —
-непонятно (`D:\VectRE-scratch\samples` пуст, пока нет правок).
+непонятно (`<scratch>\samples` пуст, пока нет правок).
 
 **Причина — два правила.** `settings::store::path()` (за ним
 `FreeRegistry::default_path`, `logs::default_logs_dir`, у `vectre-mcp` —
@@ -5169,5 +5168,5 @@ gui_mirror_test mirror_test` — PASS (mirror 11 + 1 игнор., 789 с;
 gui_mirror 5, 562 с). Снимки `cargo xtask shots settings settings-places`:
 `target\shots\stage-appdir\settings.png`, `settings-places.png`.
 `target` перед прогоном 52 ГБ (выше предела) — `cargo clean` (VectRE не
-собирался никем; два `cargo` — чужой проект `D:\wa3a`); после — 34 ГБ.
+собирался никем; два `cargo` — чужой проект `<private-input>`); после — 34 ГБ.
 

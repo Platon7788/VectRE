@@ -1012,7 +1012,7 @@ FACTS 20; `vect_image::codeview` удалён. Ключ PDB PE-файла —
 `read_pe_debug_directory_from_memory_typed`; отказ — строкой диагностики
 образа `debug directory[ of <модуль> at <база>]: PE02xx: …` (через
 `PeDebugError::to_refusal`, без выбора по коду). Сверка до/после на
-корпусе, System32, SysWOW64, drivers и модулях дампов `D:/Dll_DUMP`
+корпусе, System32, SysWOW64, drivers и модулях дампов `<private-input>`
 (7 005 PE): ключи и найденные PDB совпали везде, расхождения — только в
 пользу байтов (`crtdll.dll` SysWOW64: CodeView `NB10` вне образа — у нас
 был текст «invalid location», у rdex «записи RSDS нет»; `ntdll.dll`,
@@ -1174,7 +1174,7 @@ read_uncaptured, diagnostics }`. Все типы `#[non_exhaustive]`, остан
 
 **R36.2. Стоимость обхода — уточнить замер (вопрос).** Модульная дока
 `dump_heap` (и наш `vect_image::heaps`) называет 7–25 мс на дампах 1,3 ГБ.
-Замер UI-5 на `D:\Dll_DUMP\L2Reborn\L2.bin_2268_state.dmp` (1,6 ГБ, 18
+Замер UI-5 на `<private-input>` (1,6 ГБ, 18
 куч, 201 148 блоков), release: прямой `walk_dump_heaps` на свежем
 `MinidumpLoader` — **2,03 с** (страницы файла не в кэше ОС, машину делила
 чужая сборка); тот же обход заданием пула VectRE после открытия образа —
@@ -1192,9 +1192,9 @@ read_uncaptured, diagnostics }`. Все типы `#[non_exhaustive]`, остан
 VectRE открывает папку дампера (`<процесс>_dump_<дата>/`: `dump_manifest.json`,
 `regions_manifest.json`, модули — PE в раскладке памяти,
 `region_<BASE16>_<SIZE8>_<PROT>.bin`) одним образом — тем же `Image` дампа,
-что минидамп. Пример владельца: `D:\Dll_DUMP\AdenLand\L2.bin_dump_11-10-2026_19_41_25`
+что минидамп. Пример владельца: `<private-input>`
 (32-битный WOW64, 1,2 ГБ, 154 модуля, 3930 регионов). Паспорт формата v2,
-который мы попросили у дампера: `D:\Dll_DUMP\For-vex0r-dump-passport.md`.
+который мы попросили у дампера: `<private-input>`.
 
 Что у нас сейчас (шов, `crates/vect-image/src/snapshot/`): манифесты v1/v2
 читает VectRE (serde), заголовки модулей — rdex (`PeInspect`,

@@ -13,21 +13,22 @@ Two reader workers maximum; lift and SSA censuses run sequentially.
 
 Use a **fresh, dedicated output directory**. `capture.py` refuses resume if
 input/PDB, release, source or HEAD identity changed. Keep the previous receipts.
-Defaults identify the exact reborn/lu4 paths used in the report. The specialized
-helper/layout/chain witnesses include case addresses specific to these images;
-do not reuse their addresses or expected source semantics on other DLLs.
+The specialized helper/layout/chain witnesses include case addresses specific
+to the original inputs; do not reuse their addresses or expected source
+semantics on other DLLs.
 
-The defaults are the owner's machine (`D:\GitHub\VsProjects\…`); on another
-machine set `VECTRE_PROBE_X86`, `VECTRE_PROBE_X64` and, for `layout_review.py`,
+Set `VECTRE_PROBE_X86`, `VECTRE_PROBE_X64` and, for `layout_review.py`,
 `VECTRE_PROBE_HDE64_H` (xhook `hde64.h`). `VECTRE_PROBE_REPO` defaults to the
 repository that contains this folder. The input DLLs, PDBs and header are not
 in the repository, and no repository gate depends on these runners.
 
 ```powershell
-cd D:\GitHub\Rust_Projects\VectRE\tools\probes\gui-pipeline-20261008
-$env:VECTRE_PROBE_OUT = 'D:\GitHub\Rust_Projects\VectRE\target\probe-repeat-20261008'
-$env:VECTRE_PROBE_REPO = 'D:\GitHub\Rust_Projects\VectRE'
-# Optional: VECTRE_PROBE_URL, VECTRE_PROBE_X86, VECTRE_PROBE_X64.
+# Start at the checkout root; set the sample paths above before running.
+$repo = (Get-Location).Path
+$env:VECTRE_PROBE_REPO = $repo
+$env:VECTRE_PROBE_OUT = Join-Path $repo 'target/probe-repeat-20261008'
+Set-Location (Join-Path $repo 'tools/probes/gui-pipeline-20261008')
+# Optional: VECTRE_PROBE_URL.
 python capture.py
 python pdb_truth.py
 python graph_review.py
@@ -65,3 +66,7 @@ diagnostic variant; raw broken C is retained. `SameError` is never a semantic pa
 Raw data/large compiler outputs are local ignored artifacts in the original run.
 This directory keeps the reproduction harness in Git-visible files so another
 agent can rerun it and review the findings without depending on those artifacts.
+
+The original analysis inputs are not distributed. Set the documented environment
+variables to authorized paths for that experiment. The `target/private-inputs/`
+paths are local placeholders, not fixtures provided by the project.

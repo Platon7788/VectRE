@@ -38,8 +38,8 @@ protocol 2025-06-18. Обе вкладки ready: 828 функций x86 и 800 
 
 | Вход | Путь / SHA-256 |
 |---|---|
-| x86 DLL | `D:\GitHub\VsProjects\NxT-Bundle\x32\bootstrap\build_reborn\Debug\reborn_base.dll` / `732cd16d9197746dc0a7f37e4bb79bbd33a60a522d675be8898e260893590fbe` |
-| x64 DLL | `D:\GitHub\VsProjects\NxT-Bundle\x64\bootstrap\build\Debug\lu4.dll` / `cd64bac4949303f4289bc58086ef9bb2588156e0e0bac5dca0b65b507efdd0d8` |
+| x86 DLL | `<source-workspace>\NxT-Bundle\x32\bootstrap\build_reborn\Debug\reborn_base.dll` / `732cd16d9197746dc0a7f37e4bb79bbd33a60a522d675be8898e260893590fbe` |
+| x64 DLL | `<source-workspace>\NxT-Bundle\x64\bootstrap\build\Debug\lu4.dll` / `cd64bac4949303f4289bc58086ef9bb2588156e0e0bac5dca0b65b507efdd0d8` |
 | vect-ui.exe | `9e233d8780aee05253e978c2c15b59e5c078a2f9a6994f9bcce8e5ea170693ba` |
 | vectre.exe | `b66bc902a0dcffe12945293ae3a2365401f3ac1598ea8a90c5355ba9300de17e` |
 | vectre-mcp.exe | `94b8b7da549f8ef8bab67d89f4a7d892e8a65ab3b681054c9b2ecd612f28d8a7` |

@@ -505,7 +505,7 @@ EOF
 - [ ] **Step 1: Воспроизвести**
 
 Собрать debug (`cargo build -p vect-ui`), запустить с `corpus/build/lua-x64-O2.exe`, затем с
-`C:\Users\Platon\Desktop\Clmods\clmods.dll`; окно 900 / 1400 / 1920 px (менять через
+`<user-profile>\Desktop\Clmods\clmods.dll`; окно 900 / 1400 / 1920 px (менять через
 `ViewportCommand::InnerSize` или руками); снимки — `scratchpad/shot_window.ps1`. Найти линии,
 которые пересекают границы своего ряда/панели. Записать в журнал: какой painter, какой rect.
 
@@ -648,7 +648,7 @@ EOF
 ### Task A7: `egui-vtable` подключён как живой path-dep; `table_theme()` из `vect-theme`
 
 **Состояние на 2026-09-19 00:20 (владелец: «egui-vtable уже готовый, очень качественный — замени наши
-„Функции“ и „Сегменты“ на новый модуль»):** крейт существует в `D:/GitHub/Rust_Projects/egui-custom-mods/egui-vtable`
+„Функции“ и „Сегменты“ на новый модуль»):** крейт существует в `<source-workspace>/egui-custom-mods/egui-vtable`
 (workspace: `egui-mods-core`, `egui-vtable`, `egui-vtree`, `egui-modal`, `egui-tabs`; `egui = "0.36"` — сливается с нашим
 `=0.36.2`; edition 2024, rust 1.98, `unsafe_code = "forbid"`). `cargo test -p egui-vtable --lib --tests` — 6 + 8 зелёных
 (проверено контроллером 00:19); пример `vtable-demo` у них не компилируется — не наша забота, cargo примеры зависимостей
@@ -698,7 +698,7 @@ TableEvents { clicked, double_clicked, activated /*Enter*/, context: Option<(usi
 
 #### egui-custom-mods — дорожная карта портирования (решение владельца 2026-09-18)
 
-Источник идей — `D:/GitHub/Rust_Projects/Dear-imgui-custom-mod/crate/src` (Dear ImGui). Портируются
+Источник идей — `<source-workspace>/Dear-imgui-custom-mod/crate/src` (Dear ImGui). Портируются
 модель и дизайн, не код (DrawList ↔ `Painter`, ListClipper ↔ видимый диапазон по единому шагу):
 
 | Порядок | Ваш модуль | Крейт `egui-custom-mods` | Потребитель VectRE | Заимствовать |
@@ -785,7 +785,7 @@ TableEvents { clicked, double_clicked, activated /*Enter*/, context: Option<(usi
 Добавлено 2026-09-19 00:50 (владелец: «в egui-custom-mods теперь есть `egui-window` — качественное окно для
 встраивания: иконки, опционально изменяемое по размеру, сворачивание; изучи и интегрируй»).
 
-**Крейт:** `D:/GitHub/Rust_Projects/egui-custom-mods/egui-window` (lib-тесты 6 зелёных, проверено контроллером 00:48;
+**Крейт:** `<source-workspace>/egui-custom-mods/egui-window` (lib-тесты 6 зелёных, проверено контроллером 00:48;
 README — `egui-window/README.md`, исходник — `src/lib.rs`, 779 строк; **не редактировать**). API:
 ```rust
 WindowPanel::new(id_salt).title(&str).icon(&str).title_font(FontId).open(&mut bool).draggable(bool).resizable(bool)
@@ -874,7 +874,7 @@ WindowPanel::new(id_salt).title(&str).icon(&str).title_font(FontId).open(&mut bo
 перечитать `egui-modal/src/lib.rs` (554 строки) и `examples/demo.rs`.
 
 `crates/vect-ui/src/modal.rs::show` + `paint_backdrop` + `paint_modal_title` → `egui_modal::Modal` из
-`D:/GitHub/Rust_Projects/egui-custom-mods/egui-modal` (API: `Modal::new(id).open(&mut bool).title(..).icon(ModalIcon)
+`<source-workspace>/egui-custom-mods/egui-modal` (API: `Modal::new(id).open(&mut bool).title(..).icon(ModalIcon)
 .width(..).max_width(..).close_on_backdrop(bool).show(ctx, |ui, mediator| ..)`; кнопки через `ModalMediator::button(..)
 .primary()/.cancel()/.plain()`; `ModalOutcome`). Читать `egui-modal/src/lib.rs` перед кодом; крейт не редактировать.
 После задачи `modal.rs` удалён целиком, `egui::Window::new` в `vect-ui` не встречается. Тесты и визуальная проверка — по
@@ -889,7 +889,7 @@ WindowPanel::new(id_salt).title(&str).icon(&str).title_font(FontId).open(&mut bo
 Экспорты остаются плоской таблицей на `egui-vtable` (иерархии нет); Типы — пока таблица (дерево «структура → поля» —
 когда появится модель полей).
 
-**Крейт:** `D:/GitHub/Rust_Projects/egui-custom-mods/egui-vtree` (≈1 700 строк; `arena.rs`: `TreeNode` trait, `TreeArena<T>`
+**Крейт:** `<source-workspace>/egui-custom-mods/egui-vtree` (≈1 700 строк; `arena.rs`: `TreeNode` trait, `TreeArena<T>`
 с `add_root/add_child/remove/toggle_expand/set_expanded/version`, `NodeId`; `state.rs`: `TreeState` — `select/scroll_to/
 toggle_selection/selected/is_selected/clear_selection`, колонки, инлайн-правка; `widget.rs`: `TreeEvents`). API перечитать из
 исходников и `examples/`; крейт не редактировать.
@@ -907,7 +907,7 @@ toggle_selection/selected/is_selected/clear_selection`, колонки, инла
 
 Владелец 2026-09-19 02:45: «теперь можем заменить нашу реализацию таб-контрола на `egui-tabs`».
 
-**Крейт:** `D:/GitHub/Rust_Projects/egui-custom-mods/egui-tabs` (≈1 150 строк; `types.rs`: `TabItem` trait, `TabStatus`, `Badge::
+**Крейт:** `<source-workspace>/egui-custom-mods/egui-tabs` (≈1 150 строк; `types.rs`: `TabItem` trait, `TabStatus`, `Badge::
 count/label`, `CloseGlyph`, `TabAction`, `TabControlConfig`; `widget.rs`: `TabControl<T: TabItem>::new/with_config/add/remove/
 set_active/active/iter/get/get_mut/render(ui) -> Option<TabAction>`; `theme.rs`: `TabTheme`). Перечитать из исходников.
 
@@ -1575,7 +1575,7 @@ EOF
 
 # Часть L — листинг на `egui-listing` (крейт владельца; «скоро будет доработан», 2026-09-19)
 
-Крейт `D:/GitHub/Rust_Projects/egui-custom-mods/egui-listing` (≈5 600 строк: `source.rs`, `types.rs`, `builder.rs`,
+Крейт `<source-workspace>/egui-custom-mods/egui-listing` (≈5 600 строк: `source.rs`, `types.rs`, `builder.rs`,
 `widget.rs`, `arrows.rs`, `xref.rs`, `history.rs`, `bookmarks.rs`, `keymap.rs`, `popups.rs`, `edit.rs`, `clipboard.rs`,
 `theme.rs`) задаёт контракт, который наш листинг должен реализовать:
 ```rust
@@ -1608,7 +1608,7 @@ B7 (стрелки), B8 (курсор/выделение/копирование/
 ### Task L1a: Токены из декодера; `ListingDoc` с глобальным индексом строк; `ListingSource` над ним
 
 Владелец 2026-09-19 02:45: «`egui-listing` полностью готов и актуализирован — обязательно ознакомься и правильно
-интегрируй». Крейт: `D:/GitHub/Rust_Projects/egui-custom-mods/egui-listing` (≈6 800 строк; `README.md` — обязательное чтение;
+интегрируй». Крейт: `<source-workspace>/egui-custom-mods/egui-listing` (≈6 800 строк; `README.md` — обязательное чтение;
 `src/source.rs` — `ListingSource`; `builder.rs` — `LineBuilder::{kind,address,segment,bytes,block_start,mnemonic,register,
 immediate,address_ref,symbol_ref,label_ref,string_ref,punct,keyword,plain,label,block_label,comment,token,line_mut}`;
 `types.rs` — `Line`, `LineKind`, `Token`, `TokenClass`, `SymbolId(u64)`, `LinkTarget`, `JumpArrow`, `ArrowKind`, `Xref`,

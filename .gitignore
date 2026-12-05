@@ -62,3 +62,25 @@ workspace_test_output.txt
 # Python bytecode of the probe runners in tools/ — not a deliverable.
 __pycache__/
 *.pyc
+
+# Private machine and assistant state; use only reviewed example configs.
+/.agents/
+/.codex/
+/.mcp.json.*
+/.env
+/.env.*
+!/.env.example
+/AGENTS.local.md
+/CLAUDE.local.md
+/AGENTS.md.bak*
+/CLAUDE.md.bak*
+/local-notes/
+/IDA.png
+
+# Raw local captures and generated signature data are not public fixtures.
+*.mdmp
+*.etl
+*.vsig
+
+# Old machine captures are private. Public demo screenshots go through review.
+/corpus/packed/*.png

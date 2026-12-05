@@ -92,7 +92,7 @@ GUI»: какой хост перед агентом (`vectre-gui` / `vectre-mcp
 приложения (`VECTRE_APP_DIR`, папка программы или `%LOCALAPPDATA%\VectRE` —
 [files.md](files.md)) или `default`. Каталог
 один у GUI, `vectre-mcp` и `vectre`: поле «Каталог артефактов» в Настройках GUI
-пишет тот же файл (`artifacts_dir = D:\VectRE\artifacts`).
+пишет тот же файл (`artifacts_dir = <vectre-install>\artifacts`).
 `analysis_cache` (CAS-1, только у `vectre-mcp`) — корень кэша производного
 анализа (`<каталог артефактов>\cache`) и `state`: `on` или `low space` (на
 томе меньше 2 ГБ — кэш не пишется); `null` — кэша нет (`VECTRE_CACHE=off`,
@@ -188,7 +188,7 @@ cargo run --release -p vect-mcp -- --listen 127.0.0.1:7391
 
 ```
 vectre-mcp: listening on http://127.0.0.1:7391/mcp
-vectre-mcp: agent keys from C:\Users\…\VectRE\mcp\credentials.json: default
+vectre-mcp: agent keys from <user-profile>\VectRE\mcp\credentials.json: default
 vectre-mcp: token 3f1c…e9a0
 ```
 

@@ -31,7 +31,7 @@ The zip is the ScoopInstaller binary mirror
 - size: 57856 bytes (128.0 KiB → 56.12 KiB, ratio 44.1%)
 - sections: `.MPRESS1` exec VA `0x1000` vsize `0x22000`, `.MPRESS2` exec VA `0x23000` vsize `0xE69`
 - `xtask functions-audit`: `pdata=0 ours=2 missing_pdata=0 dangling=0`
-- navigator: magenta bar across both sections (`nav-mpress.png`)
+- navigator: magenta bar across both sections
 
 ## Name-only fixtures — not real protectors
 
@@ -51,33 +51,10 @@ section name patched in the PE section header (8-byte name only):
 `missing_pdata=0` on all three. They exist so the navigator heuristic
 can be looked at. They are not VMProtect, Themida, or MPRESS.
 
-## Real `.aaz*` image, not copied here
-
-`C:/Users/Platon/Desktop/Clmods/r_clmods.dll` — PE32, 21661696 bytes
-(20.66 MB). Sections include `.aaz0` (exec), `.aaz1`, `.aaz2` (exec).
-Left on the desktop: third-party binary, not a sample we packed.
-
-sha256 `54c28ec4108d3fa061b2a7709f869cb4ac5525b0ac15285492f06c6b369bea6a`
-(shown in the VectRE banner). Navigator tint waits until the function
-list is ready, and `Loading` from autoanalyze outranks `Packed`, so the
-magenta ribbon is not drawn while autoanalyze is running
-(`nav-r-clmods-auto.png`: 29739 functions, autoanalyze 1565/29739).
-
-`xtask functions-audit` on that file (same 14:07 release xtask):
-
-```
-pdata=0 ours=29739 missing_pdata=0 data_pointer_targets_without_function=381 (preceded by padding: 117)
-```
-
-First dangling addresses: `0x10001215`, `0x100011F3`, `0x100011E7`,
-`0x11111212`, `0x10101011`, `0x10DA7A5A`, `0x11010B5C`, `0x113F9804`,
-`0x110B070A`, `0x10050312`.
-
 ## Navigator
 
 `is_packed_section` paints the navigator magenta (`0xA050E0`) only after
 the function list is `Ready`. Confirmed on `hello-vmp-name.exe` (`.vmp0`)
-and `hello-aaz-name.exe` (`.aaz0`): see `nav-vmp-name-esc.png` and
-`nav-aaz-name-esc.png`. `hello-upx.exe` stays on the «Образ открыт»
+and `hello-aaz-name.exe` (`.aaz0`). `hello-upx.exe` stays on the «Образ открыт»
 dialog until that dialog is dismissed, so its ribbon was not in the
-frame (`nav-upx.png` shows sections `UPX0`, `UPX1`, `UPX2`).
+frame. The image has sections `UPX0`, `UPX1`, `UPX2`.

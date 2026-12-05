@@ -1,6 +1,6 @@
 # E3 — оболочка как E-NxT: borderless, nav, статус, конфиг, консоль, профайлер
 
-Дата: 2026-09-17. Источник: `D:\GitHub\Rust_Projects\E-NxT\crates\shell` + `crates\theme`.
+Дата: 2026-09-17. Источник: `<source-workspace>\E-NxT\crates\shell` + `crates\theme`.
 Не копировать bot / clients / proxy / wizard / account / requireAdministrator.
 
 Цель: то же **ощущение окна**, что у E-NxT, внутри VectRE-анализа. Анализ по-прежнему

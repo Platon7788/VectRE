@@ -15,8 +15,8 @@ ROOT = Path(os.environ.get('VECTRE_PROBE_OUT', REPO/'target/probe-gui-20261008'
             if PACKAGE.name == 'gui-pipeline-20261008' else PACKAGE)).resolve()
 URL = os.environ.get('VECTRE_PROBE_URL', "http://127.0.0.1:7392/mcp")
 SAMPLES = {
-    "x86": Path(os.environ.get('VECTRE_PROBE_X86',r"D:\GitHub\VsProjects\NxT-Bundle\x32\bootstrap\build_reborn\Debug\reborn_base.dll")),
-    "x64": Path(os.environ.get('VECTRE_PROBE_X64',r"D:\GitHub\VsProjects\NxT-Bundle\x64\bootstrap\build\Debug\lu4.dll")),
+    "x86": Path(os.environ.get('VECTRE_PROBE_X86', REPO/'target/private-inputs/fixture-x86.dll')).resolve(),
+    "x64": Path(os.environ.get('VECTRE_PROBE_X64', REPO/'target/private-inputs/fixture-x64.dll')).resolve(),
 }
 clients = []
 clients_lock = threading.Lock()

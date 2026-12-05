@@ -331,7 +331,7 @@ impl App {
                         // `statuses`: navigator paint красит magenta band как
                         // независимый background-слой, чтобы Loading во время
                         // autoanalyze не перекрывал сигнал packed-секции (см.
-                        // отчёт Grok 2026-09-22, `nav-r-clmods-auto.png`).
+                        // отчёт Grok 2026-09-22).
                         (statuses, suspicious_kinds)
                     },
                 );

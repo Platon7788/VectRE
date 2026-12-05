@@ -4,7 +4,7 @@ HEAD includes `ba04147` and `0a3ae75`.
 
 ### Pass 2 — isolated target
 
-Сборка шла в `C:\Users\Platon\AppData\Local\Temp\vectre-target-measure`, не в `target/`. Каталог после замеров удалён: он занял 6.5 GB и заполнил `C:` (os error 112 на линковке mcp-тестов). Свободно на `C:` после удаления: 5.52 GB.
+Сборка шла в `<user-profile>\AppData\Local\Temp\vectre-target-measure`, не в `target/`. Каталог после замеров удалён: он занял 6.5 GB и заполнил `C:` (os error 112 на линковке mcp-тестов). Свободно на `C:` после удаления: 5.52 GB.
 
 #### B. Тёплый минимум отдельно от первого прогона
 
@@ -80,7 +80,7 @@ Numbers below are from the first pass.
 
 ### D. Minidump gap-list
 
-Дамп: `sleeper.exe`, `cdb` 10.0.28000.2526, `.dump /ma /c "vectre-measure comment"`, 11 621 484 байта. VectRE — `vect-ui.exe` после `ba04147`. Тост «not a usable minidump» не появился. Баннер: `Comment (W)`, `Process ID 51888`, `Process created`. Кадр: `corpus/packed/nav-dump-after-fix.png`.
+Дамп: `sleeper.exe`, `cdb` 10.0.28000.2526, `.dump /ma /c "vectre-measure comment"`, 11 621 484 байта. VectRE — `vect-ui.exe` после `ba04147`. Тост «not a usable minidump» не появился. Баннер: `Comment (W)`, `Process ID 51888`, `Process created`.
 
 | Поле | WinDbg | VectRE |
 |---|---|---|

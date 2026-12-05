@@ -116,10 +116,10 @@ manifest неизменны, изменился только `docs/mcp.md`; пр
 `89c313c`, PID 35028, HTTP `127.0.0.1:7392`. До проверки вкладок не было.
 Указанные ниже файлы **открывались статически**, их код не исполнялся.
 
-- x86: `D:\GitHub\VsProjects\NxT-Bundle\x32\bootstrap\build_reborn\Debug\reborn_base.dll`,
+- x86: `<source-workspace>\NxT-Bundle\x32\bootstrap\build_reborn\Debug\reborn_base.dll`,
   base `0x10000000`, entry `0x10001140`, 6 sections, 828 indexed functions.
   Первый MCP open 325 ms, повтор 17 ms; идентификатор тот же, дубликата нет.
-- x64: `D:\GitHub\VsProjects\NxT-Bundle\x64\bootstrap\build\Debug\lu4.dll`,
+- x64: `<source-workspace>\NxT-Bundle\x64\bootstrap\build\Debug\lu4.dll`,
   base `0x180000000`, entry `0x1800014B0`, 7 sections, 800 indexed functions.
   MCP open 319 ms. `gui_context` показывает обе вкладки `ready`, текущая x64.
 - `images`, `entry`, `functions`, `diagnostics`, CFG/disasm/decompile точки
