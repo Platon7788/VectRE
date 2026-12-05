@@ -99,6 +99,10 @@ impl App {
         self.queue_open(project);
     }
 
+    pub(crate) fn harness_open_project_sample(&mut self, image_id: u64) {
+        self.open_project_sample(image_id);
+    }
+
     /// Вкладки файла: сколько их в полосе (путь вкладки или канонический).
     pub(crate) fn harness_tab_count(&self, key: &std::path::Path) -> usize {
         self.view

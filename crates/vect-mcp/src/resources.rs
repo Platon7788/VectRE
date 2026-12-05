@@ -202,7 +202,7 @@ impl VectServer {
                 self.read_function(image, *addr, ct).await?
             }
             ResourceUri::At { image, kind: Kind::Disasm, addr } => {
-                self.read_disasm(image, *addr, ct).await?
+                self.read_disasm_raw(image, *addr, ct).await?
             }
             ResourceUri::At { image, kind: Kind::Ssa, addr } => {
                 self.read_ssa(image, *addr, false, ct).await?

@@ -31,20 +31,25 @@ impl Workspace {
     pub async fn knowledge(
         self: &Arc<Self>,
         slot: &Arc<ImageSlot>,
-    ) -> Result<Option<Knowledge>, ProjectFailure> {
+    ) -> Result<Option<Arc<Knowledge>>, ProjectFailure> {
         match &self.backend {
             Backend::Headless(_) => {
                 let ws = Arc::clone(self);
                 let slot = Arc::clone(slot);
                 tokio::task::spawn_blocking(move || {
-                    ws.headless().expect("headless backend").knowledge(&slot)
+                    let known = ws.headless().expect("headless backend").knowledge(&slot)?;
+                    Ok(known.map(|mut k| {
+                        // Wrapping RVA conversion can change the order of
+                        // stored keys, even when the project rows were sorted.
+                        k.names.sort_unstable_by_key(|item| item.addr);
+                        k.comments.sort_unstable_by_key(|item| item.addr);
+                        Arc::new(k)
+                    }))
                 })
                 .await
                 .map_err(|e| ProjectFailure::Internal(join_text(&e)))?
             }
-            Backend::Gui(g) => {
-                Ok(slot.gui_tab().and_then(|t| g.knowledge(t.gui_id)).map(|k| (*k).clone()))
-            }
+            Backend::Gui(g) => Ok(slot.gui_tab().and_then(|t| g.knowledge(t.gui_id))),
         }
     }
 

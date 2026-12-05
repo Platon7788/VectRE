@@ -30,6 +30,7 @@ pub mod cursor;
 pub mod data_map;
 mod decomp;
 pub mod diagnostics;
+mod disasm_read;
 mod dump;
 pub mod gui;
 pub mod gui_requests;
@@ -488,48 +489,6 @@ impl VectServer {
         finish(answer)
     }
 
-    /// `disasm(image, addr)` — общий путь инструмента и ресурса
-    /// `vectre://{image}/disasm/{addr}`.
-    pub async fn read_disasm(
-        &self,
-        image: &str,
-        addr: u64,
-        ct: CancellationToken,
-    ) -> Result<CallToolResult, McpError> {
-        let slot = self.slot(image)?;
-        let path = slot.path.clone();
-        let answer = slot
-            .with_db(ct, move |db, img| -> Answer<DisasmOut> {
-                let listing = vect_db::listing(db, img, Function::new(db, addr));
-                if listing.blocks.is_empty() {
-                    return Err(not_code(addr, &path));
-                }
-                let framed = args::frame_texts(db, img, addr);
-                let mut text = format!("{addr:#x}: {} blocks\n", listing.blocks.len());
-                let blocks = listing
-                    .blocks
-                    .iter()
-                    .map(|b| {
-                        let marker = if b.start == addr { "*" } else { " " };
-                        let _ = writeln!(
-                            text,
-                            "{marker} {:#x}..{:#x} -> [{}]",
-                            b.start,
-                            b.end,
-                            join_hex(&b.succs)
-                        );
-                        let insns =
-                            b.insns.iter().map(|i| InsnOut::of(i, &framed, &mut text)).collect();
-                        DisasmBlock { start: b.start, end: b.end, insns, succs: b.succs.clone() }
-                    })
-                    .collect();
-                Ok((text, DisasmOut { addr, blocks }))
-            })
-            .await
-            .map_err(read_failed)?;
-        finish(answer)
-    }
-
     /// `ssa(image, addr, raw)` — общий путь инструмента и ресурса
     /// `vectre://{image}/ssa/{addr}`. Три исхода — как у `vectre ssa`:
     /// отказы лифтера печатаются и за ними идёт текст `bail`; ошибка
@@ -786,7 +745,7 @@ impl VectServer {
 
     #[tool(
         name = "disasm",
-        description = "Листинг функции по блокам CFG: адрес, байты и текст каждой инструкции, преемники блоков",
+        description = "Листинг по блокам CFG, с адресами, байтами и машинным текстом. Проектное имя и комментарии возвращаются отдельно, если есть.",
         output_schema = schema_for_type::<DisasmOut>()
     )]
     async fn disasm(

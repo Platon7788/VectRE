@@ -206,8 +206,8 @@ impl App {
         self.toasts.push_info(text);
     }
 
-    /// Запись имени функции — общий путь пользователя (F2, `N`) и агента
-    /// (MG-4, `rename`): overlay и строка вида, версия имён, образ проекта —
+    /// Запись имени функции пользователя (F2, `N`): overlay и строка вида,
+    /// версия имён, образ проекта —
     /// писателю с номером правки (его и возвращает), scratch — только в
     /// сессии (или в хранилище образца, SCR-1, [`Self::annotation_target`]).
     /// Пустое `name` снимает overlay (агент; у пользователя пустое
@@ -222,11 +222,7 @@ impl App {
         let name = name.trim().to_owned();
         let addr = self.view.image_base(image_id).map_or(rva, |b| crate::view::va_of(rva, b));
         let old = self.shown_function_name(image_id, rva, addr);
-        // Имя сменилось — версия имён образа выросла (снимки, перекрёстки, C
-        // перепечатываются), чанки листинга пересобираются.
-        if self.view.set_function_name(image_id, rva, &name) {
-            self.names_changed(image_id);
-        }
+        self.set_rename_in_view(image_id, rva, &name);
         let new = self.shown_function_name(image_id, rva, addr);
         self.note_edit(Edit { image_id, kind: ItemKind::Name, rva, addr, old, new }, origin);
         match self.annotation_target(image_id) {
@@ -244,8 +240,13 @@ impl App {
         }
     }
 
-    /// Запись комментария — общий путь листинга и агента (MG-4,
-    /// `set_comment`): вид (строка чанка — сразу), образ проекта — писателю с
+    pub(in crate::app) fn set_rename_in_view(&mut self, image_id: u64, rva: u64, name: &str) {
+        if self.view.set_function_name(image_id, rva, name) {
+            self.names_changed(image_id);
+        }
+    }
+
+    /// Запись комментария из листинга: вид (строка чанка — сразу), образ проекта — писателю с
     /// номером правки (его и возвращает), scratch — только в сессии. Пустой
     /// `text` снимает комментарий. Вид не изменился — писателю ничего, если
     /// не `always` (агент: у отдельного сервера каждая запись — строка
@@ -265,15 +266,7 @@ impl App {
             let new = text.clone();
             self.note_edit(Edit { image_id, kind: ItemKind::Comment, rva, addr, old, new }, origin);
         }
-        if self.view.set_comment(image_id, addr, &text) {
-            // Комментарий применён in-memory; в чанке документа — тоже, с
-            // немедленным бампом `version()`, иначе кэш строк виджета покажет
-            // старый текст до прихода нового чанка.
-            if let Some(doc) = self.docs.get_mut(&image_id) {
-                doc.patch_line_comment(addr, &text);
-            }
-            self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
-        } else if !always {
+        if !self.set_comment_in_view(image_id, addr, &text) && !always {
             return None;
         }
         // B9a: сохраняем в проект, если образ — его; вкладка без проекта —
@@ -286,6 +279,24 @@ impl App {
         let origin = origin.to_owned();
         self.send_job(Job::SetComment { project, image_id, rva, text, origin, ticket });
         Some(ticket)
+    }
+
+    pub(in crate::app) fn set_comment_in_view(
+        &mut self,
+        image_id: u64,
+        addr: u64,
+        text: &str,
+    ) -> bool {
+        if !self.view.set_comment(image_id, addr, text) {
+            return false;
+        }
+        // Мгновенно обновить уже показанный чанк; следующий воркер получит
+        // ту же карту комментариев из вида, а не изменённые байты.
+        if let Some(doc) = self.docs.get_mut(&image_id) {
+            doc.patch_line_comment(addr, text);
+        }
+        self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
+        true
     }
 
     pub(super) fn show_rename(&mut self, ui: &mut Ui) {

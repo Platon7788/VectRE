@@ -40,7 +40,7 @@ pub(crate) fn name_mode(names: Option<&str>) -> Result<Option<vect_db::NameDispl
         .transpose()
 }
 
-fn known_out(k: &KnownItem, mode: Option<vect_db::NameDisplay>) -> KnownOut {
+pub(super) fn known_out(k: &KnownItem, mode: Option<vect_db::NameDisplay>) -> KnownOut {
     KnownOut {
         addr: k.addr,
         text: k.text.clone(),
@@ -57,6 +57,17 @@ struct PageAsk<'a> {
 }
 
 impl VectServer {
+    pub(super) async fn project_knowledge(
+        &self,
+        slot: &Arc<ImageSlot>,
+    ) -> Result<Option<Arc<crate::workspace::Knowledge>>, McpError> {
+        match self.ws.knowledge(slot).await {
+            Ok(known) => Ok(known),
+            Err(crate::workspace::ProjectFailure::NoProject) => Ok(None),
+            Err(e) => Err(invalid(e)),
+        }
+    }
+
     /// Страница знаний `items` (уже по адресу) инструмента `tool`.
     fn knowledge_page(
         &self,
@@ -101,15 +112,11 @@ impl VectServer {
     ) -> Result<CallToolResult, McpError> {
         check_origin(origin.as_deref(), false)?;
         let slot = self.slot(&image)?;
-        let known = self.ws.knowledge(&slot).await.or_else(|e| match e {
-            crate::workspace::ProjectFailure::NoProject => Ok(None),
-            e => Err(invalid(e)),
-        })?;
+        let known = self.project_knowledge(&slot).await?;
         let no_project = known.is_none();
         let items: Vec<KnownOut> = known
-            .map(|k| k.comments)
-            .unwrap_or_default()
             .iter()
+            .flat_map(|k| &k.comments)
             .filter(|k| origin_fits(origin.as_deref(), &k.origin))
             .map(|k| known_out(k, None))
             .collect();
@@ -164,15 +171,11 @@ impl VectServer {
                 false,
             );
         }
-        let known = self.ws.knowledge(&slot).await.or_else(|e| match e {
-            crate::workspace::ProjectFailure::NoProject => Ok(None),
-            e => Err(invalid(e)),
-        })?;
+        let known = self.project_knowledge(&slot).await?;
         let no_project = known.is_none();
         let items: Vec<KnownOut> = known
-            .map(|k| k.names)
-            .unwrap_or_default()
             .iter()
+            .flat_map(|k| &k.names)
             .filter(|k| origin_fits(origin.as_deref(), &k.origin))
             .map(|k| known_out(k, mode))
             .collect();

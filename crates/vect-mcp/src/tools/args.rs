@@ -572,6 +572,15 @@ pub struct DisasmOut {
     pub addr: u64,
     /// Блоки по возрастанию адреса.
     pub blocks: Vec<DisasmBlock>,
+    /// Явное имя проекта для `addr`; не часть декодированной инструкции.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    /// Комментарии проекта на адресах декодированных инструкций.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<KnownOut>,
+    /// Сырой листинг доступен, но чтение аннотаций не удалось.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub annotations_unavailable: bool,
 }
 
 /// Ответ `callers`/`callees`.

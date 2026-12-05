@@ -306,6 +306,11 @@ impl GuiHarness {
         self.run(move |app| app.harness_open_project(project, sample));
     }
 
+    /// Open a sample tab without reopening its project or forcing a reload.
+    pub fn open_project_sample(&self, image_id: u64) {
+        self.run(move |app| app.harness_open_project_sample(image_id));
+    }
+
     /// Ждать, пока `f` на App не станет `true` (опрос), не дольше `limit`.
     fn wait_true(
         &self,

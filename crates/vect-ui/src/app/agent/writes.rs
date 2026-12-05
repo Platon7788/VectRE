@@ -1,5 +1,6 @@
 //! Записи агента: один шлюз, цель записи, подтверждения писателя, ожидания seed'ов.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -7,10 +8,44 @@ use vect_mcp::journal::WriteChange;
 use vect_mcp::{AgentReply, TabGone, TabRef};
 use vect_project::ItemKind;
 
+use super::provenance::Edit;
 use super::{AgentWrite, App, PendingWrite, WRITES_PAUSED};
 use crate::mcp_host::Envelope;
 use crate::settings::model::WritePolicy;
 use crate::view::is_scratch;
+use crate::worker::Job;
+
+pub(super) struct PendingAnnotation {
+    tab: TabRef,
+    kind: ItemKind,
+    key: u64,
+    va: u64,
+    text: String,
+    origin: String,
+    before: String,
+    project: PathBuf,
+}
+
+impl PendingAnnotation {
+    fn job(&self, ticket: u64) -> Job {
+        let project = self.project.clone();
+        let (image_id, rva, origin) = (self.tab.gui_id, self.key, self.origin.clone());
+        match self.kind {
+            ItemKind::Name => Job::RenameFunction {
+                project,
+                image_id,
+                rva,
+                name: self.text.clone(),
+                origin,
+                ticket,
+            },
+            ItemKind::Comment => {
+                Job::SetComment { project, image_id, rva, text: self.text.clone(), origin, ticket }
+            }
+            ItemKind::Seed => unreachable!("seeds have a separate writer job"),
+        }
+    }
+}
 
 impl App {
     /// Шлюз записей агента (спек MG §12) — единственная дверь агента в
@@ -26,7 +61,8 @@ impl App {
             env.reply(AgentReply::Refused(WRITES_PAUSED.to_owned()));
             return;
         }
-        let (image_id, image) = match self.write_target(write.tab()) {
+        let tab = write.tab();
+        let (image_id, image) = match self.write_target(tab) {
             Ok(target) => target,
             Err(why) => {
                 // После публикации: контекст агента уже без этой вкладки.
@@ -47,6 +83,11 @@ impl App {
         let key = vect_project::input_annotation_key(write.addr(), base, kind);
         let va = vect_project::annotation_va(key, base);
         let origin = write.origin().to_owned();
+        let annotation_kind = match &write {
+            AgentWrite::Rename { .. } => Some(ItemKind::Name),
+            AgentWrite::Comment { .. } => Some(ItemKind::Comment),
+            AgentWrite::MakeFunction { .. } => None,
+        };
         // MCP-1: имена и комментарии человека агент не перезаписывает,
         // `expect` — то, что агент видел; судит вид пользователя.
         let refusal = match &write {
@@ -68,39 +109,129 @@ impl App {
             self.agent.ready.push((env, AgentReply::Refused(text)));
             return;
         }
-        // MG-6: прежнее значение — как его видел пользователь в момент записи,
-        // новое — как вид показывает после неё.
-        let mut change = None;
-        let ticket = match write {
-            AgentWrite::Rename { name, .. } => {
-                let before = self.shown_function_name(image_id, key, va);
-                let ticket = self.write_rename(image_id, key, name, &origin);
-                let after = self.shown_function_name(image_id, key, va);
-                change = Some(WriteChange::new(&before, &after));
-                ticket.map(|t| (t, None))
-            }
-            AgentWrite::Comment { text, .. } => {
-                let before = self.view.comment(image_id, va).unwrap_or_default().to_owned();
-                let ticket = self.apply_comment(image_id, va, &text, true, &origin);
-                let after = self.view.comment(image_id, va).unwrap_or_default();
-                change = Some(WriteChange::new(&before, after));
-                ticket.map(|t| (t, None))
-            }
-            AgentWrite::MakeFunction { .. } => self
-                .write_user_function(project, image_id, va, true, &origin)
-                .map(|(t, rev)| (t, rev.map(|rev| (image_id, rev)))),
-        };
-        match ticket {
-            Some((ticket, seed)) => {
-                self.agent.writes.insert(ticket, PendingWrite { env, seed, acked: None, change });
-            }
-            // Образ проекта без базы в виде: до шлюза это не доходит — у
-            // вкладки агента есть слот, база пришла с ним.
-            None => self.agent.ready.push((
+        if annotation_kind.is_some_and(|kind| self.agent_annotation_is_pending(image_id, kind, key))
+        {
+            self.agent.ready.push((
                 env,
-                AgentReply::Failed("the GUI could not write this: the tab is not ready".to_owned()),
-            )),
+                AgentReply::Refused("an edit to this annotation is still being saved".to_owned()),
+            ));
+            return;
         }
+        match write {
+            AgentWrite::Rename { name: text, .. } | AgentWrite::Comment { text, .. } => {
+                let kind = annotation_kind.expect("an annotation command");
+                let before = if kind == ItemKind::Name {
+                    self.shown_function_name(image_id, key, va)
+                } else {
+                    self.view.comment(image_id, va).unwrap_or_default().to_owned()
+                };
+                let annotation = PendingAnnotation {
+                    tab,
+                    kind,
+                    key,
+                    va,
+                    text: text.trim().to_owned(),
+                    origin,
+                    before,
+                    project,
+                };
+                let ticket = self.next_ticket();
+                let job = annotation.job(ticket);
+                self.agent.writes.insert(
+                    ticket,
+                    PendingWrite { env, seed: None, acked: None, annotation: Some(annotation) },
+                );
+                self.send_job(job);
+            }
+            AgentWrite::MakeFunction { .. } => {
+                if let Some((ticket, rev)) =
+                    self.write_user_function(project, image_id, va, true, &origin)
+                {
+                    self.agent.writes.insert(
+                        ticket,
+                        PendingWrite {
+                            env,
+                            seed: rev.map(|r| (image_id, r)),
+                            acked: None,
+                            annotation: None,
+                        },
+                    );
+                } else {
+                    self.agent.ready.push((
+                        env,
+                        AgentReply::Failed(
+                            "the GUI could not write this: the tab is not ready".to_owned(),
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn manual_annotation_is_pending(&self, image_id: u64, kind: ItemKind, key: u64) -> bool {
+        let writes = match kind {
+            ItemKind::Name => &self.unacked_renames,
+            ItemKind::Comment => &self.unacked_comments,
+            ItemKind::Seed => return false,
+        };
+        writes.iter().any(|w| w.image_id == image_id && w.rva == key)
+    }
+
+    fn agent_annotation_is_pending(&self, image_id: u64, kind: ItemKind, key: u64) -> bool {
+        // A preceding manual edit already has the right order in the FIFO
+        // writer and its optimistic owner has passed the normal check above.
+        self.agent.writes.values().any(|w| {
+            w.annotation
+                .as_ref()
+                .is_some_and(|a| a.tab.gui_id == image_id && a.kind == kind && a.key == key)
+        })
+    }
+
+    /// Apply only a confirmed edit. A new tab or a newer local edit owns the
+    /// view already; acknowledgement of the old transaction must not retake it.
+    fn confirm_annotation(&mut self, a: PendingAnnotation) -> WriteChange {
+        let image_id = a.tab.gui_id;
+        if self.live_tab(a.tab).is_err() {
+            // Same project still open: closing a tab does not drop its cached
+            // annotations. Reload only the original file, never the active
+            // project or a replacement tab. Reload replays newer local edits.
+            if self.view.project_slot(&a.project).is_some() {
+                self.send_job(Job::ReloadProjectOverlay { project: a.project });
+            } else if is_scratch(image_id)
+                && self.tab_open(image_id)
+                && self
+                    .sample_store_path(image_id)
+                    .is_some_and(|p| crate::project_hub::same_path(&p, &a.project))
+            {
+                self.reload_sample_store(image_id);
+            }
+            return WriteChange::new(&a.before, &a.text);
+        }
+        if self.manual_annotation_is_pending(image_id, a.kind, a.key) {
+            // The on-disk write still succeeded. Preserve its receipt without
+            // projecting the old command onto a replacement or newer view.
+            return WriteChange::new(&a.before, &a.text);
+        }
+        let (old, new) = match a.kind {
+            ItemKind::Name => {
+                let old = self.shown_function_name(image_id, a.key, a.va);
+                self.set_rename_in_view(image_id, a.key, &a.text);
+                let new = self.shown_function_name(image_id, a.key, a.va);
+                (old, new)
+            }
+            ItemKind::Comment => {
+                let old = self.view.comment(image_id, a.va).unwrap_or_default().to_owned();
+                self.set_comment_in_view(image_id, a.va, &a.text);
+                (old, a.text)
+            }
+            ItemKind::Seed => unreachable!("seeds settle separately"),
+        };
+        let change = WriteChange::new(&old, &new);
+        self.note_edit(
+            Edit { image_id, kind: a.kind, rva: a.key, addr: a.va, old, new },
+            &a.origin,
+        );
+        change
     }
 
     /// Вкладка записи агента: открыта той же эпохой, со слотом, с файлом
@@ -150,7 +281,10 @@ impl App {
         let Some(mut w) = self.agent.writes.remove(&ticket) else { return };
         let ok = result.is_ok();
         let reply = match result {
-            Ok(changed) => AgentReply::Done { changed, change: w.change.take() },
+            Ok(changed) => {
+                let change = w.annotation.take().map(|a| self.confirm_annotation(a));
+                AgentReply::Done { changed, change }
+            }
             Err(err) => AgentReply::Failed(err),
         };
         let wait = w.seed.is_some_and(|(image_id, rev)| {

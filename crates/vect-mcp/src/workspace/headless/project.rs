@@ -46,6 +46,7 @@ impl OpenProject {
 /// Снимок таблиц проекта, сверяемый по [`FileStamp`].
 #[derive(Clone)]
 struct ProjectCache {
+    path: Arc<Path>,
     stamp: Option<FileStamp>,
     images: Arc<[ImageRecord]>,
     names: Arc<BTreeMap<u64, Arc<BTreeMap<u64, String>>>>,
@@ -58,7 +59,11 @@ struct ProjectCache {
 }
 
 impl ProjectCache {
-    fn read(project: &Project, stamp: Option<FileStamp>) -> Result<Self, vect_project::Error> {
+    fn read(
+        project: &Project,
+        path: &Path,
+        stamp: Option<FileStamp>,
+    ) -> Result<Self, vect_project::Error> {
         let images: Arc<[ImageRecord]> = project.images()?.into();
         let mut names: BTreeMap<u64, BTreeMap<u64, String>> = BTreeMap::new();
         for ((id, rva), name) in project.names()? {
@@ -73,6 +78,7 @@ impl ProjectCache {
             }
         }
         Ok(Self {
+            path: Arc::from(path),
             stamp,
             images,
             names: Arc::new(names),
@@ -182,7 +188,7 @@ impl Headless {
         {
             return Ok(cached);
         }
-        let fresh = open_project_read(&path).and_then(|p| ProjectCache::read(&p, stamp));
+        let fresh = open_project_read(&path).and_then(|p| ProjectCache::read(&p, &path, stamp));
         match fresh {
             Ok(cache) => {
                 if let Some(p) = self.project_state().as_mut()
@@ -234,9 +240,22 @@ impl Headless {
             // SCR-2: без проекта — хранилище образца (если каталог задан).
             return self.store_knowledge(slot);
         };
-        let Some(id) = cache.id_of(slot) else { return Ok(Some(Knowledge::default())) };
+        let Some(record) =
+            cache.id_of(slot).and_then(|id| cache.images.iter().find(|r| r.id == id))
+        else {
+            return Ok(Some(Knowledge::default()));
+        };
+        // The current project may have changed after selecting an ID. Open
+        // the cached project's own path, then verify the complete record in
+        // that handle before using its ID, including after a file replacement.
+        let project = open_project_read(&cache.path)?;
+        if project.image(record.id)?.as_ref() != Some(record) {
+            return Err(ProjectFailure::Refused(
+                "project image changed while reading annotations".into(),
+            ));
+        }
         let (dump, base) = (slot.image().is_dump(), slot.image().base());
-        self.read_project(|p| Ok(Some(super::store::read_knowledge(p, id, dump, base)?)))
+        Ok(Some(super::store::read_knowledge(&project, record.id, dump, base)?))
     }
 
     /// Записать образ слота в открытый проект (если его там нет) и
@@ -395,7 +414,7 @@ impl Headless {
         if !same {
             // Проверить, что это проект, — и отпустить.
             let stamp = stamp_of(path);
-            let cache = ProjectCache::read(&*open_project_read(path)?, stamp)?;
+            let cache = ProjectCache::read(&*open_project_read(path)?, path, stamp)?;
             *self.project_state() = Some(OpenProject::new(path, Some(cache)));
         }
         self.sync_open_images()?;

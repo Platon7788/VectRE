@@ -1,5 +1,6 @@
 //! Тесты `App`: общие помощники; сами тесты — в `tests/<тема>.rs`.
 
+mod agent_annotation_writes;
 mod annotations;
 mod autoanalyze;
 mod autoanalyze_strip;

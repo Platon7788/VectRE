@@ -133,6 +133,8 @@ async fn an_agent_rename_is_in_the_gui_by_the_reply_and_on_disk_before_it() {
     let id = fx.image_id;
     let entry = entry(&c).await;
     let key = entry - fx.base;
+    let at = json!({ "image": "img1", "addr": entry });
+    let original = call(&c, "disasm", at.clone()).await.structured_content.unwrap();
     let (plain, version, unsaved) = block(|| {
         (h.row_name(id, entry).expect("the entry row"), h.names_version(id), h.has_unsaved(id))
     });
@@ -153,22 +155,33 @@ async fn an_agent_rename_is_in_the_gui_by_the_reply_and_on_disk_before_it() {
     });
     assert_eq!(disk(&fx).names.get(&(id, key)).map(String::as_str), Some("agent_entry"));
     assert!(listed(&c).await.contains("agent_entry"), "the agent's next call");
+    let renamed = call(&c, "disasm", at.clone()).await.structured_content.unwrap();
+    assert_eq!(renamed["project_name"], "agent_entry");
+    assert_eq!(renamed["blocks"], original["blocks"]);
 
     let got =
         call(&c, "set_comment", json!({ "image": "img1", "addr": entry, "text": "note" })).await;
     assert_ne!(got.is_error, Some(true), "{}", text(&got));
     assert_eq!(block(|| h.comment(id, entry)).as_deref(), Some("note"));
     assert_eq!(disk(&fx).comments.get(&(id, key)).map(String::as_str), Some("note"));
+    let annotated = call(&c, "disasm", at.clone()).await.structured_content.unwrap();
+    assert_eq!(annotated["comments"][0]["addr"], entry);
+    assert_eq!(annotated["comments"][0]["text"], "note");
+    assert_eq!(annotated["blocks"], original["blocks"]);
 
     // Пустое имя снимает overlay — строка возвращается к имени без него.
     let got = call(&c, "rename", json!({ "image": "img1", "addr": entry, "name": "" })).await;
     assert_eq!(text(&got), format!("renamed {entry:#x} → <cleared>\n"));
     assert_eq!(block(|| h.row_name(id, entry)).as_deref(), Some(plain.as_str()));
     assert!(!disk(&fx).names.contains_key(&(id, key)));
+    let no_name = call(&c, "disasm", at.clone()).await.structured_content.unwrap();
+    assert!(no_name.get("project_name").is_none());
+    assert_eq!(no_name["comments"], annotated["comments"]);
     let got = call(&c, "set_comment", json!({ "image": "img1", "addr": entry, "text": "" })).await;
     assert_ne!(got.is_error, Some(true), "{}", text(&got));
     assert_eq!(block(|| h.comment(id, entry)), None);
     assert!(!disk(&fx).comments.contains_key(&(id, key)));
+    assert_eq!(call(&c, "disasm", at).await.structured_content.unwrap(), original);
     drop(c);
     assert!(block(|| h.shutdown()), "the GUI stopped in time");
 }
@@ -488,10 +501,17 @@ async fn closed_tabs_and_project_changes_answer_pending_and_late_writes_cleanly(
     assert_eq!(reply(rx).await, AgentReply::Gone(TabGone::Closed));
     assert_eq!(block(|| h.pending_writes()), 0);
 
+    // Открываем именно вкладку прежнего проекта, не перечитывая весь проект.
+    block(|| h.open_project_sample(id));
+    let seen = Instant::now();
+    while block(|| h.row_name(id, entry)).as_deref() != Some("before_close") {
+        assert!(seen.elapsed() < HANG, "the reopened tab did not pick up the committed edit");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
     // Вкладка проекта снова; ушла писателю — и рядом открыли другой проект
     // (MP-1: прежний остаётся открытым), а затем прежний закрыли.
     let (tab, other) = block(|| {
-        h.open_project(&fx.project, fx.image_id);
         assert!(h.wait_tab(&fx.sample, HANG).is_some());
         let tab = h.tab_ref(id).expect("the reopened tab");
         let other = fx.dir.join("other.vectre");

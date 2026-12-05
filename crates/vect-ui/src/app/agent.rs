@@ -50,7 +50,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use vect_mcp::journal::WriteChange;
 use vect_mcp::{AgentCmd, AgentReply, CurrentView, TabRef, TabState};
 
 use super::App;
@@ -108,9 +107,8 @@ struct PendingWrite {
     /// Ответ по подтверждению писателя, ждущий seed'а в слоте, и когда он
     /// пришёл.
     acked: Option<(AgentReply, Instant)>,
-    /// MG-6: прежнее и новое значение записи — в ответе, для журнала
-    /// вызовов (спек MG §12). `make_function` — `None`.
-    change: Option<WriteChange>,
+    /// Метаданные агента не меняют вид и журнал до успешной записи.
+    annotation: Option<writes::PendingAnnotation>,
 }
 
 /// Запись агента в проект (спек MG §12) — всё, что проходит шлюз
