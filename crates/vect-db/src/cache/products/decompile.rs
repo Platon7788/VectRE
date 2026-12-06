@@ -327,7 +327,8 @@ impl Product for Decompile {
     /// 133 — B6: no phantom ECX for an unobserved private stack reservation.
     /// 134 — B6: model immediate packed signed shifts instead of opaque PSRA.
     /// 135 — B5: print an exact legacy scalar SSE square root with runtime rounding.
-    const VERSION: u32 = 135;
+    /// 136 — B3: forward PE32 stack double bits to verified CRT targets.
+    const VERSION: u32 = 136;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

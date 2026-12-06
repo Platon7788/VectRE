@@ -171,6 +171,32 @@ pub(super) fn is_value(p: &Printer, high: &HighFunc, id: ExprId, width: u16) -> 
     }
 }
 
+/// A floating argument whose C object already holds the bits. Its address
+/// can be read without expressing an x86 floating value copy. Operations
+/// (other than an exact copy) and byte-backed frame loads are not lvalues
+/// of this C type.
+pub(super) fn double_lvalue(p: &Printer, high: &HighFunc, mut id: ExprId) -> Option<String> {
+    for _ in 0..MAX_PRINT_DEPTH {
+        let name = match *high.expr(id) {
+            ExprKind::Var(v) => var_c_name(&high.vars[v.index()]),
+            ExprKind::Load { addr, size: 8, class } => {
+                let offset = frame_slot(high, addr, class, &p.abi)?;
+                if p.frame.memory.backed(offset) {
+                    return None;
+                }
+                p.frame.slot_name(offset)
+            }
+            ExprKind::Op { code: OpCode::Copy, ref args, size: 8 } if args.len() == 1 => {
+                id = args[0];
+                continue;
+            }
+            _ => return None,
+        };
+        return (p.floats.get(&name) == Some(&8)).then_some(name);
+    }
+    None
+}
+
 /// A name read as an integer: the bits of one that is a floating value.
 pub(super) fn emit_name_bits(p: &mut Printer, name: &str) -> bool {
     let Some(&width) = p.floats.get(name) else { return false };

@@ -9,6 +9,7 @@ mod operations;
 mod oracle3;
 mod param_names;
 mod partial_registers;
+mod pe32_double_tail;
 #[path = "../helpers/pe_fixture.rs"]
 mod pe_fixture;
 mod scalar_fp;

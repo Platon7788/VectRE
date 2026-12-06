@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn pe32_bit_transfer_checks_the_value_at_the_address() {
+    let c = "double f(int flag, uint64_t a2) {
+    double v1;
+    if (flag) {
+        v1 = 0.0;
+    }
+    return __vect_pe32_raw_IAB(a2, __vect_pe32_bits_at(&v1));
+}
+";
+    assert_eq!(undefined_reads(c), Ok(vec![UndefinedRead { name: "v1".into(), line: 6 }]));
+    let initialized = c.replace("double v1;", "double v1 = 0.0;");
+    assert_eq!(undefined_reads(&initialized), Ok(vec![]));
+    for other in ["take_address", "not__vect_pe32_bits_at"] {
+        let address_only = c.replace("__vect_pe32_bits_at", other);
+        assert_eq!(undefined_reads(&address_only), Ok(vec![]));
+    }
+}
+
+#[test]
 fn exact_vector_zero_fill_defines_only_its_bounded_byte_range_on_all_paths() {
     let c = "uint32_t f(void) {
     uint8_t __vect_frame_s_m32[24];

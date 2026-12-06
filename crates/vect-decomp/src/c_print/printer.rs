@@ -56,6 +56,8 @@ impl<'a> Printer<'a> {
             own_returns: Default::default(),
             own_convention: Default::default(),
             callees: Default::default(),
+            raw_double_calls: None,
+            raw_bridges: Default::default(),
             libc: BTreeSet::new(),
             tail_jumps: HashSet::new(),
             elided_noted: false,

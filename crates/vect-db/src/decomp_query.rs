@@ -62,6 +62,7 @@ use vect_types::{CallConv, Field, ThisArg, Type, TypeId, TypeStore};
 use crate::queries::{Function, functions, vir_low, vir_ssa};
 use crate::{Db, ImageInput, PageSource};
 
+mod c_abi;
 mod call_checks;
 mod cycle_cap;
 mod demand_query;
@@ -755,7 +756,8 @@ pub fn decompile_with_names<'db>(
     // Имена данных образа по ссылкам функции: строки и ячейки.
     let data = crate::c_names_query::c_data_names(db, img, f);
     let eh = crate::exception_query::c_exception_notes(db, img, f);
-    let mut emitted = vect_decomp::c_print::emit_c_with_exception_notes(
+    let c_abi = c_abi::evidence(db, img, f, ssa, &sig.value, &t.value);
+    let mut emitted = vect_decomp::c_print::emit_c_with_machine_abi(
         &h.value,
         &st.value,
         &sig.value,
@@ -766,6 +768,7 @@ pub fn decompile_with_names<'db>(
         Some(imports),
         Some(&data),
         eh.as_ref(),
+        &c_abi,
     );
     emitted.diagnostics.extend(vect_decomp::precision(ssa));
     let mut p = Partial {

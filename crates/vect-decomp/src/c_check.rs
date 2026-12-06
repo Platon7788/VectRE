@@ -77,6 +77,9 @@ pub enum CheckSkip {
 /// порядок, что у живости выхода из SSA (`LIVENESS_BITS`).
 pub const CHECK_BITS: u64 = 1 << 28;
 
+/// The PE32 ABI prelude reads a double object through this helper's pointer.
+pub(crate) const PE32_ADDRESS_BITS: &str = "__vect_pe32_bits_at";
+
 /// The note after `&frame[offset]` passed to a call whose callee writes the
 /// bytes before it returns ([`crate::OutParam`]), followed by `N bytes */`:
 /// those bytes are defined after the call statement.

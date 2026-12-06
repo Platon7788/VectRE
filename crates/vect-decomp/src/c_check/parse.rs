@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use super::CheckSkip;
+mod abi_tail;
 mod frame_memory;
 pub(super) use frame_memory::escaped_to_callee;
 
@@ -156,6 +157,9 @@ pub(super) fn parse(text: &str) -> Result<Func, CheckSkip> {
                 && l.contains('(')
         })
         .ok_or(CheckSkip::NoFunction)?;
+    if let Some(i) = abi_tail::bad_helper(&all, header) {
+        return Err(CheckSkip::Unparsed { line: i as u32 + 1, text: all[i].into() });
+    }
     let mut p = Parser {
         lines: Vec::new(),
         pos: 0,
@@ -180,6 +184,22 @@ pub(super) fn parse(text: &str) -> Result<Func, CheckSkip> {
             end = k;
             break;
         }
+    }
+    if all[header].starts_with("__declspec(naked)") {
+        if !abi_tail::valid(&all, header, end) {
+            let line = header + 2;
+            let text = all.get(header + 1).copied().unwrap_or_default().into();
+            return Err(CheckSkip::Unparsed { line: line as u32, text });
+        }
+        let body =
+            vec![S::Simple { reads: Vec::new(), def: None, ends: true, line: header as u32 + 2 }];
+        return Ok(Func {
+            names: p.names,
+            declared: p.declared,
+            entry_defs,
+            body_params: Vec::new(),
+            body,
+        });
     }
     for (k, l) in all.iter().enumerate().take(end).skip(header + 1) {
         let writes = frame_memory::written_by_callee(l);
@@ -387,7 +407,11 @@ impl Parser {
             }
             // `&s_m16` — адрес, не чтение значения: печать ставит унарный
             // `&` вплотную к имени, бинарные `&`/`&&` — с пробелами.
-            if start > 0 && b[start - 1] == b'&' && (start < 2 || b[start - 2] != b'&') {
+            if start > 0
+                && b[start - 1] == b'&'
+                && (start < 2 || b[start - 2] != b'&')
+                && !abi_tail::reads_address_operand(before, &expr[k..])
+            {
                 continue;
             }
             let word = &expr[start..k];

@@ -34,6 +34,7 @@ use crate::out_of_ssa;
 use crate::signature::{Signature, ValueKind};
 use crate::structure::{Region, RegionId, Structured, SwitchArm};
 
+mod abi_tail;
 mod callees;
 mod control;
 mod convention;
@@ -77,6 +78,7 @@ mod types;
 mod unused;
 mod wide_return;
 mod zero16;
+pub use abi_tail::Pe32DoubleThunk;
 use switch::emit_switch;
 pub use types::types_for_func;
 use types::{
@@ -120,6 +122,14 @@ pub enum Symbol {
     Function(u64),
     /// Импорт по адресу его ячейки IAT: косвенный вызов через ячейку.
     Import(u64),
+}
+
+/// Native PE32 evidence for forwarding stack doubles without C value copies.
+#[derive(Default)]
+pub struct CAbiEvidence<'a> {
+    pub thunk: Option<Pe32DoubleThunk<'a>>,
+    /// Call-site address to typed named target and its number of doubles.
+    pub raw_double_calls: BTreeMap<u64, (Symbol, usize)>,
 }
 
 /// Напечатанный C, спаны покрытия и диагностики печати.
@@ -211,7 +221,7 @@ pub fn emit_c_capped(
     imports: Option<&BTreeMap<u64, String>>,
     max_bytes: usize,
 ) -> Decompiled {
-    emit_c_impl(high, st, sig, addr, bits, types, names, imports, None, None, max_bytes)
+    emit_c_impl(high, st, sig, addr, bits, types, names, imports, None, None, None, max_bytes)
 }
 
 /// [`emit_c_named`] и имена данных образа ([`crate::DataSym`]): строки и
@@ -246,7 +256,55 @@ pub fn emit_c_with_exception_notes(
     data: Option<&crate::DataNames>,
     notes: Option<&CExceptionNotes>,
 ) -> Decompiled {
-    emit_c_impl(high, st, sig, addr, bits, types, names, imports, data, notes, MAX_C_BYTES)
+    emit_c_impl(high, st, sig, addr, bits, types, names, imports, data, notes, None, MAX_C_BYTES)
+}
+
+/// Print C with optional exact native transfer evidence. The PE32 thunk is
+/// independent of a floating C value call: it does not load the arguments or
+/// return value, and cannot change x87 state en route to the imported target.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_c_with_machine_abi(
+    high: &HighFunc,
+    st: &Structured,
+    sig: &Signature,
+    addr: u64,
+    bits: u32,
+    types: Option<&TypeStore>,
+    names: Option<&dyn crate::NameLookup>,
+    imports: Option<&BTreeMap<u64, String>>,
+    data: Option<&crate::DataNames>,
+    notes: Option<&CExceptionNotes>,
+    evidence: &CAbiEvidence<'_>,
+) -> Decompiled {
+    if let Some(thunk) = evidence.thunk
+        && bits == 32
+        && notes.is_none()
+        && let Some(c) = abi_tail::emit(high, st, sig, addr, names, imports, thunk)
+    {
+        return c;
+    }
+    let mut c = emit_c_impl(
+        high,
+        st,
+        sig,
+        addr,
+        bits,
+        types,
+        names,
+        imports,
+        data,
+        notes,
+        Some(&evidence.raw_double_calls),
+        MAX_C_BYTES,
+    );
+    if evidence.thunk.is_some() {
+        c.diagnostics.push(Diagnostic {
+            kind: DiagnosticKind::Refusal,
+            addr,
+            message: "C emission: the PE32 double import jump is not proved bit-transparent".into(),
+        });
+    }
+    c
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -261,6 +319,7 @@ fn emit_c_impl(
     imports: Option<&BTreeMap<u64, String>>,
     data: Option<&crate::DataNames>,
     exception_notes: Option<&CExceptionNotes>,
+    raw_double_calls: Option<&BTreeMap<u64, (Symbol, usize)>>,
     max_bytes: usize,
 ) -> Decompiled {
     let abi = Abi::for_bits(bits);
@@ -279,6 +338,7 @@ fn emit_c_impl(
     let mut p = Printer::new(abi, types, names);
     p.cap = max_bytes;
     p.func_addr = addr;
+    p.raw_double_calls = raw_double_calls;
     p.diagnostics.extend(lowered.diagnostics.iter().cloned());
     p.returns = lowered.returns.clone();
     p.void_returns = lowered.void_returns.clone();
@@ -558,6 +618,8 @@ struct Printer<'a> {
     own_returns: callees::Returns,
     own_convention: convention::Convention,
     callees: vect_ir::ImageHashMap<Symbol, (String, callees::Callee)>,
+    raw_double_calls: Option<&'a BTreeMap<u64, (Symbol, usize)>>,
+    raw_bridges: vect_ir::ImageHashMap<Symbol, String>,
     /// C library functions declared for the text's helpers.
     libc: BTreeSet<&'static str>,
     /// Цели `JumpInd`, которые уходят из функции ([`tail_jumps`]).
