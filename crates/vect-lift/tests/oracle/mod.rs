@@ -12,10 +12,12 @@
 pub use vect_vir_interp::states as state;
 
 mod eval;
+pub mod mutation;
 mod undefined_flags;
 
 use iced_x86::code_asm::{CodeAssembler, CodeLabel, IcedError};
 use iced_x86::{Decoder, DecoderOptions, Instruction};
+use mutation::LiftMutation;
 use remu64::hooks::NoHooks;
 use remu64::memory::{MemoryTrait, OwnedMemory};
 use remu64::{Engine, EngineMode, Flags, Permission, Register as RemuReg, RunStop};
@@ -172,6 +174,8 @@ enum Sabotage {
     Scalar,
     /// Подменить `xmm0`, оставив общие регистры нетронутыми.
     Vector,
+    /// Изменить ровно одну запись в поднятом VIR, а не состояние машины.
+    Lift(LiftMutation),
 }
 
 pub struct Oracle {
@@ -225,6 +229,20 @@ impl Oracle {
         build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
     ) -> Result<(), OracleError> {
         self.run(build, Sabotage::Scalar)
+    }
+
+    /// Compare a single owned fixture with one deliberately wrong lifted write.
+    pub fn check_against_wrong_lift_on_state(
+        &mut self,
+        st: &State,
+        mutation: LiftMutation,
+        build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+    ) -> Result<(), OracleError> {
+        let mut asm = CodeAssembler::new(self.bits).map_err(OracleError::Assemble)?;
+        build(&mut asm).map_err(OracleError::Assemble)?;
+        let code = asm.assemble(CODE).map_err(OracleError::Assemble)?;
+        mutation.validate(self.bits, &code, st)?;
+        self.run_state(&code, Sabotage::Lift(mutation), 0, st)
     }
 
     /// То же, но испорчен векторный регистр, а общие верны.
@@ -429,6 +447,10 @@ impl Oracle {
             lifter.lift(&insn, &mut ir).map_err(OracleError::Lift)?;
             undefined |= undefined_flags(&insn);
         }
+        let ir = match sabotage {
+            Sabotage::Lift(mutation) => mutation.rewrite(&ir)?,
+            _ => ir,
+        };
 
         // Интерпретатор: то же состояние, что и эмулятору. Из флагов —
         // семь, DF в том числе: его читают строковые, пишут `cld`/`std`, а
@@ -466,7 +488,7 @@ impl Oracle {
         // Подменить один регистр после подъёма: сравнение обязано это
         // заметить, иначе оно ничего не сравнивает.
         match sabotage {
-            Sabotage::None => {}
+            Sabotage::None | Sabotage::Lift(_) => {}
             Sabotage::Scalar => {
                 machine.write(&Varnode::reg(0, 8), 0xDEAD_BEEF_DEAD_BEEF).map_err(interp)?;
             }
