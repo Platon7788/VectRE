@@ -35,12 +35,21 @@ use super::*;
 use rustc_hash::FxHashMap;
 use vect_ir::ImageHashSet;
 
+mod reservation;
+pub use reservation::ReservationAccess;
+
 /// See the module documentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OutParam {
     pub index: usize,
     /// Bytes from `*p` written on every return.
     pub size: u16,
+}
+
+#[derive(Default)]
+pub(super) struct ParameterWrites {
+    pub(super) out: Vec<OutParam>,
+    pub(super) reservations: Vec<ReservationAccess>,
 }
 
 /// Where a pointer parameter comes from.
@@ -71,6 +80,7 @@ pub(super) struct Seen<'a, 's> {
     pub(super) calls: &'a ImageHashMap<u64, Vec<ValueId>>,
     pub(super) entries: &'a ImageHashMap<Varnode, ValueId>,
     pub(super) callee: &'a dyn Fn(u64) -> Option<&'s Signature>,
+    pub(super) exit_statuses: &'a [Option<u32>],
 }
 
 pub(super) fn out_params(
@@ -80,9 +90,9 @@ pub(super) fn out_params(
     convention: Convention,
     seen: &Seen<'_, '_>,
     meter: &mut Meter,
-) -> Result<Vec<OutParam>, Exhausted> {
+) -> Result<ParameterWrites, Exhausted> {
     if !frame.balanced || frame.rel.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ParameterWrites::default());
     }
     let defs = super::definitions(ssa, meter)?;
     let kept = kept_slots(ssa, frame, abi, &defs, meter)?;
@@ -94,7 +104,7 @@ pub(super) fn out_params(
         }
     }
     let uses = uses_of(ssa, meter)?;
-    let mut out = Vec::new();
+    let mut result = ParameterWrites::default();
     let mut roots: Vec<_> = exact.into_iter().collect();
     roots.sort_by_key(|(r, _)| match *r {
         Root::Reg(s) => (0, s.offset as i64),
@@ -116,13 +126,20 @@ pub(super) fn out_params(
         };
         let flow = Flow { uses: &uses, exact: &exact, offsets: &offsets, passes: &passes, home };
         let leaks = leaks(ssa, frame, abi, &flow, seen, meter)?;
-        if let Some(size) = written_on_return(ssa, &defs, &exact, &offsets, &writes, &leaks, meter)?
-        {
-            out.push(OutParam { index, size });
+        let exit_statuses =
+            if abi.bits == 32 && !leaks.private_escape { seen.exit_statuses } else { &[] };
+        let proof =
+            written_on_return(ssa, &defs, &flow, &writes, &leaks.sites, exit_statuses, meter)?;
+        if let Some(size) = proof.size {
+            result.out.push(OutParam { index, size });
+        }
+        if let Some(incomplete_statuses) = proof.reservation {
+            result.reservations.push(ReservationAccess { index, incomplete_statuses });
         }
     }
-    out.sort_by_key(|o| o.index);
-    Ok(out)
+    result.out.sort_by_key(|o| o.index);
+    result.reservations.sort_by_key(|o| o.index);
+    Ok(result)
 }
 
 /// Argument slots the function writes only with their own entry value:
@@ -425,6 +442,12 @@ struct Flow<'a> {
     home: Option<i64>,
 }
 
+struct Leaks {
+    sites: Vec<Leak>,
+    /// Also includes paths legacy OutParam permits only *after* a write.
+    private_escape: bool,
+}
+
 /// Where the pointer leaves what this function sees (module
 /// documentation). Every value carrying it (the exact copies,
 /// register assemblies holding it in their low bytes, φ of those) is
@@ -436,12 +459,14 @@ fn leaks(
     flow: &Flow<'_>,
     seen: &Seen<'_, '_>,
     meter: &mut Meter,
-) -> Result<Vec<Leak>, Exhausted> {
+) -> Result<Leaks, Exhausted> {
     let Flow { uses, exact, offsets, passes, home } = *flow;
     let tracked = |v: usize| offsets.get(v).copied().flatten().is_some();
     let mut carrier = exact.to_vec();
     let mut work: Vec<usize> = (0..exact.len()).filter(|&v| exact[v]).collect();
     let mut out: Vec<Leak> = Vec::new();
+    let mut stored_pointer = false;
+    let mut wrote_pointee = false;
     while let Some(v) = work.pop() {
         meter.spend_ops(1)?;
         let mut carry = |o: ValueId, work: &mut Vec<usize>| {
@@ -466,12 +491,17 @@ fn leaks(
                     if home.is_some_and(|k| frame.rel.get(a.index()) == Some(&Rel::Known(k))))
             };
             match op.code {
-                OpCode::Load | OpCode::Store if i == 0 && tracked(v) => {}
+                OpCode::Store if i == 0 && tracked(v) => wrote_pointee = true,
+                OpCode::Load if i == 0 && tracked(v) => {}
                 // `B->b = B->init.b`: the pointer kept in its own object
                 // leaves with the object only.
-                OpCode::Store if i == 1 && tracked(v) && stored_into_itself() => {}
+                OpCode::Store if i == 1 && tracked(v) && stored_into_itself() => {
+                    stored_pointer = true;
+                }
                 // Written back into its own argument slot.
-                OpCode::Store if i == 1 && exact[v] && stored_home() => {}
+                OpCode::Store if i == 1 && exact[v] && stored_home() => {
+                    stored_pointer = true;
+                }
                 // `p + k` handed to a call that writes through it.
                 OpCode::Store if i == 1 && passes.contains_key(&(bi, oi)) => {
                     out.push((bi, passes[&(bi, oi)], true));
@@ -525,8 +555,26 @@ fn leaks(
             }
         }
     }
-    register_args(ssa, abi, seen, &carrier, &mut out, meter)?;
-    Ok(out)
+    register_args(ssa, abi, seen, &carrier, &mut out, false, meter)?;
+    let retained = |v: Varnode| {
+        v.offset == abi.ret_int.offset
+            || abi.ret_hi.is_some_and(|r| r.offset == v.offset)
+            || abi.nonvolatile.iter().any(|r| r.offset == v.offset)
+    };
+    let returns_pointer = ssa.blocks.iter().any(|block| {
+        block.ops.last().is_some_and(|o| o.code == OpCode::Return)
+            && block.live_out_candidates.iter().any(|&(slot, v)| {
+                retained(slot) && carrier.get(v.index()).copied().unwrap_or(false)
+            })
+    });
+    let mut private_escape = !out.is_empty() || stored_pointer || returns_pointer;
+    if abi.bits == 32 && wrote_pointee && !private_escape {
+        // Do not assume a tentative signature excludes implicit ECX/EDX/EAX.
+        let mut implicit = Vec::new();
+        register_args(ssa, abi, seen, &carrier, &mut implicit, true, meter)?;
+        private_escape = !implicit.is_empty();
+    }
+    Ok(Leaks { sites: out, private_escape })
 }
 
 /// Calls the pointer reaches in an argument register: SSA gives a call no
@@ -543,9 +591,13 @@ fn register_args(
     seen: &Seen<'_, '_>,
     carrier: &[bool],
     out: &mut Vec<Leak>,
+    strict: bool,
     meter: &mut Meter,
 ) -> Result<(), Exhausted> {
-    let regs: Vec<Varnode> = abi.int_args.iter().chain(abi.fastcall_args).copied().collect();
+    let mut regs: Vec<Varnode> = abi.int_args.iter().chain(abi.fastcall_args).copied().collect();
+    if strict {
+        regs.push(abi.ret_int);
+    }
     let carries = |v: ValueId| carrier.get(v.index()).copied().unwrap_or(false);
     for (bi, b) in ssa.blocks.iter().enumerate() {
         // Per register: does its current version carry the pointer?
@@ -555,11 +607,12 @@ fn register_args(
             if matches!(op.code, OpCode::Call | OpCode::CallInd) {
                 let sig = (seen.callee)(op.addr);
                 for (r, reg) in regs.iter().enumerate() {
-                    let read = sig.is_none_or(|s| {
-                        s.params
-                            .iter()
-                            .any(|p| matches!(p.loc, ParamLoc::Reg(x) if x.offset == reg.offset))
-                    });
+                    let read = strict
+                        || sig.is_none_or(|s| {
+                            s.params.iter().any(
+                                |p| matches!(p.loc, ParamLoc::Reg(x) if x.offset == reg.offset),
+                            )
+                        });
                     if !read {
                         continue;
                     }
@@ -650,22 +703,30 @@ fn null_when(
 /// Bytes at `*p` written on every path to every return and to every leak,
 /// read by no load before: the length of the written prefix, `None` if
 /// there is none.
+#[derive(Default)]
+struct PointeeProof {
+    size: Option<u16>,
+    // Independent from unconditional OutParam: Some(None) means a safe
+    // loan with no completion claim, not a fully overwritten DWORD.
+    reservation: Option<Option<Vec<u32>>>,
+}
+
 fn written_on_return(
     ssa: &SsaFunc,
     defs: &[Option<(usize, usize)>],
-    exact: &[bool],
-    offsets: &[Option<u8>],
+    flow: &Flow<'_>,
     writes: &[CallWrite],
     leaks: &[Leak],
+    statuses: &[Option<u32>],
     meter: &mut Meter,
-) -> Result<Option<u16>, Exhausted> {
+) -> Result<PointeeProof, Exhausted> {
     const TOP: u64 = u64::MAX;
     let n = ssa.blocks.len();
     let index: FxHashMap<vect_ir::BlockId, usize> =
         ssa.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
     // The offset `k` of an access address `p + k`.
     let at = |o: Option<&Operand>| match o {
-        Some(Operand::Value(v)) => offsets.get(v.index()).copied().flatten(),
+        Some(Operand::Value(v)) => flow.offsets.get(v.index()).copied().flatten(),
         _ => None,
     };
     let width = |op: &SsaOp| -> u16 {
@@ -704,7 +765,7 @@ fn written_on_return(
             && last.code == OpCode::CBranch
             && let [Operand::Const { value: target, .. }, Operand::Value(cond)] =
                 last.inputs.as_slice()
-            && let Some(true_when_null) = null_when(ssa, defs, exact, *cond)
+            && let Some(true_when_null) = null_when(ssa, defs, flow.exact, *cond)
             && succs.len() == 2
             && succs[0] != succs[1]
         {
@@ -718,7 +779,9 @@ fn written_on_return(
             preds[s].push(b);
         }
     }
-    let Some(entry) = index.get(&ssa.entry).copied() else { return Ok(None) };
+    let Some(entry) = index.get(&ssa.entry).copied() else {
+        return Ok(PointeeProof::default());
+    };
     let transfer = |bi: usize, mut m: u64| {
         for (oi, op) in ssa.blocks[bi].ops.iter().enumerate() {
             m |= wrote(bi, oi, op);
@@ -762,6 +825,7 @@ fn written_on_return(
     let mut written = TOP;
     let mut read_first = 0u64;
     let mut returns = 0usize;
+    let mut reservation = reservation::Scan::new(statuses);
     for bi in (0..n).filter(|&b| reached[b]) {
         meter.spend_ops(1)?;
         let mut m = inp[bi];
@@ -772,7 +836,9 @@ fn written_on_return(
                 read_first |= bits(k, width(op)) & !m;
             }
             let before = m;
-            m |= wrote(bi, oi, op);
+            let writes = wrote(bi, oi, op);
+            reservation.wrote(writes);
+            m |= writes;
             if let Some(&after) = leak_at.get(&(bi, oi)) {
                 written &= if after { m } else { before };
             }
@@ -782,15 +848,25 @@ fn written_on_return(
             Some(OpCode::Return) => {
                 returns += 1;
                 written &= m;
+                reservation.returned(bi, m);
             }
             // Leaving the function another way (a tail jump) — no proof.
-            Some(OpCode::Branch | OpCode::BranchInd) if b.succs.is_empty() => return Ok(None),
-            _ => {}
+            Some(OpCode::Branch | OpCode::BranchInd) if b.succs.is_empty() => {
+                return Ok(PointeeProof::default());
+            }
+            // Unknown/out-of-extent alternatives must not authorize the private loan.
+            Some(OpCode::BranchInd) => reservation.unproved_exit(),
+            Some(OpCode::CBranch) if b.succs.len() != 2 => reservation.unproved_exit(),
+            _ if b.succs.is_empty() => reservation.unproved_exit(),
+            _ => (),
         }
     }
     if returns == 0 {
-        return Ok(None);
+        return Ok(PointeeProof::default());
     }
     let size = (written & !read_first).trailing_ones();
-    Ok((size > 0).then(|| u16::try_from(size).unwrap_or(u16::MAX)))
+    Ok(PointeeProof {
+        size: (size > 0).then_some(size as u16),
+        reservation: reservation.finish(read_first),
+    })
 }

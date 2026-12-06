@@ -257,6 +257,7 @@ impl<'a> Builder<'a> {
             .filter(|&s| layout.slot_of(s) == Some(s))
             .collect();
         let mut ssa = SsaFunc::new(layout, entry, func.entry, func.end);
+        ssa.copy_indirect_completeness(cfg);
         let mut ids = Vec::with_capacity(cfg.len());
         for (id, bb) in cfg.blocks() {
             ids.push(id);

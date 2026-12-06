@@ -6,7 +6,7 @@ use vect_ir::{OpCode, Operand, SsaFunc, SsaOp};
 mod out_calls;
 mod popped;
 mod spills;
-pub(crate) use out_calls::{OutArgs, dead_before_read, no_out_args};
+pub(crate) use out_calls::{CallEffects, OutArgs, dead_before_read, no_out_args};
 pub(crate) use popped::never_observed;
 pub(crate) use spills::unread_spills;
 

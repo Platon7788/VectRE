@@ -169,17 +169,43 @@ pub(super) fn fill(
     // stay, the diagnostic says the answer is incomplete.
     let count = signature.params.len();
     let callee_sig = |at: u64| callee_at.get(&at).copied();
-    let seen = out_params::Seen { calls: &calls, entries: &entries, callee: &callee_sig };
+    let mut statuses = Vec::new();
+    if abi.bits == 32
+        && let Some(returns) = reservation_status::checked_returns(ssa, meter)?
+    {
+        let callee_status = |at| callee_sig(at).and_then(|s| s.fixed_x86_status);
+        statuses = reservation_status::exit_statuses(ssa, abi, &defs, &callee_status, meter)?;
+        signature.fixed_x86_status = reservation_status::fixed_status(&returns, &statuses);
+    }
+    let seen = out_params::Seen {
+        calls: &calls,
+        entries: &entries,
+        callee: &callee_sig,
+        exit_statuses: &statuses,
+    };
     match out_params::out_params(ssa, frame, abi, convention, &seen, meter) {
         // `out_params` names a position; the parameter there keeps its index.
         Ok(out) => {
             signature.out_params = out
+                .out
                 .into_iter()
                 .filter_map(|o| {
                     let index = position_of.iter().position(|&p| p == o.index)?;
                     (index < count).then_some(OutParam { index, size: o.size })
                 })
-                .collect()
+                .collect();
+            signature.reservation_access = out
+                .reservations
+                .into_iter()
+                .filter_map(|mut access| {
+                    access.index = position_of.iter().position(|&p| p == access.index)?;
+                    Some(access)
+                })
+                .collect();
+            if !signature.reservation_access.is_empty() {
+                signature.ignores_entry_x86_eax =
+                    reservation_eax::ignores_entry_eax(ssa, abi, meter)?;
+            }
         }
         Err(e) => diagnostics.push(Diagnostic {
             kind: DiagnosticKind::BudgetExhausted,

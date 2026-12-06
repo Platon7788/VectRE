@@ -614,3 +614,237 @@ fn a_known_start_the_function_falls_into_is_a_label() {
     let fall = cfg.block(cfg.block_at(BASE + 0x06).expect("the fall-through block"));
     assert_eq!(fall.succs.as_slice(), [s], "the fall-through into S is an edge");
 }
+
+struct CompressedSwitch {
+    image: Slice,
+    unprotected_byte: Option<u64>,
+    unreadable_byte: Option<u64>,
+    jump: u64,
+    table: u64,
+    remap: u64,
+    case0: u64,
+    case1: u64,
+    unselected: u64,
+}
+
+impl CodeSource for CompressedSwitch {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        let end = addr.checked_add(len as u64)?;
+        if self.unreadable_byte.is_some_and(|byte| (addr..end).contains(&byte)) {
+            return None;
+        }
+        self.image.bytes_at(addr, len)
+    }
+
+    fn is_executable(&self, addr: u64) -> bool {
+        self.image.is_executable(addr)
+    }
+
+    fn is_read_only(&self, addr: u64, len: u64) -> bool {
+        addr.checked_add(len).is_some_and(|end| {
+            self.unprotected_byte.is_none_or(|byte| !(addr..end).contains(&byte))
+        }) && usize::try_from(len).ok().is_some_and(|len| self.image.bytes_at(addr, len).is_some())
+    }
+}
+
+impl CompressedSwitch {
+    fn new(selector_bytes: &[u8]) -> Self {
+        const BASE: u64 = 0x40_1000;
+        const REMAP_PLACEHOLDER: u32 = 0x1666_7711;
+        const TABLE_PLACEHOLDER: u32 = 0x2444_8833;
+        let mut a = CodeAssembler::new(32).expect("assembler");
+        let (mut default, mut jump) = (a.create_label(), a.create_label());
+        let (mut case0, mut case1, mut unselected) =
+            (a.create_label(), a.create_label(), a.create_label());
+        let mut table = a.create_label();
+        a.cmp(eax, 2).unwrap();
+        a.ja(default).unwrap();
+        a.movzx(eax, byte_ptr(eax + REMAP_PLACEHOLDER)).unwrap();
+        a.set_label(&mut jump).unwrap();
+        a.jmp(dword_ptr(eax * 4 + TABLE_PLACEHOLDER)).unwrap();
+        a.set_label(&mut default).unwrap();
+        a.mov(eax, 40).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut case0).unwrap();
+        a.mov(eax, 10).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut unselected).unwrap();
+        a.mov(eax, 30).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut case1).unwrap();
+        a.mov(eax, 20).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut table).unwrap();
+        a.db(&[0; 16]).unwrap(); // three pointer slots and the legacy zero terminator
+        let r = a
+            .assemble_options(BASE, iced_x86::BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)
+            .expect("encodes");
+        let [jump, table, case0, case1, unselected] =
+            [jump, table, case0, case1, unselected].map(|l| r.label_ip(&l).unwrap());
+        let mut bytes = r.inner.code_buffer;
+        let remap = BASE + bytes.len() as u64;
+        for (placeholder, addr) in [(REMAP_PLACEHOLDER, remap), (TABLE_PLACEHOLDER, table)] {
+            let at = bytes
+                .windows(4)
+                .position(|w| w == placeholder.to_le_bytes())
+                .expect("encoded displacement");
+            bytes[at..at + 4].copy_from_slice(&le32(addr));
+        }
+        let offset = (table - BASE) as usize;
+        for (i, addr) in [case0, case1, unselected].into_iter().enumerate() {
+            bytes[offset + i * 4..offset + i * 4 + 4].copy_from_slice(&le32(addr));
+        }
+        // The remap is the very last object, so a short map contains a real
+        // unreadable selector byte, not an implicitly zero-filled slot.
+        bytes.extend_from_slice(selector_bytes);
+        let image = Slice { base: BASE, bytes };
+        Self {
+            image,
+            unprotected_byte: None,
+            unreadable_byte: None,
+            jump,
+            table,
+            remap,
+            case0,
+            case1,
+            unselected,
+        }
+    }
+
+    fn recover(&self, limit: u64) -> vect_ir::Cfg {
+        let dis = Disassembler::new(32).expect("valid bitness");
+        let jump_bytes = self.bytes_at(self.jump, 7).expect("native indexed jump");
+        let insn = dis.decode_insn(&jump_bytes, self.jump);
+        assert_eq!((insn.flow, insn.mem_ref), (Flow::IndirectJump, Some(self.table)));
+        recover_cfg(self, &dis, self.image.base, Some(limit))
+    }
+
+    fn targets(&self, cfg: &vect_ir::Cfg) -> Vec<u64> {
+        let block = cfg.block(cfg.block_at(self.jump).expect("decoded jump block"));
+        let mut starts: Vec<_> = block.succs.iter().map(|&id| cfg.block(id).start).collect();
+        starts.sort_unstable();
+        starts
+    }
+}
+
+#[test]
+fn guarded_compressed_jump_excludes_unselected_pointer_slots() {
+    // All three selector values are admitted, but map to only slots 1 and 0.
+    // Physically present slot 2 is a plausible local body that is never selected.
+    let f = CompressedSwitch::new(&[1, 0, 1]);
+    assert!(f.case0 < f.unselected && f.unselected < f.case1);
+    let cfg = f.recover(f.table);
+    assert_eq!(
+        f.targets(&cfg),
+        [f.case0, f.case1],
+        "the guard and remap admit only the two selected pointer targets"
+    );
+    assert!(cfg.block_at(f.unselected).is_none(), "dead guessed body is not a function exit");
+    assert!(
+        cfg.indirect_targets_complete(f.jump),
+        "every selected pointer is owned, immutable, and covered by the guard"
+    );
+}
+
+#[test]
+fn guarded_compressed_jump_visits_a_selected_slot_after_an_unselected_hole() {
+    let mut f = CompressedSwitch::new(&[2, 0, 2]);
+    let slot1 = (f.table - f.image.base) as usize + 4;
+    f.image.bytes[slot1..slot1 + 4].copy_from_slice(&le32(0x500000));
+    let cfg = f.recover(f.table);
+    assert_eq!(f.targets(&cfg), [f.case0, f.unselected]);
+    assert!(cfg.indirect_targets_complete(f.jump));
+}
+
+#[test]
+fn compressed_jump_with_an_alternate_entry_after_the_comparison_is_not_complete() {
+    for offset in [1, 3] {
+        let mut f = CompressedSwitch::new(&[1, 0, 1]);
+        let start = (f.case0 - f.image.base) as usize;
+        let displacement = (f.image.base + offset) as i64 - (f.case0 + 5) as i64;
+        f.image.bytes[start] = 0xe9;
+        f.image.bytes[start + 1..start + 5].copy_from_slice(&(displacement as i32).to_le_bytes());
+        let cfg = f.recover(f.table);
+        assert!(!cfg.indirect_targets_complete(f.jump), "alternate entry +{offset}");
+    }
+}
+
+#[test]
+fn compressed_jump_with_an_unresolved_indirect_sibling_is_not_complete() {
+    let mut f = CompressedSwitch::new(&[1, 0, 1]);
+    let start = (f.case0 - f.image.base) as usize;
+    f.image.bytes[start..start + 2].copy_from_slice(&[0xff, 0xe0]); // jmp eax
+    let cfg = f.recover(f.table);
+    assert!(!cfg.indirect_targets_complete(f.jump));
+    assert!(!cfg.indirect_targets_complete(f.case0));
+}
+
+#[test]
+fn an_excluded_compressed_target_leaves_only_the_owned_prefix() {
+    let f = CompressedSwitch::new(&[1, 0, 1]);
+    assert!(f.is_executable(f.case1), "the target exists outside the supplied extent");
+    let cfg = f.recover(f.case1);
+    assert_eq!(f.targets(&cfg), [f.case0], "only the existing locally owned prefix is a hint");
+    assert!(cfg.block_at(f.case1).is_none());
+    assert!(!cfg.indirect_targets_complete(f.jump), "the foreign selected target is uncovered");
+}
+
+#[test]
+fn a_selected_known_function_start_outside_an_owned_extent_is_not_a_certificate() {
+    let f = CompressedSwitch::new(&[1, 0, 1]);
+    let dis = Disassembler::new(32).unwrap();
+    let entry = f.image.base;
+    let starts = [f.case1];
+    let extent = vect_analysis::Extent::up_to(None).tail_calls_at(entry, &starts);
+    let cfg =
+        vect_analysis::recover_cfg_in(&f, &dis, entry, extent, &vect_analysis::AllReturn, &|| {
+            false
+        })
+        .unwrap();
+    assert!(!cfg.indirect_targets_complete(f.jump));
+}
+
+#[test]
+fn a_partially_unreadable_selected_pointer_is_not_a_certificate() {
+    let mut f = CompressedSwitch::new(&[1, 0, 1]);
+    f.unreadable_byte = Some(f.table + 6);
+    assert!(f.is_read_only(f.table, 8), "permission is not proof of byte availability");
+    let cfg = f.recover(f.table);
+    assert_eq!(f.targets(&cfg), [f.case0]);
+    assert!(!cfg.indirect_targets_complete(f.jump));
+}
+
+#[test]
+fn a_missing_compressed_remap_byte_keeps_the_legacy_targets_only_as_hints() {
+    let f = CompressedSwitch::new(&[1, 0]);
+    // Both observed selector bytes lead to owned targets. The missing third
+    // byte alone invalidates the proof, without an unowned destination.
+    let cfg = f.recover(f.table);
+    assert_eq!(
+        f.targets(&cfg),
+        [f.case0, f.unselected, f.case1],
+        "a missing selector byte leaves the old pointer-walk hints"
+    );
+    assert!(!cfg.indirect_targets_complete(f.jump), "the unreadable selector byte is uncovered");
+}
+
+#[test]
+fn guarded_compressed_jump_needs_its_code_and_both_tables_to_be_read_only() {
+    let mut f = CompressedSwitch::new(&[1, 0, 1]);
+    assert!(f.is_read_only(f.table, 8) && f.is_read_only(f.remap, 3));
+    for (addr, kind) in
+        [(f.table, "pointer table"), (f.remap, "selector map"), (f.image.base, "guard")]
+    {
+        f.unprotected_byte = Some(addr);
+        let cfg = f.recover(f.table);
+        assert_eq!(
+            f.targets(&cfg),
+            [f.case0, f.unselected, f.case1],
+            "the legacy pointer hints remain with an unprotected {kind}"
+        );
+        assert!(
+            !cfg.indirect_targets_complete(f.jump),
+            "an unprotected {kind} cannot establish exhaustive targets"
+        );
+    }
+}

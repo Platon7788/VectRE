@@ -51,6 +51,22 @@ pub struct BasicBlock {
     pub succs: SmallVec<[BlockId; 2]>,
 }
 
+/// A producer proved that `targets` exhaust the indirect jump at `at`. The
+/// graph stores certificates by increasing `at` and unique, sorted targets.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompleteIndirect {
+    pub at: u64,
+    pub targets: Vec<u64>,
+}
+
+impl CompleteIndirect {
+    pub(crate) fn matches_successor_starts(&self, mut actual: Vec<u64>) -> bool {
+        actual.sort_unstable();
+        actual.dedup();
+        !self.targets.is_empty() && self.targets == actual
+    }
+}
+
 /// Граф потока управления одной функции.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cfg {
@@ -63,6 +79,7 @@ pub struct Cfg {
     /// блока без обхода всех блоков.
     order: Vec<u32>,
     max_end: Vec<u64>,
+    complete_indirects: Vec<CompleteIndirect>,
 }
 
 impl Cfg {
@@ -128,7 +145,41 @@ impl Cfg {
         best.map(BlockId)
     }
 
-    /// Форма хранения (CAS-1): блоки и вход — производные таблицы
+    /// Validated static target sets, in increasing jump address order.
+    pub fn complete_indirects(&self) -> &[CompleteIndirect] {
+        &self.complete_indirects
+    }
+
+    pub fn indirect_targets_complete(&self, jmp_addr: u64) -> bool {
+        self.complete_indirects.binary_search_by_key(&jmp_addr, |cert| cert.at).is_ok()
+    }
+
+    fn matches_complete_indirect(&self, cert: &CompleteIndirect) -> bool {
+        // Unlike block_at, a certificate must not pick a winner when blocks
+        // overlap at the jump address.
+        let at = cert.at;
+        let mut j = self.order.partition_point(|&i| self.blocks[i as usize].start <= at);
+        let mut owner = None;
+        while j > 0 && self.max_end[j - 1] > at {
+            j -= 1;
+            let block = &self.blocks[self.order[j] as usize];
+            if (block.start..block.end).contains(&at) && owner.replace(block).is_some() {
+                return false;
+            }
+        }
+        let Some(block) = owner else { return false };
+        let Some(actual) = block
+            .succs
+            .iter()
+            .map(|succ| self.blocks.get(succ.index()).map(|b| b.start))
+            .collect::<Option<_>>()
+        else {
+            return false;
+        };
+        cert.matches_successor_starts(actual)
+    }
+
+    /// Форма хранения (CAS-1): блоки, вход и доказанные наборы целей — производные таблицы
     /// (`by_start`, порядок, `max_end`) строятся заново в [`Cfg::from_parts`].
     pub fn to_parts(&self) -> CfgParts {
         CfgParts {
@@ -138,11 +189,12 @@ impl Cfg {
                 .map(|b| (b.start, b.end, b.succs.iter().map(|s| s.0).collect()))
                 .collect(),
             entry: self.entry.map(|e| e.0),
+            complete_indirects: self.complete_indirects.clone(),
         }
     }
 
     /// Граф из формы хранения — тот же, что дал [`CfgBuilder::build`] (`==`).
-    /// Преемник или вход вне блоков — `None` (порча, не паника).
+    /// Преемник или вход вне блоков, неверный сертификат — `None` (порча, не паника).
     pub fn from_parts(parts: CfgParts) -> Option<Cfg> {
         let n = parts.blocks.len();
         if n > u32::MAX as usize || parts.entry.is_some_and(|e| e as usize >= n) {
@@ -155,16 +207,25 @@ impl Cfg {
             }
             blocks.push(BasicBlock { start, end, succs: succs.into_iter().map(BlockId).collect() });
         }
-        Some(finish(blocks, parts.entry.map(BlockId)))
+        let mut cfg = finish(blocks, parts.entry.map(BlockId));
+        let certs = parts.complete_indirects;
+        if certs.windows(2).any(|pair| pair[0].at >= pair[1].at)
+            || certs.iter().any(|cert| !cfg.matches_complete_indirect(cert))
+        {
+            return None;
+        }
+        cfg.complete_indirects = certs;
+        Some(cfg)
     }
 }
 
 /// Форма хранения [`Cfg`] (CAS-1): `(start, end, преемники)` по блокам и
-/// индекс входного блока.
+/// индекс входного блока и доказанные полные наборы целей.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CfgParts {
     pub blocks: Vec<(u64, u64, Vec<u32>)>,
     pub entry: Option<u32>,
+    pub complete_indirects: Vec<CompleteIndirect>,
 }
 
 /// Производные таблицы графа по блокам — общее у [`CfgBuilder::build`] и
@@ -179,7 +240,7 @@ fn finish(blocks: Vec<BasicBlock>, entry: Option<BlockId>) -> Cfg {
         m = m.max(blocks[i as usize].end);
         max_end.push(m);
     }
-    Cfg { blocks, entry, by_start, order, max_end }
+    Cfg { blocks, entry, by_start, order, max_end, complete_indirects: Vec::new() }
 }
 
 /// Накопитель CFG.
@@ -189,11 +250,12 @@ fn finish(blocks: Vec<BasicBlock>, entry: Option<BlockId>) -> Cfg {
 pub struct CfgBuilder {
     blocks: Vec<BasicBlock>,
     entry_addr: u64,
+    complete_indirects: Vec<CompleteIndirect>,
 }
 
 impl CfgBuilder {
     pub fn new(entry_addr: u64) -> Self {
-        Self { blocks: Vec::new(), entry_addr }
+        Self { blocks: Vec::new(), entry_addr, complete_indirects: Vec::new() }
     }
 
     pub fn add_block(&mut self, start: u64, end: u64) -> BlockId {
@@ -217,7 +279,15 @@ impl CfgBuilder {
         }
     }
 
-    pub fn build(self) -> Cfg {
+    /// Record a proved exhaustive set. `build` keeps it only if there is one
+    /// certificate for the jump and its final outgoing edges match the set.
+    pub fn mark_complete_indirect(&mut self, jmp_addr: u64, mut targets: Vec<u64>) {
+        targets.sort_unstable();
+        targets.dedup();
+        self.complete_indirects.push(CompleteIndirect { at: jmp_addr, targets });
+    }
+
+    pub fn build(mut self) -> Cfg {
         // Блок, начинающийся с точки входа, — если он есть. Его может не быть:
         // у функции, чья точка входа не декодировалась, блоков нет вовсе.
         // Именно поэтому `entry` здесь `Option`, а не «нулевой за неимением
@@ -225,7 +295,18 @@ impl CfgBuilder {
         // того, кто им воспользуется.
         let entry =
             self.blocks.iter().position(|b| b.start == self.entry_addr).map(|i| BlockId(i as u32));
-        finish(self.blocks, entry)
+        let mut cfg = finish(self.blocks, entry);
+        self.complete_indirects.sort_unstable_by_key(|cert| cert.at);
+        let mut certs = Vec::new();
+        for group in self.complete_indirects.chunk_by(|a, b| a.at == b.at) {
+            if let [cert] = group
+                && cfg.matches_complete_indirect(cert)
+            {
+                certs.push(cert.clone());
+            }
+        }
+        cfg.complete_indirects = certs;
+        cfg
     }
 }
 
@@ -255,5 +336,53 @@ mod tests {
         let mut bad = g.to_parts();
         bad.entry = Some(3);
         assert!(Cfg::from_parts(bad).is_none());
+    }
+
+    #[test]
+    fn exhaustive_indirect_edges_are_canonical_and_roundtrip() {
+        let mut b = CfgBuilder::new(0x20);
+        let entry = b.add_block(0x20, 0x30);
+        let low = b.add_block(0x40, 0x50);
+        let high = b.add_block(0x60, 0x70);
+        b.add_edge(entry, high);
+        b.add_edge(entry, low);
+        b.mark_complete_indirect(0x2a, vec![0x60, 0x40, 0x60]);
+        let cfg = b.build();
+        assert_eq!(
+            cfg.complete_indirects(),
+            &[CompleteIndirect { at: 0x2a, targets: vec![0x40, 0x60] }]
+        );
+        assert!(cfg.indirect_targets_complete(0x2a));
+        assert!(!cfg.indirect_targets_complete(0x29));
+        let parts = cfg.to_parts();
+        assert_eq!(Cfg::from_parts(parts.clone()).unwrap(), cfg);
+
+        for targets in [vec![], vec![0x40], vec![0x60, 0x40], vec![0x40, 0x40, 0x60]] {
+            let mut bad = parts.clone();
+            bad.complete_indirects[0].targets = targets;
+            assert!(Cfg::from_parts(bad).is_none());
+        }
+        let mut bad = parts.clone();
+        bad.complete_indirects.push(parts.complete_indirects[0].clone());
+        assert!(Cfg::from_parts(bad).is_none());
+        let mut bad = parts;
+        bad.complete_indirects[0].at = 0x30;
+        assert!(Cfg::from_parts(bad).is_none());
+    }
+
+    #[test]
+    fn overlapping_blocks_and_duplicate_certificates_do_not_prove_targets() {
+        let mut b = CfgBuilder::new(0x20);
+        let entry = b.add_block(0x20, 0x30);
+        let overlap = b.add_block(0x27, 0x29);
+        let target = b.add_block(0x40, 0x50);
+        b.add_edge(entry, target);
+        b.add_edge(overlap, target);
+        b.mark_complete_indirect(0x21, vec![0x40]);
+        b.mark_complete_indirect(0x21, vec![0x40]);
+        b.mark_complete_indirect(0x27, vec![0x40]);
+        b.mark_complete_indirect(0x2a, vec![0x41]);
+        b.mark_complete_indirect(0x2b, vec![]);
+        assert!(b.build().complete_indirects().is_empty());
     }
 }

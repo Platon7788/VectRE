@@ -222,16 +222,8 @@ fn a_param_is_not_refreshed_from_the_machine_after_a_call() {
             size: 8,
             confidence: Confidence::Confirmed,
         }],
-        ret: None,
-        purge: 0,
-        preserved: vec![],
-        noreturn: false,
-        out_params: Vec::new(),
-        ret_byte_fit: false,
-        ret_pending: false,
-        ret_width_guessed: false,
-        ret_proof: Vec::new(),
         confidence: Confidence::Confirmed,
+        ..Signature::bottom(&abi)
     };
     let p = build_high(&ssa, &Frame::empty(), &abi, &sig, &[], budget());
     assert!(p.done, "{:?}", p.diagnostics);

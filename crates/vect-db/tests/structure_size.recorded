@@ -751,7 +751,7 @@ lua-x64-Od.exe	tmove	3	8	6966	BuilderLimit
 lua-x64-Od.exe	trymt	2	0	2258	BuilderLimit
 lua-x64-Od.exe	txtToken	3	0	2485	BuilderLimit
 lua-x64-Od.exe	utf8_decode	1	19	5710	BuilderLimit
-lua-x86-O2.exe	*	223	10512	1454569
+lua-x86-O2.exe	*	223	10512	1453842
 lua-x86-O2.exe	addliteral	3	71	21382	BuilderLimit
 lua-x86-O2.exe	adjust_assign	1	80	2217	BuilderLimit
 lua-x86-O2.exe	arith	4	34	3244	BuilderLimit
@@ -784,7 +784,7 @@ lua-x86-O2.exe	jumponcond	2	29	3348	BuilderLimit
 lua-x86-O2.exe	l_str2int	7	55	10474	BuilderLimit
 lua-x86-O2.exe	loadProtos	3	11	5026	BuilderLimit
 lua-x86-O2.exe	localstat	7	128	14614	BuilderLimit
-lua-x86-O2.exe	luaB_auxwrap	1	81	3256	BuilderLimit
+lua-x86-O2.exe	luaB_auxwrap	1	81	3015	BuilderLimit
 lua-x86-O2.exe	luaB_close	1	2	1042	BuilderLimit
 lua-x86-O2.exe	luaB_setmetatable	1	0	821	BuilderLimit
 lua-x86-O2.exe	luaB_tonumber	2	69	9399	BuilderLimit
@@ -837,7 +837,7 @@ lua-x86-O2.exe	statement	4	94	28517	BuilderLimit
 lua-x86-O2.exe	str_gsub	8	29	17547	BuilderLimit
 lua-x86-O2.exe	str_rep	3	20	10442	BuilderLimit
 lua-x86-O2.exe	str_sub	1	19	5813	BuilderLimit
-lua-x86-O2.exe	subexpr	4	72	20725	BuilderLimit
+lua-x86-O2.exe	subexpr	4	72	20482	BuilderLimit
 lua-x86-O2.exe	tconcat	1	84	16865	BuilderLimit
 lua-x86-O2.exe	test_then_block	2	88	6657	BuilderLimit
 lua-x86-O2.exe	tinsert	0	117	4519

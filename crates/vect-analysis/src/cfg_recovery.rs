@@ -8,6 +8,7 @@ use crate::CodeSource;
 use crate::discovery::{Bounds, Owner, is_image_base, jump_table, rva_table, table_entries};
 use crate::extent::Extent;
 use crate::noreturn::{AllReturn, CallExits};
+mod table_proof;
 mod table_range;
 use table_range::{CachedTargets, TableCache};
 
@@ -209,10 +210,11 @@ pub(crate) fn recover_cfg_and_insns(
                         &insns,
                         image_base,
                         &owner,
+                        extent,
                         block_start,
                         addr,
                     );
-                    for &t in targets {
+                    for &t in targets.discovery() {
                         if within(t) {
                             leaders.insert(t);
                             queue.push(t);
@@ -251,10 +253,13 @@ pub(crate) fn recover_cfg_and_insns(
                 &insns,
                 image_base,
                 &owner,
+                extent,
                 block_start,
                 jmp,
             );
-            extra.extend(targets.iter().copied().filter(|&t| within(t) && !seen.contains(&t)));
+            extra.extend(
+                targets.discovery().iter().copied().filter(|&t| within(t) && !seen.contains(&t)),
+            );
         }
         if extra.is_empty() {
             break;
@@ -329,10 +334,11 @@ pub(crate) fn recover_cfg_and_insns(
                     &insns,
                     image_base,
                     &owner,
+                    extent,
                     start,
                     addr,
                 );
-                for &t in targets {
+                for &t in &targets.hints {
                     if leaders.contains(&t) {
                         edges.push((start, t));
                     }
@@ -370,8 +376,14 @@ pub(crate) fn recover_cfg_and_insns(
         }
     }
 
-    drop((seen, leaders, tables, sorted, id_of, zero_fill));
-    Some((builder.build(), insns))
+    drop((seen, leaders, sorted, id_of, zero_fill));
+    let cfg = table_proof::certify(
+        builder.build(),
+        &insns,
+        tables.values().filter_map(|t| t.proof.as_ref()),
+        entry,
+    );
+    Some((cfg, insns))
 }
 
 /// Освободить промежуточные структуры прерванного спуска на отдельном
@@ -408,22 +420,49 @@ fn cached_table_targets<'t>(
     insns: &BTreeMap<u64, Insn>,
     image_base: Option<u64>,
     owner: &Owner<'_>,
+    extent: Extent<'_>,
     block_start: u64,
     jmp_addr: u64,
-) -> &'t [u64] {
+) -> &'t CachedTargets {
     let in_block = insns.range(block_start..=jmp_addr).count();
     // A newly decoded branch can bypass a guard outside this block.
+    let candidate = table_proof::recognize(code, dis, insns, jmp_addr);
     let guard_generation = table_range::guard(code, dis, insns, jmp_addr).map(|_| insns.len());
     let fresh = tables.get(&jmp_addr).is_some_and(|cached| {
         cached.in_block == in_block
             && cached.image_base == image_base
             && cached.guard_generation == guard_generation
+            && cached.candidate == candidate
     });
     if !fresh {
-        let targets = table_targets(code, dis, insns, image_base, owner, block_start, jmp_addr);
-        tables.insert(jmp_addr, CachedTargets { in_block, image_base, guard_generation, targets });
+        let hints = table_targets(code, dis, insns, image_base, owner, block_start, jmp_addr);
+        let proof = match tables.get(&jmp_addr).filter(|old| old.candidate == candidate) {
+            Some(old) => old.proof.clone(),
+            None => candidate.and_then(|c| c.read_exact(code, dis, insns, owner, extent)),
+        };
+        let discovery = if let Some(p) = &proof {
+            let mut discovery = hints.clone();
+            discovery.extend_from_slice(&p.targets);
+            discovery.sort_unstable();
+            discovery.dedup();
+            discovery
+        } else {
+            Vec::new()
+        };
+        tables.insert(
+            jmp_addr,
+            CachedTargets {
+                in_block,
+                image_base,
+                guard_generation,
+                hints,
+                candidate,
+                discovery,
+                proof,
+            },
+        );
     }
-    &tables[&jmp_addr].targets
+    &tables[&jmp_addr]
 }
 
 /// Слоты таблицы этого `IndirectJump`: `mem_ref` / `indexed_disp` инструкций

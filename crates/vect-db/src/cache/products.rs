@@ -272,7 +272,8 @@ plain!(StackPurge, 3, "stack_purge", "purge", 13, Now, false, vect_analysis::Sta
 // S1: observed x86 SEH prolog/epilog stack and frame base effects in Low.
 // B1(b): a complete register-carried IAT pointer supplies import return facts.
 // B4.1: only observed bytes of wide arithmetic contribute local inputs.
-plain!(Local, 5, "local_facts", "local", 70, Now, false, LocalFacts);
+// B6: signature payload carries x86 reservation and exact return-status facts.
+plain!(Local, 5, "local_facts", "local", 71, Now, false, LocalFacts);
 // saved-not-args: Calls 17, Sig 20 — слот `Saved` (входное значение
 // сохраняемого регистра) не исходящий аргумент точки вызова, даже если его
 // не сняли (функция кончается невозвратным вызовом).
@@ -561,7 +562,8 @@ plain!(Calls, 6, "call_facts", "calls", 56, Now, false, CallFacts);
 // B1(a): register hypotheses require a write, not just a caller's phi.
 // B1(b): a verified register-carried import can supply the exit declaration.
 // B4.1: unused upper register bytes are not evidence of an input parameter.
-plain!(Sig, 7, "signature", "sig", 77, Later, false, Partial<Signature>);
+// B6: private x86 stack loans do not turn saved ECX into a formal argument.
+plain!(Sig, 7, "signature", "sig", 78, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -611,7 +613,8 @@ impl Product for CfgOf {
     // x87: 6 (см. `NoReturn`).
     // tail-stops: 7 (см. `NoReturn`). tail-labels: 8 (см. `NoReturn`).
     // neighbours: 9 (см. `NoReturn`).
-    const VERSION: u32 = 9;
+    // 10: complete immutable x86 remap tables, persisted with the CFG.
+    const VERSION: u32 = 10;
     const CHECK: Check = Check::Now;
     type Value = Cfg;
     fn encode(v: &Cfg) -> Option<Vec<u8>> {

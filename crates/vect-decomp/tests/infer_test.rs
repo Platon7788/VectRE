@@ -22,15 +22,8 @@ fn win64_rcx() -> Signature {
             confidence: Confidence::Confirmed,
         }],
         ret: Some(Return { kind: ValueKind::Int, size: 4, confidence: Confidence::Confirmed }),
-        purge: 0,
-        preserved: vec![],
-        noreturn: false,
-        out_params: Vec::new(),
-        ret_byte_fit: false,
-        ret_pending: false,
-        ret_width_guessed: false,
-        ret_proof: Vec::new(),
         confidence: Confidence::Confirmed,
+        ..Signature::bottom(&Abi::for_bits(64))
     }
 }
 

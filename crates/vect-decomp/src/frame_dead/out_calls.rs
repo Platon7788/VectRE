@@ -12,14 +12,31 @@ use crate::frame::{Frame, Rel, SlotKind};
 use crate::{Exhausted, Meter};
 use vect_ir::{OpCode, Operand, SsaFunc, SsaOp, ValueId};
 
+mod loan;
+mod loan_words;
+mod status_path;
+
+#[derive(Default)]
+pub(crate) struct CallEffects {
+    pub(crate) written: Vec<(i64, u16)>,
+    pub(crate) loans: Vec<(i64, Option<Vec<u32>>)>,
+    pub(crate) eax_not_input: bool,
+}
+
+impl CallEffects {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.written.is_empty() && self.loans.is_empty()
+    }
+}
+
 /// The stack bytes a call writes through a pointer argument: for the call
 /// op, each `(entry offset of the argument, bytes written)` — the entry
 /// offset as the callee sees it (`[esp+4]` is the first stack argument).
-pub(crate) type OutArgs<'a> = &'a dyn Fn(&SsaOp) -> Vec<(i64, u16)>;
+pub(crate) type OutArgs<'a> = &'a dyn Fn(&SsaOp) -> CallEffects;
 
 /// No call writes through a pointer argument (a lookup without callees).
-pub(crate) fn no_out_args(_: &SsaOp) -> Vec<(i64, u16)> {
-    Vec::new()
+pub(crate) fn no_out_args(_: &SsaOp) -> CallEffects {
+    CallEffects::default()
 }
 
 /// Whether the store `ops[oi]` of block `bi` is overwritten before any read
@@ -63,7 +80,7 @@ pub(crate) fn dead_before_read(
             if !matches!(call.code, OpCode::Call | OpCode::CallInd) {
                 continue;
             }
-            let args = out_args(call);
+            let args = out_args(call).written;
             if args.is_empty() {
                 continue;
             }
@@ -82,12 +99,14 @@ pub(crate) fn dead_before_read(
             }
         }
     }
-    if writing_calls.is_empty() || !confined(ssa, frame, abi, hi, &pushes, meter)? {
-        return Ok(false);
+    if !writing_calls.is_empty() && confined(ssa, frame, abi, hi, &pushes, meter)? {
+        let used = used_loads(ssa, abi, meter)?;
+        let kills = |b: usize, i: usize| writing_calls.contains(&(b, i));
+        if !read_later(ssa, frame, bi, oi, (lo, hi), &kills, &used, meter)? {
+            return Ok(true);
+        }
     }
-    let used = used_loads(ssa, abi, meter)?;
-    let kills = |b: usize, i: usize| writing_calls.contains(&(b, i));
-    Ok(!read_later(ssa, frame, bi, oi, (lo, hi), &kills, &used, meter)?)
+    loan::unobserved(ssa, frame, abi, out_args, (bi, oi), (lo, hi), meter)
 }
 
 /// Whether, on some path from `ops[oi]` of block `bi`, a load of the frame
@@ -278,6 +297,15 @@ pub(super) fn used_loads(
     abi: &crate::Abi,
     meter: &mut Meter,
 ) -> Result<Vec<bool>, Exhausted> {
+    used_loads_with_calls(ssa, abi, false, meter)
+}
+
+fn used_loads_with_calls(
+    ssa: &SsaFunc,
+    abi: &crate::Abi,
+    strict: bool,
+    meter: &mut Meter,
+) -> Result<Vec<bool>, Exhausted> {
     let n = ssa.values.len();
     let mut used = vec![false; n];
     let mut work = Vec::new();
@@ -292,6 +320,7 @@ pub(super) fn used_loads(
     let moves = |code: OpCode| matches!(code, OpCode::Copy | OpCode::Piece | OpCode::SubPiece);
     // How each moved value was made: its op's inputs, or its φ's arguments.
     let mut made_of: Vec<Vec<ValueId>> = vec![Vec::new(); n];
+    let sites = strict.then(|| crate::signature::SiteCtx::new(ssa));
     for b in &ssa.blocks {
         for phi in &b.phis {
             meter.spend_ops(1)?;
@@ -299,8 +328,17 @@ pub(super) fn used_loads(
                 m.extend(phi.args.iter().map(|&(_, a)| a));
             }
         }
-        for o in &b.ops {
+        for (oi, o) in b.ops.iter().enumerate() {
             meter.spend_ops(1)?;
+            if let Some(sites) = &sites
+                && matches!(o.code, OpCode::Call | OpCode::CallInd)
+            {
+                for reg in abi.fastcall_args.iter().copied().chain([abi.ret_int]) {
+                    for v in crate::signature::reaching_in(sites, ssa, b.id, oi, reg) {
+                        mark(v, &mut work);
+                    }
+                }
+            }
             let inputs = o.inputs.iter().filter_map(|i| match i {
                 Operand::Value(v) => Some(*v),
                 Operand::Const { .. } => None,

@@ -53,7 +53,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::hash::{ImageHashMap, ImageHashSet};
-use crate::{BlockId, CallKeeps, OpCode, RegisterLayout, Space, Varnode};
+use crate::{BlockId, CallKeeps, Cfg, CompleteIndirect, OpCode, RegisterLayout, Space, Varnode};
 
 mod control;
 
@@ -181,6 +181,7 @@ pub struct SsaFunc {
     /// Instruction addresses of the stores some load took its value from
     /// directly, ascending: they may be there for nothing else.
     pub spills: Vec<u64>,
+    complete_indirects: Vec<CompleteIndirect>,
 }
 
 impl SsaFunc {
@@ -195,7 +196,38 @@ impl SsaFunc {
             end,
             call_keeps: CallKeeps::default(),
             spills: Vec::new(),
+            complete_indirects: Vec::new(),
         }
+    }
+
+    /// Carry forward proved targets. SSA transforms do not prove any new
+    /// indirects; consumers recheck the branch and edges after normalization.
+    pub fn copy_indirect_completeness(&mut self, cfg: &Cfg) {
+        self.complete_indirects = cfg.complete_indirects().to_vec();
+    }
+
+    pub fn indirect_targets_complete(&self, block: &SsaBlock) -> bool {
+        let Some(known) = self.blocks.get(block.id.index()) else { return false };
+        if !std::ptr::eq(known, block) {
+            return false;
+        }
+        let Some(jmp) = block.ops.last() else { return false };
+        if jmp.code != OpCode::BranchInd || !(block.start..block.end).contains(&jmp.addr) {
+            return false;
+        }
+        let Ok(cert) = self.complete_indirects.binary_search_by_key(&jmp.addr, |cert| cert.at)
+        else {
+            return false;
+        };
+        let Some(actual) = block
+            .succs
+            .iter()
+            .map(|succ| self.blocks.get(succ.index()).map(|b| b.start))
+            .collect::<Option<_>>()
+        else {
+            return false;
+        };
+        self.complete_indirects[cert].matches_successor_starts(actual)
     }
 
     /// Завести новое значение и вернуть его id.

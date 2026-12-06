@@ -204,6 +204,8 @@ mod params;
 mod proof;
 mod reads;
 mod register_evidence;
+mod reservation_eax;
+mod reservation_status;
 mod sites;
 mod summary;
 mod summary_outputs;
@@ -223,7 +225,7 @@ pub use exit_leaves::{exit_call_leaves, kept_candidates};
 use exit_paths::infer_return;
 use exit_points::{exits, noreturn, preserved};
 pub use float_site::xmm_pass_candidates;
-pub use out_params::OutParam;
+pub use out_params::{OutParam, ReservationAccess};
 use params::{Evidence, MAX_PARAMS, arg_index, fill};
 pub use proof::{ProofRole, RetFact, ret_proof_violations};
 pub(crate) use reads::value_read;
@@ -307,6 +309,16 @@ pub struct Signature {
     /// отдавший адрес своей локальной, знает, что вызов её записал.
     #[serde(default)]
     pub out_params: Vec<OutParam>,
+    /// x86 stack-pointer arguments that cannot observe the initial DWORD
+    /// or let its address escape. These are not unconditional out-params.
+    #[serde(default)]
+    pub reservation_access: Vec<ReservationAccess>,
+    /// Exact low EAX on all normal x86 returns, without relying on type hints.
+    #[serde(default)]
+    pub fixed_x86_status: Option<u32>,
+    /// Proof a private-loan callee cannot observe or forward incoming EAX.
+    #[serde(default)]
+    pub ignores_entry_x86_eax: bool,
     /// The integer return's own evidence fits a byte whatever the callers
     /// read — positive evidence at every leaf (`byte_fit::byte_fit`: a byte
     /// written, extended or masked, a constant of a byte, a zero, a callee's
@@ -369,6 +381,9 @@ impl Signature {
             preserved: Vec::new(),
             noreturn: false,
             out_params: Vec::new(),
+            reservation_access: Vec::new(),
+            fixed_x86_status: None,
+            ignores_entry_x86_eax: false,
             ret_byte_fit: false,
             ret_pending: false,
             ret_width_guessed: false,
@@ -674,15 +689,21 @@ struct Exits {
 /// The stack bytes a call to `callee` writes through its pointer arguments
 /// ([`crate::frame_dead::OutArgs`]): each out-parameter of the callee's
 /// signature that lies on the stack, at the entry offset the callee sees.
-pub(crate) fn out_args_of(callee: Option<&Signature>) -> Vec<(i64, u16)> {
-    let Some(sig) = callee else { return Vec::new() };
-    sig.out_params
-        .iter()
-        .filter_map(|o| match sig.params.get(o.index)?.loc {
-            ParamLoc::Stack { offset } => Some((offset, o.size)),
-            ParamLoc::Reg(_) => None,
-        })
-        .collect()
+pub(crate) fn out_args_of(callee: Option<&Signature>) -> crate::frame_dead::CallEffects {
+    let Some(sig) = callee else { return crate::frame_dead::CallEffects::default() };
+    let offset = |index: usize| match sig.params.get(index)?.loc {
+        ParamLoc::Stack { offset } => Some(offset),
+        ParamLoc::Reg(_) => None,
+    };
+    crate::frame_dead::CallEffects {
+        written: sig.out_params.iter().filter_map(|o| Some((offset(o.index)?, o.size))).collect(),
+        loans: sig
+            .reservation_access
+            .iter()
+            .filter_map(|o| Some((offset(o.index)?, o.incomplete_statuses.clone())))
+            .collect(),
+        eax_not_input: sig.ignores_entry_x86_eax,
+    }
 }
 
 // ── Определения значений ─────────────────────────────────────────────────

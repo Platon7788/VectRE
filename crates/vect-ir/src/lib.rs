@@ -15,7 +15,7 @@ mod ssa;
 mod varnode;
 
 pub use call_keeps::CallKeeps;
-pub use cfg::{BasicBlock, BlockId, Cfg, CfgBuilder, CfgParts};
+pub use cfg::{BasicBlock, BlockId, Cfg, CfgBuilder, CfgParts, CompleteIndirect};
 pub use hash::{ImageHashMap, ImageHashSet, ImageHashState};
 pub use layout::RegisterLayout;
 pub use op::{BlockIr, FuncIr, IntrinsicId, Op, OpCode, OpId};

@@ -2,11 +2,24 @@
 use crate::CodeSource;
 use vect_ir::ImageHashMap;
 
+use super::table_proof::{Candidate, ExactTable};
+
 pub(super) struct CachedTargets {
     pub in_block: usize,
     pub image_base: Option<u64>,
     pub guard_generation: Option<usize>,
-    pub targets: Vec<u64>,
+    pub hints: Vec<u64>,
+    pub candidate: Option<Candidate>,
+    /// Also visit the selected slots of candidate tables. They are not yet
+    /// CFG edges: certification must validate the final native graph first.
+    pub discovery: Vec<u64>,
+    pub proof: Option<ExactTable>,
+}
+
+impl CachedTargets {
+    pub(super) fn discovery(&self) -> &[u64] {
+        if self.proof.is_some() { &self.discovery } else { &self.hints }
+    }
 }
 pub(super) type TableCache = ImageHashMap<u64, CachedTargets>;
 use std::collections::BTreeMap;

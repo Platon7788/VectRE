@@ -5,6 +5,9 @@ use iced_x86::{
     OpKind, Register,
 };
 
+mod remap;
+pub use remap::GuardedRemap;
+
 /// Most instructions between the guard and the jump (`push ebx; push esi`
 /// MSVC schedules there).
 pub const MAX_BETWEEN: usize = 4;

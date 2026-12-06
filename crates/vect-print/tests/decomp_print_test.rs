@@ -49,15 +49,9 @@ fn a_signature() -> Signature {
             },
         ],
         ret: Some(Return { kind: ValueKind::Int, size: 4, confidence: Confidence::Hypothesis }),
-        purge: 0,
         preserved: vec![RBX],
-        noreturn: false,
-        out_params: Vec::new(),
-        ret_byte_fit: false,
-        ret_pending: false,
-        ret_width_guessed: false,
-        ret_proof: Vec::new(),
         confidence: Confidence::Hypothesis,
+        ..Signature::bottom(&Abi::for_bits(64))
     }
 }
 
