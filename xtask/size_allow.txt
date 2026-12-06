@@ -8,5 +8,4 @@ crates/vect-db/tests/decomp_query_test.rs 1240
 crates/vect-db/tests/structure_gate.rs 1239
 crates/vect-analysis/tests/oracle2_test.rs 1144
 crates/vect-image/src/pe.rs 1082
-crates/vect-lift/tests/coverage.rs 1043
 crates/vect-deobf/src/vm.rs 1038
