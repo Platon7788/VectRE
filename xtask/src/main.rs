@@ -3,11 +3,12 @@
 //! `xtask` — член воркспейса намеренно: `cargo clippy --workspace` и
 //! `cargo test --workspace` тогда покрывают и сам инструмент.
 
-// `unsafe` — только вызов Win32 `GetDiskFreeSpaceExW` в `disk.rs` (точечный
+// Точечные вызовы Win32 для диска/проверки локального тома (точечный
 // `#[allow]`); `deny`, а не `forbid`, потому что `forbid` не снимается.
 #![deny(unsafe_code)]
 
 mod app_dir;
+mod c_diff;
 mod checks;
 mod compare;
 mod corpus;
@@ -20,6 +21,7 @@ mod library_guard;
 mod msf;
 mod msvc;
 mod outdated;
+mod q0_source;
 mod shots;
 mod size_guard;
 mod split_verify;
@@ -36,11 +38,13 @@ fn main() -> anyhow::Result<()> {
         Some("gates") => checks::gates(&args[1..]),
         Some("measure") => checks::measure(&args[1..]),
         Some("corpus") => corpus::corpus(&args[1..]),
+        Some("c-diff") => c_diff::run(&args[1..]),
         Some("traps") => traps::traps(&args[1..]),
         Some("compare-ghidra") => ghidra::compare_ghidra(&args[1..]),
         Some("compare-ida") => ida::compare_ida(&args[1..]),
         Some("functions-audit") => functions_audit::functions_audit(&args[1..]),
         Some("outdated") => outdated::outdated(&args[1..]),
+        Some("q0-source") => q0_source::run(&args[1..]),
         Some("size") => size_guard::size(&args[1..]),
         Some("shots") => shots::shots(&args[1..]),
         Some("split-verify") => split_verify::split_verify(&args[1..]),
@@ -48,6 +52,8 @@ fn main() -> anyhow::Result<()> {
             eprintln!(
                 "usage: cargo xtask <check [<step>...] | gates [<step>...] | measure [<step>...] | fuzz [image_open|minidump_open] [<secs>] | corpus [--rebuild] [--only <name>] [--strings] [--x87] | traps [--rebuild] | compare-ghidra <exe> [--ghidra <dir>] [--pdb <file>] [--json <file>] [--out <dir>] [--limit <n>] [--c] [--all] | compare-ida <binary> [--ida-export <file>] [--idat <path>] [--ida-db <.i64>] [--pdb <file>] [--listing <file> | --no-names] [--limit <n>] [--json] | functions-audit <exe> | outdated [--offline] | size [--tighten] | shots [--batch <name>] [<scene>...] | split-verify --base <rev> --crate <path>>\n  (got: {other:?})"
             );
+            eprintln!("       cargo xtask q0-source [--only <corpus-name>]");
+            eprintln!("       cargo xtask c-diff --base <rev>");
             std::process::exit(2);
         }
     }

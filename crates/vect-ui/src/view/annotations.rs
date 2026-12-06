@@ -3,12 +3,31 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-#[cfg(doc)]
-use super::FunctionRow;
 use super::functions::row_index_in;
-use super::{LoadState, ViewState, slot_of, va_of};
+use super::{FunctionRow, LoadState, ViewState, slot_of, va_of};
 
 impl ViewState {
+    /// Worker rows carry the overlay at dispatch. A reload or edit between
+    /// dispatch and delivery must win, including the removal of the last name.
+    /// Only the incoming batch is visited; unchanged names are not refolded.
+    pub(crate) fn reconcile_function_overlays(&self, image_id: u64, rows: &mut [FunctionRow]) {
+        let has_overlay = self.overlay.range((image_id, 0)..=(image_id, u64::MAX)).next().is_some();
+        for row in rows {
+            let current = if has_overlay {
+                self.overlay
+                    .get(&(image_id, row.rva))
+                    .map(|name| name.trim())
+                    .filter(|name| !name.is_empty())
+            } else {
+                None
+            };
+            let carried = row.unnamed.as_ref().map(|_| row.name.as_str());
+            if current != carried {
+                row.set_overlay(current);
+            }
+        }
+    }
+
     /// UI-V-2 (аудит 2026-09-23): заменить overlay имён снимком с диска и
     /// **применить** его к строкам Функций — раньше reload менял только
     /// карту, строки / листинг / перекрёстки показывали старые имена. Имя,

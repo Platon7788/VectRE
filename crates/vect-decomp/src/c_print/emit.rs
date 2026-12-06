@@ -29,11 +29,20 @@ pub(super) fn emit_prototype(p: &mut Printer, high: &HighFunc, sig: &Signature, 
             }
         }
         if fp::float_param(p, param) {
-            let ty = if param.size == 4 { "float" } else { "double" };
+            let (ty, bytes) = if param.size == 4 { ("float", 4) } else { ("double", 8) };
+            p.observe(param.into(), DeclType::Float { bytes });
             p.write(&format!("{ty} {}", fp::header_name(p, param)));
             continue;
         }
         let ty = param_type(p, high, param);
+        if p.observations.is_some() {
+            let evidence = if p.param_ty.contains_key(&param.index) {
+                DeclType::Pointer
+            } else {
+                from_hint(param_hint(high, param))
+            };
+            p.observe(param.into(), evidence);
+        }
         p.write(&format!("{ty} a{}", param.index));
     }
     p.write(")");
@@ -43,9 +52,15 @@ pub(super) fn param_type(p: &Printer, high: &HighFunc, param: &crate::signature:
     if let Some(&sid) = p.param_ty.get(&param.index) {
         return struct_ptr_ty(p, sid);
     }
+    c_type(param_hint(high, param), &p.abi)
+}
+
+fn param_hint(high: &HighFunc, param: &crate::signature::Param) -> TypeHint {
     let own = VarOrigin::Param { index: param.index };
-    let var = high.vars.iter().find(|v| v.origin == own);
-    c_type(var.map_or(TypeHint::Unknown { size: param.size }, |v| v.hint), &p.abi)
+    high.vars
+        .iter()
+        .find(|v| v.origin == own)
+        .map_or(TypeHint::Unknown { size: param.size }, |v| v.hint)
 }
 
 pub(super) fn emit_locals(p: &mut Printer, high: &HighFunc) {
@@ -61,6 +76,18 @@ pub(super) fn emit_locals(p: &mut Printer, high: &HighFunc) {
         let name = var_c_name(v);
         if !names.insert(name.clone()) {
             continue;
+        }
+        if p.observations.is_some()
+            && let VarOrigin::Frame { offset } = v.origin
+            && high.aligned_end.is_none()
+            && !p.frame.memory.backed(offset)
+        {
+            let loc = DeclPlace::Frame { offset, storage_bytes: hint_width(v.hint) };
+            let ty = match p.floats.get(&name) {
+                Some(&width) => DeclType::Float { bytes: if width == 4 { 4 } else { 8 } },
+                None => from_hint(v.hint),
+            };
+            p.observe(loc, ty);
         }
         p.write("    ");
         match fp::type_of(p, &name) {

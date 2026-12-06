@@ -12,6 +12,8 @@ sha2.workspace   = true
 # `xtask compare-ghidra`: наши функции (`vect-db`), правда из PDB
 # (`vect-symbols`) и экспорт Ghidra в JSON (`serde_json`).
 vect-db.workspace      = true
+# Q0 measures independently preprocessed C with the same shape parser.
+vect-decomp.workspace  = true
 vect-symbols.workspace = true
 # `xtask functions-audit`: чтение секций/памяти образа и трейт `CodeSource`
 # (`is_executable`, `data_ranges`) для sweep-а слотов указателей в данных.
@@ -25,6 +27,8 @@ serde_json.workspace   = true
 syn.workspace          = true
 quote.workspace        = true
 proc-macro2.workspace  = true
+# DIFF-1: parse the existing workspace lock's TOML library without edit/display features.
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [target.'cfg(windows)'.dependencies]
 # Страж диска (`disk.rs`): `GetDiskFreeSpaceExW`. Фичи — подмножество тех,

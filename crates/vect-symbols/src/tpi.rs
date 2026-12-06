@@ -139,17 +139,47 @@ impl TpiGraph {
 /// Один проход TPI плюс добор примитивов по ссылкам и прототипы процедур
 /// ([`TpiGraph::prototypes`]).
 pub fn pdb_tpi(pdb_bytes: &[u8]) -> Result<TpiGraph, SymbolsError> {
-    read_tpi(pdb_bytes, true)
+    read_tpi(pdb_bytes, true, &[], &[]).map(|(graph, _)| graph)
 }
 
 /// [`pdb_tpi`] without procedure prototypes: the type records alone, for a
 /// type listing that never binds parameters (no pass over the symbol
 /// streams of every module).
 pub fn pdb_tpi_types(pdb_bytes: &[u8]) -> Result<TpiGraph, SymbolsError> {
-    read_tpi(pdb_bytes, false)
+    read_tpi(pdb_bytes, false, &[], &[]).map(|(graph, _)| graph)
 }
 
-fn read_tpi(pdb_bytes: &[u8], with_prototypes: bool) -> Result<TpiGraph, SymbolsError> {
+/// Read TPI with procedure prototypes and additional reference type roots.
+///
+/// A simple type absent from TPI, prototypes and fields is otherwise not
+/// materialized. Any local type indices supplied must come from the same PDB.
+pub fn pdb_tpi_with_roots(pdb_bytes: &[u8], roots: &[u32]) -> Result<TpiGraph, SymbolsError> {
+    read_tpi(pdb_bytes, true, roots, &[]).map(|(graph, _)| graph)
+}
+
+/// Read the types of one PDB and the requested declarations by exact TPI index.
+///
+/// Both input slices contain indices from this PDB, not RVAs or IPI IDs.
+/// Only decodable procedure types enter the returned map; an unavailable,
+/// out-of-range or non-procedure index has no entry. Argument and return
+/// references of accepted prototypes join `local_roots` in the type graph.
+/// This does not scan module symbols or populate [`TpiGraph::prototypes`].
+/// If two procedure records share a body through ICF, both declarations can
+/// coexist in the map without assigning either one to that body by address.
+pub fn pdb_tpi_for_procedures(
+    pdb_bytes: &[u8],
+    local_roots: &[u32],
+    procedure_type_indices: &[u32],
+) -> Result<(TpiGraph, BTreeMap<u32, TpiProto>), SymbolsError> {
+    read_tpi(pdb_bytes, false, local_roots, procedure_type_indices)
+}
+
+fn read_tpi(
+    pdb_bytes: &[u8],
+    with_prototypes: bool,
+    roots: &[u32],
+    procedure_type_indices: &[u32],
+) -> Result<(TpiGraph, BTreeMap<u32, TpiProto>), SymbolsError> {
     let mut pdb = PDB::open(Cursor::new(pdb_bytes))?;
     let ptr_width: u16 = match pdb.debug_information()?.machine_type()? {
         MachineType::Amd64 => 8,
@@ -177,12 +207,16 @@ fn read_tpi(pdb_bytes: &[u8], with_prototypes: bool) -> Result<TpiGraph, Symbols
     // потолка на глубину.
     let prototypes =
         if with_prototypes { procedure_prototypes(&mut pdb, &finder) } else { BTreeMap::new() };
-    let mut work: Vec<u32> = Vec::new();
+    let exact_prototypes: BTreeMap<_, _> = procedure_type_indices
+        .iter()
+        .filter_map(|&idx| prototype(TypeIndex(idx), &finder).map(|proto| (idx, proto)))
+        .collect();
+    let mut work = roots.to_vec();
     for rec in records.values() {
         push_refs(rec, &mut work);
     }
     // Аргументы прототипов (`char *` — примитив вне потока) тоже материализуются.
-    for proto in prototypes.values() {
+    for proto in prototypes.values().chain(exact_prototypes.values()) {
         work.extend(proto.args.iter().copied());
         work.extend(proto.ret);
     }
@@ -198,7 +232,7 @@ fn read_tpi(pdb_bytes: &[u8], with_prototypes: bool) -> Result<TpiGraph, Symbols
         records.insert(idx, rec);
     }
 
-    Ok(TpiGraph { ptr_width, records, prototypes })
+    Ok((TpiGraph { ptr_width, records, prototypes }, exact_prototypes))
 }
 
 /// `S_LPROC32_ID`, `S_GPROC32_ID`, `S_LPROC32_DPC_ID`: их `type_index` —

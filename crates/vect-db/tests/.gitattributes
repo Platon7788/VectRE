@@ -1,0 +1,4 @@
+# Canonical portable Q0 measurements, including a final LF.
+/shape_source.json text eol=lf
+/shape.recorded text eol=lf
+/types.recorded text eol=lf

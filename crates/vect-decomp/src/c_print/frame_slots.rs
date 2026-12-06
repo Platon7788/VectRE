@@ -25,8 +25,16 @@ pub(super) fn emit_frame_slots(p: &mut Printer, high: &HighFunc, sig: &Signature
         {
             continue;
         }
-        p.write("    ");
         let name = slot_c_name(offset);
+        if p.observations.is_some() && high.aligned_end.is_none() && offset < 0 {
+            let loc = DeclPlace::Frame { offset, storage_bytes: size };
+            let ty = match p.floats.get(&name) {
+                Some(&width) => DeclType::Float { bytes: if width == 4 { 4 } else { 8 } },
+                None => DeclType::Unknown,
+            };
+            p.observe(loc, ty);
+        }
+        p.write("    ");
         p.write(fp::type_of(p, &name).unwrap_or_else(|| tname(&p.abi, false, size)));
         p.write(" ");
         p.write(&name);

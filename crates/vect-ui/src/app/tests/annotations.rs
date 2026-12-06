@@ -1,6 +1,130 @@
 //! Правки пользователя: имена, комментарии, перезагрузка проекта.
 
 use super::*;
+use crate::view::FunctionRow;
+
+/// A reopened tab can request discovery before the writer's overlay reload
+/// arrives. Recreate both orders of the first batch and reload, without sleeps.
+fn reopened_tab_keeps_current_names(reload_before_first_batch: bool) {
+    let mut app = app_with_project_image();
+    let path = app.view.active_project().unwrap().to_path_buf();
+    let reload = |overlay| Msg::ProjectOverlayReloaded {
+        path: path.clone(),
+        overlay,
+        comments: BTreeMap::new(),
+        user_functions: BTreeMap::new(),
+    };
+    let base = 0x1400_0000u64;
+    app.handle_msg(reload(BTreeMap::from([
+        ((1, 0x2000), "stale_name".to_owned()),
+        ((1, 0x4000), "stale_second_batch".to_owned()),
+    ])));
+    app.close_sample_tab(1);
+    app.view.push_image_ex(project_tab(1, "a.exe"), true);
+    app.view.set_functions_loading(1);
+
+    let refresh = || {
+        reload(BTreeMap::from([
+            ((1, 0x1000), "committed_name".to_owned()),
+            ((1, 0x3000), "committed_second_batch".to_owned()),
+        ]))
+    };
+    let first = || {
+        vec![
+            FunctionRow::folded(base + 0x1000, base, None, Some("entry_symbol")),
+            FunctionRow::folded(base + 0x2000, base, Some("stale_name"), Some("pdb_symbol")),
+        ]
+    };
+    let second = || {
+        vec![
+            FunctionRow::folded(base + 0x3000, base, None, Some("other_entry")),
+            FunctionRow::folded(
+                base + 0x4000,
+                base,
+                Some("stale_second_batch"),
+                Some("export_name"),
+            ),
+        ]
+    };
+    let partial = |rows| Msg::FunctionsPartial { image_id: 1, bits: 64, base, entry: None, rows };
+    let names = |app: &App, keys: &[u64]| -> Vec<String> {
+        keys.iter().map(|&key| app.harness_row_name(1, base + key).unwrap()).collect()
+    };
+    if reload_before_first_batch {
+        app.handle_msg(refresh());
+    }
+    app.handle_msg(partial(first()));
+    if !reload_before_first_batch {
+        assert_eq!(names(&app, &[0x1000, 0x2000]), ["entry_symbol", "stale_name"]);
+        app.handle_msg(refresh());
+    }
+    assert_eq!(app.view.overlay_name(1, 0x1000), Some("committed_name"));
+    assert_eq!(app.view.overlay_name(1, 0x2000), None);
+    assert_eq!(names(&app, &[0x1000, 0x2000]), ["committed_name", "pdb_symbol"]);
+
+    app.handle_msg(partial(second()));
+    assert!(!app.view.functions_final(1));
+    let keys = [0x1000, 0x2000, 0x3000, 0x4000];
+    let expected = ["committed_name", "pdb_symbol", "committed_second_batch", "export_name"];
+    assert_eq!(names(&app, &keys), expected);
+
+    app.handle_msg(Msg::Functions {
+        image_id: 1,
+        bits: 64,
+        base,
+        entry: None,
+        rows: first().into_iter().chain(second()).collect(),
+    });
+    assert!(app.view.functions_final(1));
+    assert_eq!(names(&app, &keys), expected);
+    assert_eq!(app.names_arc(1)[&(base + 0x1000)], "committed_name");
+}
+
+#[test]
+fn reopened_tab_uses_a_reload_that_arrived_before_its_first_rows() {
+    reopened_tab_keeps_current_names(true);
+}
+
+#[test]
+fn reopened_tab_keeps_current_names_through_partial_and_final_discovery() {
+    reopened_tab_keeps_current_names(false);
+}
+
+#[test]
+fn reopened_tab_clears_the_last_overlay_from_stale_rows() {
+    let mut app = app_with_project_image();
+    let path = app.view.active_project().unwrap().to_path_buf();
+    let reload = |overlay| Msg::ProjectOverlayReloaded {
+        path: path.clone(),
+        overlay,
+        comments: BTreeMap::new(),
+        user_functions: BTreeMap::new(),
+    };
+    let base = 0x1400_0000u64;
+    let rva = 0x1000;
+    let addr = base + rva;
+    let other = ((2, rva), "untouched".to_owned());
+    app.handle_msg(reload(BTreeMap::from([((1, rva), "stale_name".to_owned()), other.clone()])));
+    app.close_sample_tab(1);
+    app.view.push_image_ex(project_tab(1, "a.exe"), true);
+    app.view.set_functions_loading(1);
+    app.handle_msg(reload(BTreeMap::from([other])));
+    assert!(app.view.overlay_of_image(1).is_empty());
+    assert_eq!(app.view.overlay_name(2, rva), Some("untouched"));
+
+    let rows = || vec![FunctionRow::folded(addr, base, Some("stale_name"), Some("export_name"))];
+    app.handle_msg(Msg::FunctionsPartial {
+        image_id: 1,
+        bits: 64,
+        base,
+        entry: None,
+        rows: rows(),
+    });
+    assert_eq!(app.harness_row_name(1, addr).as_deref(), Some("export_name"));
+    app.handle_msg(Msg::Functions { image_id: 1, bits: 64, base, entry: None, rows: rows() });
+    assert_eq!(app.harness_row_name(1, addr).as_deref(), Some("export_name"));
+    assert!(app.view.row_at_addr(1, addr).unwrap().unnamed.is_none());
+}
 
 /// UI-V-2 / UI-C-9: reload после записи MCP меняет имена в строках и
 /// показывает комментарии открытых вкладок сразу; неподтверждённая

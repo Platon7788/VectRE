@@ -704,6 +704,23 @@ pub fn decompile<'db>(
     crate::l2_memo::decompile(db, img, f)
 }
 
+/// Inspect declaration type decisions only on an image with no PDB or persistent cache.
+pub fn observe_decompiled_types<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> Option<(Partial<Decompiled>, Vec<vect_decomp::c_print::TypeObservation>)> {
+    if img.pdb(db).is_some() || img.cache_epoch(db).is_some() {
+        return None;
+    }
+    let mut observed = Vec::new();
+    let c = decompile_with_observer(db, img, f, None, Some(&mut observed));
+    if !c.done {
+        observed.clear();
+    }
+    Some((c, observed))
+}
+
 /// Тело [`decompile`].
 pub(crate) fn decompile_value<'db>(
     db: &'db dyn Db,
@@ -725,6 +742,16 @@ pub fn decompile_with_names<'db>(
     img: ImageInput,
     f: Function<'db>,
     names: Option<&dyn vect_decomp::NameLookup>,
+) -> Partial<Decompiled> {
+    decompile_with_observer(db, img, f, names, None)
+}
+
+fn decompile_with_observer<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+    names: Option<&dyn vect_decomp::NameLookup>,
+    observer: Option<&mut Vec<vect_decomp::c_print::TypeObservation>>,
 ) -> Partial<Decompiled> {
     let _prof = prof_core::profile_scope!("db::decompile", "{:#x}", f.entry(db));
     // MEM-1b: отмена задания (закрытие, выход, сторож памяти) — и на входе
@@ -757,19 +784,37 @@ pub fn decompile_with_names<'db>(
     let data = crate::c_names_query::c_data_names(db, img, f);
     let eh = crate::exception_query::c_exception_notes(db, img, f);
     let c_abi = c_abi::evidence(db, img, f, ssa, &sig.value, &t.value);
-    let mut emitted = vect_decomp::c_print::emit_c_with_machine_abi(
-        &h.value,
-        &st.value,
-        &sig.value,
-        entry,
-        bits,
-        Some(&t.value),
-        names,
-        Some(imports),
-        Some(&data),
-        eh.as_ref(),
-        &c_abi,
-    );
+    let mut emitted = if let Some(observer) = observer {
+        let (c, rows) = vect_decomp::c_print::emit_c_with_type_observations(
+            &h.value,
+            &st.value,
+            &sig.value,
+            entry,
+            bits,
+            Some(&t.value),
+            names,
+            Some(imports),
+            Some(&data),
+            eh.as_ref(),
+            &c_abi,
+        );
+        *observer = rows;
+        c
+    } else {
+        vect_decomp::c_print::emit_c_with_machine_abi(
+            &h.value,
+            &st.value,
+            &sig.value,
+            entry,
+            bits,
+            Some(&t.value),
+            names,
+            Some(imports),
+            Some(&data),
+            eh.as_ref(),
+            &c_abi,
+        )
+    };
     emitted.diagnostics.extend(vect_decomp::precision(ssa));
     let mut p = Partial {
         done: emitted.diagnostics.is_empty(),

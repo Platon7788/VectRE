@@ -123,6 +123,7 @@ pub(in super::super) fn close_function(
     let lines = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
     p.text.insert_str(body, &prefix);
     p.line += lines;
+    p.observation_prefix(body_line, lines);
     for span in p.spans.iter_mut().filter(|span| span.line >= body_line) {
         span.line += lines;
     }

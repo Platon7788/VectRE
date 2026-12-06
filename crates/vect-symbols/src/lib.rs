@@ -14,6 +14,10 @@
 //! Типы агрегатов — [`pdb_tpi`]: один проход TPI в граф `LF_STRUCTURE` /
 //! `LF_POINTER` / примитивов. Арену `TypeStore` собирает `vect-types`;
 //! `pdb2` в декомпилятор не копируется.
+//!
+//! Локальные наблюдения — [`pdb_procedure_locals`]: исходные координаты
+//! секций PDB, тип и записанные компилятором диапазоны хранения. Этот вход
+//! для сверки не подключает PDB к анализу образа.
 
 #![forbid(unsafe_code)]
 
@@ -25,10 +29,24 @@ use pdb2::{
 
 mod function_symbols;
 mod identity;
+mod locals;
+mod source_lines;
 mod tpi;
 pub use function_symbols::pdb_function_symbols;
 pub use identity::{PdbIdentity, pdb_identity};
-pub use tpi::{TpiField, TpiGraph, TpiProto, TpiRec, pdb_tpi, pdb_tpi_types};
+pub use locals::{
+    PdbCodeOffset, PdbCodeRange, PdbFrameEvidence, PdbFrameProcedure, PdbLocal, PdbLocalLifetime,
+    PdbLocalLocation, PdbLocalOrigin, PdbLocalRole, PdbLocalStorage, PdbProcedureLocals,
+    PdbProcedurePrototype, pdb_procedure_locals,
+};
+pub use source_lines::{
+    PdbSourceFile, PdbSourceMap, PdbSourceProcedure, PdbSourceSection, PdbSourceUnit,
+    pdb_source_map,
+};
+pub use tpi::{
+    TpiField, TpiGraph, TpiProto, TpiRec, pdb_tpi, pdb_tpi_for_procedures, pdb_tpi_types,
+    pdb_tpi_with_roots,
+};
 
 /// Функция, как её описывает PDB.
 #[derive(Clone, Debug, PartialEq, Eq)]

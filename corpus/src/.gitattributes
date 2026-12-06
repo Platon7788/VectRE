@@ -1,0 +1,3 @@
+# These are compiler inputs with byte-exact C13 checksums in the corpus PDBs.
+**/*.c -text
+**/*.h -text

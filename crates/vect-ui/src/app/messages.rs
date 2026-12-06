@@ -271,20 +271,22 @@ impl App {
                 // множество App со своим после discovery (одинаковое — ничего).
                 self.push_seeds(image_id);
             }
-            Msg::FunctionsPartial { image_id, rows, .. } => {
+            Msg::FunctionsPartial { image_id, mut rows, .. } => {
                 // Live fill while discovery is still naming functions. The image
                 // is not in the worker's `opened` yet: no snapshots until `Functions`.
+                self.view.reconcile_function_overlays(image_id, &mut rows);
                 self.view.extend_functions_partial(image_id, rows);
                 self.xrefs.remove(&image_id);
                 self.xrefs_requested.retain(|(img, _), _| *img != image_id);
             }
-            Msg::Functions { image_id, bits, base, entry, rows } => {
+            Msg::Functions { image_id, bits, base, entry, mut rows } => {
                 self.image_state_mut(image_id).finish();
                 self.view.set_image_meta(image_id, bits, base);
                 // D4-D2: entry уходит внутрь `set_functions` — тот пишет её
                 // на ImageTab (single source of truth). Отдельного `insert`
                 // в App больше нет.
                 let n = rows.len();
+                self.view.reconcile_function_overlays(image_id, &mut rows);
                 self.view.set_functions(image_id, rows, entry);
                 self.xrefs.remove(&image_id);
                 self.xrefs_requested.retain(|(img, _), _| *img != image_id);

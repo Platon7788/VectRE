@@ -44,6 +44,7 @@ impl<'a> Printer<'a> {
             text: String::new(),
             spans: Vec::new(),
             symbols: Vec::new(),
+            observations: None,
             line: 1,
             col: 1,
             abi,

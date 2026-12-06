@@ -64,6 +64,9 @@ mod lanes;
 mod liveness;
 mod loops;
 mod memory;
+mod observations;
+use observations::{AtLine, from_hint, hint_width};
+pub use observations::{DeclPlace, DeclType, TypeObservation};
 mod param_copies;
 mod param_proof;
 mod printer;
@@ -221,7 +224,7 @@ pub fn emit_c_capped(
     imports: Option<&BTreeMap<u64, String>>,
     max_bytes: usize,
 ) -> Decompiled {
-    emit_c_impl(high, st, sig, addr, bits, types, names, imports, None, None, None, max_bytes)
+    emit_c_impl(high, st, sig, addr, bits, types, names, imports, None, None, None, max_bytes, None)
 }
 
 /// [`emit_c_named`] и имена данных образа ([`crate::DataSym`]): строки и
@@ -256,7 +259,21 @@ pub fn emit_c_with_exception_notes(
     data: Option<&crate::DataNames>,
     notes: Option<&CExceptionNotes>,
 ) -> Decompiled {
-    emit_c_impl(high, st, sig, addr, bits, types, names, imports, data, notes, None, MAX_C_BYTES)
+    emit_c_impl(
+        high,
+        st,
+        sig,
+        addr,
+        bits,
+        types,
+        names,
+        imports,
+        data,
+        notes,
+        None,
+        MAX_C_BYTES,
+        None,
+    )
 }
 
 /// Print C with optional exact native transfer evidence. The PE32 thunk is
@@ -276,11 +293,73 @@ pub fn emit_c_with_machine_abi(
     notes: Option<&CExceptionNotes>,
     evidence: &CAbiEvidence<'_>,
 ) -> Decompiled {
+    emit_c_machine(high, st, sig, addr, bits, types, names, imports, data, notes, evidence, None)
+}
+
+/// Print exactly as [`emit_c_with_machine_abi`] and observe the type decisions
+/// at retained declarations. The side channel never becomes part of C output
+/// or the persistent representation of [`Decompiled`]. The caller must
+/// isolate the input from PDB evidence before using this as an accuracy test.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_c_with_type_observations(
+    high: &HighFunc,
+    st: &Structured,
+    sig: &Signature,
+    addr: u64,
+    bits: u32,
+    types: Option<&TypeStore>,
+    names: Option<&dyn crate::NameLookup>,
+    imports: Option<&BTreeMap<u64, String>>,
+    data: Option<&crate::DataNames>,
+    notes: Option<&CExceptionNotes>,
+    evidence: &CAbiEvidence<'_>,
+) -> (Decompiled, Vec<TypeObservation>) {
+    let mut observed = Vec::new();
+    let c = emit_c_machine(
+        high,
+        st,
+        sig,
+        addr,
+        bits,
+        types,
+        names,
+        imports,
+        data,
+        notes,
+        evidence,
+        Some(&mut observed),
+    );
+    (c, observed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_c_machine(
+    high: &HighFunc,
+    st: &Structured,
+    sig: &Signature,
+    addr: u64,
+    bits: u32,
+    types: Option<&TypeStore>,
+    names: Option<&dyn crate::NameLookup>,
+    imports: Option<&BTreeMap<u64, String>>,
+    data: Option<&crate::DataNames>,
+    notes: Option<&CExceptionNotes>,
+    evidence: &CAbiEvidence<'_>,
+    observed: Option<&mut Vec<TypeObservation>>,
+) -> Decompiled {
     if let Some(thunk) = evidence.thunk
         && bits == 32
         && notes.is_none()
         && let Some(c) = abi_tail::emit(high, st, sig, addr, names, imports, thunk)
     {
+        // The narrow writer already checked every physical stack formal
+        // against the prototype it actually printed, before returning `c`.
+        if let Some(sink) = observed {
+            sink.extend(sig.params.iter().map(|param| TypeObservation {
+                place: param.into(),
+                ty: DeclType::Float { bytes: 8 },
+            }));
+        }
         return c;
     }
     let mut c = emit_c_impl(
@@ -296,6 +375,7 @@ pub fn emit_c_with_machine_abi(
         notes,
         Some(&evidence.raw_double_calls),
         MAX_C_BYTES,
+        observed,
     );
     if evidence.thunk.is_some() {
         c.diagnostics.push(Diagnostic {
@@ -321,6 +401,7 @@ fn emit_c_impl(
     exception_notes: Option<&CExceptionNotes>,
     raw_double_calls: Option<&BTreeMap<u64, (Symbol, usize)>>,
     max_bytes: usize,
+    observed: Option<&mut Vec<TypeObservation>>,
 ) -> Decompiled {
     let abi = Abi::for_bits(bits);
     let orig = high;
@@ -435,6 +516,10 @@ fn emit_c_impl(
     memory::declare_helpers(&mut p, sig);
     fp::declare(&mut p, high, sig);
     callees::declare(&mut p, high, st, sig);
+    // Forward prototypes are already printed; start at the actual definition.
+    if observed.is_some() {
+        p.observations = Some(Vec::new());
+    }
     let (body, body_line) = (p.text.len(), p.line);
     emit_header(&mut p, high, sig, addr);
     let locals = p.text.len();
@@ -453,6 +538,12 @@ fn emit_c_impl(
     defined::check(&mut p, high);
     defined::check_parameter_writes(&mut p);
     unused::remove(&mut p, body, locals);
+    if !p.truncated
+        && let Some(sink) = observed
+        && let Some(tape) = p.observations.take()
+    {
+        sink.extend(tape.into_iter().map(|row| row.value));
+    }
     p.finish()
 }
 
@@ -596,6 +687,7 @@ struct Printer<'a> {
     text: String,
     spans: Vec<Span>,
     symbols: Vec<SymbolSpan>,
+    observations: Option<Vec<AtLine>>,
     line: u32,
     col: u32,
     abi: Abi,

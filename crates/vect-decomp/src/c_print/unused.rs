@@ -87,6 +87,7 @@ pub(super) fn remove(p: &mut Printer, body: usize, locals: std::ops::Range<usize
     kept.extend(
         declarations.lines().map(|l| declared_local(l).is_none_or(|name| used.contains(name))),
     );
+    p.observation_filter(&kept);
     if kept.iter().all(|k| *k) {
         return;
     }

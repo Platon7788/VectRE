@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use super::CheckSkip;
+use super::lex::{ident_continue, ident_start, is_ident};
 mod abi_tail;
 mod frame_memory;
 pub(super) use frame_memory::escaped_to_callee;
@@ -324,12 +325,6 @@ fn declaration(line: &str) -> Option<(&str, Option<&str>)> {
     (is_ident(name) && name.len() < left.len()).then_some((name, init))
 }
 
-fn is_ident(s: &str) -> bool {
-    let mut cs = s.chars();
-    cs.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 /// Имя похоже на локальную печати: `vN…`, `aN`, `sN`, `s_mN`.
 fn local_like(s: &str) -> bool {
     let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
@@ -393,12 +388,12 @@ impl Parser {
                 }
                 continue;
             }
-            if !(c.is_ascii_alphabetic() || c == b'_') {
+            if !ident_start(c) {
                 k += 1;
                 continue;
             }
             let start = k;
-            while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+            while k < b.len() && ident_continue(b[k]) {
                 k += 1;
             }
             let before = expr[..start].trim_end();

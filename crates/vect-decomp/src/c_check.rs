@@ -32,7 +32,14 @@
 //! грамматике, расхождение видно сразу (ворота `c_honesty_gate`).
 
 mod flow;
+mod lex;
 mod parse;
+mod shape;
+
+pub use shape::{
+    CFunctionHeader, CPrintedShape, CReadability, CShape, CShapeError, c_function_headers,
+    c_function_shapes, c_printed_shape,
+};
 #[cfg(test)]
 mod tests;
 
