@@ -27,8 +27,14 @@ The combined buffers and explicit output space are limited to 64 KiB.
 bounded hexadecimal previews of buffer arguments. `stopped` reports a run
 that did not return, with no return register or result buffers.
 Invalid input and setup refusals are errors. Lower `--steps` to set a tighter
-instruction ceiling; the command also bounds guest runtime, API calls and
-host bytes that back guest mappings. It runs once, without retry.
+instruction ceiling. Set tighter operation limits with `--wall-ms 1000`,
+`--api-calls 64`, or `--host-payload-bytes 67108864`. Host payload means
+backing bytes for guest mappings, not total process memory. Limits outside
+the supported range are refused, not silently clamped. It runs once,
+without retry.
+
+For `emulate_request`, `emulate_status`, and operator-enabled `emulate_once`,
+see [MCP tools for one PE call](mcp.md#предложение-запуска-pe-функции).
 
 This command opens only the selected PE and runs guest code in Remu.
 The input path is explicitly chosen by the user; ordinary file links and

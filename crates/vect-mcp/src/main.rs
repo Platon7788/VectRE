@@ -49,6 +49,13 @@ struct Cli {
     /// С `--stdio`: не присоединяться к GUI, всегда отдельный сервер.
     #[arg(long, requires = "stdio")]
     headless: bool,
+    /// Operator-approved, absolute local PE. This starts a dedicated stdio
+    /// handler and leaves every other VectRE tool off this connection.
+    #[arg(long, value_name = "PE", requires_all = ["stdio", "headless", "allow_emulate_va"], conflicts_with_all = ["no_token", "module_files"])]
+    allow_emulate_file: Option<std::path::PathBuf>,
+    /// Exact operator-approved absolute VA (hex); no later target selection.
+    #[arg(long, value_name = "HEX", requires = "allow_emulate_file", value_parser = parse_approved_va)]
+    allow_emulate_va: Option<u64>,
     /// Имя агента — подпись его записей и строк журнала (`--stdio`; по HTTP
     /// имя даёт ключ агента).
     #[arg(long, value_name = "AGENT")]
@@ -123,7 +130,16 @@ async fn serve() -> anyhow::Result<()> {
     let cli = Cli::parse();
     // MEM-1b: сторож памяти и Job Object; прошлый запуск, кончившийся
     // посреди вызова, — в журнал.
-    let (governor, lines) = vect_perf::governor::install_for_host(cli.memory_ceiling);
+    let (governor, lines) = if cli.allow_emulate_file.is_some() {
+        // The dedicated connection must not read or write ordinary app crumbs.
+        let (governor, _job) = vect_perf::governor::install(
+            vect_perf::governor::ceiling_for(cli.memory_ceiling),
+            None,
+        );
+        (governor, Vec::new())
+    } else {
+        vect_perf::governor::install_for_host(cli.memory_ceiling)
+    };
     for (i, line) in lines.iter().enumerate() {
         if i == 0 {
             tracing::info!("{line}");
@@ -137,6 +153,14 @@ async fn serve() -> anyhow::Result<()> {
 }
 
 async fn serve_with(cli: Cli) -> anyhow::Result<()> {
+    match (cli.allow_emulate_file.as_ref(), cli.allow_emulate_va) {
+        (Some(file), Some(entry)) if cli.stdio && cli.headless && cli.module_files.is_empty() => {
+            // No discovery, bridge, ordinary router or module provider in this branch.
+            return vect_mcp::serve_approved_stdio(file.clone(), entry).await;
+        }
+        (None, None) => {}
+        _ => bail!("operator approval requires --stdio --headless and both approval flags"),
+    }
     if let Some(done) = keys_and_check(&cli).await {
         return done;
     }
@@ -338,6 +362,14 @@ async fn keys_and_check(cli: &Cli) -> Option<anyhow::Result<()>> {
     Some(done)
 }
 
+fn parse_approved_va(text: &str) -> Result<u64, &'static str> {
+    let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("expected an absolute hexadecimal VA");
+    }
+    u64::from_str_radix(digits, 16).map_err(|_| "expected an absolute hexadecimal VA")
+}
+
 /// `--token`: правило [`vect_mcp::http::check_token`].
 fn parse_token(s: &str) -> Result<String, String> {
     vect_mcp::http::check_token(s).map(|()| s.to_owned())
@@ -371,4 +403,45 @@ fn install_panic_hook() {
             eprintln!("thread '{thread}' panicked at {location}: {msg}\n{backtrace}");
         }
     }));
+}
+
+#[cfg(test)]
+mod approval_flag_tests {
+    use super::*;
+
+    #[test]
+    fn approval_flags_require_dedicated_stdio_and_both_operator_values() {
+        for bad in [
+            &[
+                "vectre-mcp",
+                "--stdio",
+                "--allow-emulate-file",
+                "D:/authored.exe",
+                "--allow-emulate-va",
+                "401000",
+            ][..],
+            &["vectre-mcp", "--stdio", "--headless", "--allow-emulate-file", "D:/authored.exe"],
+            &["vectre-mcp", "--allow-emulate-va", "401000"],
+            &[
+                "vectre-mcp",
+                "--allow-emulate-file",
+                "D:/authored.exe",
+                "--allow-emulate-va",
+                "401000",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(bad.iter().copied()).is_err(), "{bad:?}");
+        }
+        let cli = Cli::try_parse_from([
+            "vectre-mcp",
+            "--stdio",
+            "--headless",
+            "--allow-emulate-file",
+            "D:/authored.exe",
+            "--allow-emulate-va",
+            "0x401000",
+        ])
+        .unwrap();
+        assert_eq!(cli.allow_emulate_va, Some(0x401000));
+    }
 }

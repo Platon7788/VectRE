@@ -34,6 +34,10 @@ pub struct Authed {
     /// Имя ключа агента, которым вошёл запрос; `None` — общий токен или
     /// дверь без токена. `bridge` — ключ моста `vectre-mcp --stdio`.
     pub key: Option<String>,
+    /// The exact named record, not provided for the shared or bridge door.
+    pub key_generation: Option<crate::credentials::KeyGeneration>,
+    /// The listener verified its shared bearer token (not an anonymous door).
+    pub shared_token: bool,
     /// Заявленное имя ([`AGENT_HEADER`]), очищенное ([`clean_name`]).
     pub claimed: Option<String>,
     /// Pid моста ([`BRIDGE_HEADER`]).

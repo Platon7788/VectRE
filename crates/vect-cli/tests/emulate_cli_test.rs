@@ -168,6 +168,38 @@ fn rejects_invalid_requests_and_never_uses_other_commands_disk_options() {
     refused(&not_pe.invoke(X64, &[]), "non-PE");
 }
 
+#[test]
+fn explicit_operation_budgets_are_admitted_or_refused_by_resource() {
+    let fixture = Scratch::new(pe_fixture::x64().with_text(ADD_X64.to_vec()).build());
+    returned(
+        &fixture
+            .invoke(X64, &["--arg", "19", "--arg", "23", "--wall-ms", "4999", "--api-calls", "1"]),
+        "rax=0x2a",
+    );
+    let lowered = fixture.invoke(X64, &["--host-payload-bytes", "1"]);
+    refused(&lowered, "host backing limit at environment setup");
+    assert!(
+        String::from_utf8_lossy(&lowered.stderr)
+            .contains("reason=host_memory_limit stage=environment_setup limit=1")
+    );
+
+    let not_pe = Scratch::new(b"not a PE".to_vec());
+    for (flag, value, reason) in [
+        ("--wall-ms", "0", "wall_ms: requested zero"),
+        ("--api-calls", "1025", "api_calls: requested 1025 exceeds the host ceiling 1024"),
+        (
+            "--host-payload-bytes",
+            "536870913",
+            "host_payload_bytes: requested 536870913 exceeds the host ceiling 536870912",
+        ),
+    ] {
+        let out = not_pe.invoke(X64, &[flag, value]);
+        refused(&out, flag);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(reason) && !stderr.contains("not_pe"), "{stderr}");
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn emulate_does_not_harvest_existing_app_breadcrumbs() {

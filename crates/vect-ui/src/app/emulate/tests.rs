@@ -2,11 +2,34 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
+fn request_from_agent(entry: u64) -> Arc<vect_mcp::EmulationProposal> {
+    let limits = vect_image::emulate::budget::RequestedLimits {
+        instructions: Some(12),
+        ..Default::default()
+    }
+    .validate()
+    .unwrap();
+    let request = Request {
+        entry,
+        abi: Some(Convention::Win64),
+        args: vec![
+            vect_image::emulate::Argument::Word(19),
+            vect_image::emulate::Argument::Word(23),
+        ],
+        steps: limits.instructions(),
+    };
+    Arc::new(vect_mcp::EmulationProposal::new(request, limits, "agent:test".into()))
+}
+
 fn dialog(code: &[u8], arguments: &str, steps: u64) -> Emulation {
     let bytes = crate::pe_fixture::x64().with_text(code.to_vec()).build();
     let image = Arc::new(Image::open_bytes(&bytes).unwrap());
-    let target =
-        Target { id: 1, entry: image.base() + u64::from(crate::pe_fixture::TEXT_RVA), image };
+    let target = Target {
+        id: 1,
+        entry: image.base() + u64::from(crate::pe_fixture::TEXT_RVA),
+        image,
+        label: "add.exe".into(),
+    };
     Emulation {
         dialog: Some(Dialog {
             target,
@@ -15,8 +38,11 @@ fn dialog(code: &[u8], arguments: &str, steps: u64) -> Emulation {
             arguments: arguments.into(),
             invalid: None,
             result: None,
+            proposal: None,
+            budget: RequestedLimits::default(),
         }),
         inflight: None,
+        pending: None,
     }
 }
 
@@ -83,4 +109,38 @@ fn closing_the_source_requests_cancellation_and_drops_the_stale_result() {
     assert!(state.inflight.is_some(), "closing the tab is not worker completion");
     wait_for_worker(&mut state);
     assert!(state.dialog.is_none());
+}
+
+#[test]
+fn reviewing_a_remote_request_cannot_start_execution_without_run() {
+    let mut state = dialog(&[0x8b, 0xc1, 0x03, 0xc2, 0xc3], "", MAX_STEPS);
+    let target = state.dialog.take().unwrap().target;
+    let proposal = request_from_agent(target.entry);
+    assert!(state.offer(target, 7, Arc::clone(&proposal)));
+    assert!(proposal.is_pending());
+    state.review_pending();
+    assert!(state.dialog.is_some());
+    assert_eq!(state.dialog.as_ref().unwrap().target.scope_label(Locale::En), "Tab 1 · add.exe");
+    assert!(state.inflight.is_none(), "opening review already ran guest code");
+    assert!(proposal.is_pending(), "opening review already approved the proposal");
+
+    state.start(&egui::Context::default(), Locale::En);
+    wait_for_worker(&mut state);
+    assert!(!proposal.is_pending());
+    assert!(matches!(
+        state.dialog.as_ref().unwrap().result,
+        Some(Completion::Answer(Ok(Outcome::Returned { value: 42, .. })))
+    ));
+}
+
+#[test]
+fn a_closed_source_expires_a_pending_request_without_starting_a_worker() {
+    let mut state = dialog(&[0xc3], "", MAX_STEPS);
+    let target = state.dialog.take().unwrap().target;
+    let proposal = request_from_agent(target.entry);
+    assert!(state.offer(target, 7, Arc::clone(&proposal)));
+    state.forget_image(1);
+    assert!(!proposal.is_pending());
+    assert!(state.pending.is_none());
+    assert!(state.inflight.is_none());
 }

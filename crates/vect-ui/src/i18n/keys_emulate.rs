@@ -29,6 +29,10 @@ macro_rules! emulate_keys {
             EmulateReturned => ("Функция вернулась", "Function returned"),
             EmulateStopped => ("Остановлено без возврата", "Stopped without returning"),
             EmulateRefused => ("Запуск отклонён", "Run refused"),
+            EmulateCredentialRevoked => (
+                "Ключ агента отозван или не удалось его подтвердить. Функция не запускалась.",
+                "The agent credential was revoked or could not be verified. The function was not run.",
+            ),
             EmulateWorkerFailed => ("Фоновый запуск завершился ошибкой", "Background execution failed"),
             EmulateStepLimit => ("лимит инструкций", "instruction limit"),
             EmulateWallLimit => ("лимит времени", "time limit"),
@@ -41,6 +45,16 @@ macro_rules! emulate_keys {
             EmulateOtherStop => ("эмулятор не подтвердил возврат", "emulator did not confirm a return"),
             EmulateExecuted => ("Инструкций: {n}", "Instructions: {n}"),
             EmulateBuffer => ("Аргумент {n} · {shown}/{len} байт", "Argument {n} · {shown}/{len} bytes"),
+            EmulateAgentOffer => ("{agent} предлагает выполнить функцию {address}", "{agent} requests execution of function {address}"),
+            EmulateReview => ("Посмотреть запрос…", "Review request…"),
+            EmulateDecline => ("Отклонить", "Decline"),
+            EmulateBudgetSummary => ("{steps} инструкций · {wall} мс · {calls} вызовов API · {bytes} байт памяти", "{steps} instructions · {wall} ms · {calls} API calls · {bytes} bytes backing"),
+            EmulateProposalExpired => ("Запрос больше не действителен", "The proposal is no longer active"),
+            EmulateTargetScope => ("Вкладка {tab} · {image}", "Tab {tab} · {image}"),
+            EmulateBudgetOptions => ("Остальные лимиты", "More limits"),
+            EmulateBudgetWall => ("Время, мс", "Time, ms"),
+            EmulateBudgetCalls => ("Вызовы API", "API calls"),
+            EmulateBudgetBacking => ("Память хоста для гостя, байт", "Guest backing memory, bytes"),
             $($($more)*)?
         }
     };

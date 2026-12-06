@@ -209,6 +209,7 @@ pub fn is_write(tool: &str) -> bool {
             | "gui_focus"
             | "gui_message"
             | "close_request"
+            | "emulate_request"
             | "analysis_control"
     )
 }
@@ -476,6 +477,7 @@ impl Pending {
         let Some(journal) = self.journal.take() else { return };
         let seq = journal.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let write = self.kind != CallKind::Resource && is_write(&self.name);
+        let error = if crate::emulation::is_tool(&self.name) { String::new() } else { error };
         journal.sink.record(CallRecord {
             seq,
             at: self.at,

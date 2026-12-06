@@ -33,6 +33,7 @@ pub mod diagnostics;
 mod disasm_read;
 mod dump;
 pub mod gui;
+mod gui_emulation;
 pub mod gui_requests;
 pub mod heaps;
 mod image;

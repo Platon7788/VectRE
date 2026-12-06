@@ -3,6 +3,7 @@
 //! No file provider, host path, saved state or simulated `World` is attached.
 
 mod args;
+pub mod budget;
 mod refusal;
 
 pub use args::{Argument, parse_argument};
@@ -16,17 +17,14 @@ use rdex::facts::{
 };
 
 use crate::Image;
+use budget::{LimitResource, RequestedLimits, ValidatedLimits};
 
 /// Maximum instruction budget an interactive caller can request.
-pub const MAX_STEPS: u64 = 1_000_000;
+pub const MAX_STEPS: u64 = LimitResource::Instructions.ceiling();
 /// Maximum number of arguments.
 pub const MAX_ARGUMENTS: usize = 32;
 const MAX_BUFFER_BYTES: usize = 64 << 10;
 const PREVIEW_BYTES: usize = 256;
-const CALLS: u64 = 1_024;
-// Includes Remu's already-backed process regions, not just guest allocations.
-const GUEST_HOST_BYTES: u64 = 512 << 20;
-const WALL: Duration = Duration::from_secs(5);
 
 /// Calling convention for the chosen PE function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,11 +81,23 @@ pub fn run_image(
     request: Request,
     cancel: Option<CancelProbe>,
 ) -> Result<Outcome, Refusal> {
-    admit(&request, &cancel)?;
+    let limits = default_operation_limits(request.steps)?;
+    run_image_with_limits(image, request, limits, cancel)
+}
+
+/// Like [`run_image`], with an already admitted operation budget. A request
+/// cannot replace the admitted instruction count by editing `Request::steps`.
+pub fn run_image_with_limits(
+    image: &Image,
+    request: Request,
+    limits: ValidatedLimits,
+    cancel: Option<CancelProbe>,
+) -> Result<Outcome, Refusal> {
+    admit(&request, limits, cancel.as_ref())?;
     let pe = image.pe().ok_or(Refusal::NotPe)?;
     let process =
         PeProcess::from_image("selected.exe", pe.clone()).map_err(|_| Refusal::EnvironmentSetup)?;
-    run_process(process, request, cancel)
+    run_process(process, request, limits, cancel)
 }
 
 /// Run from owned file bytes using the strict loader. The bytes are dropped
@@ -97,15 +107,43 @@ pub fn run_file_bytes(
     request: Request,
     cancel: Option<CancelProbe>,
 ) -> Result<Outcome, Refusal> {
-    admit(&request, &cancel)?;
-    let process = PeProcess::from_bytes("selected.exe", &bytes).map_err(|_| Refusal::NotPe)?;
-    drop(bytes);
-    run_process(process, request, cancel)
+    let limits = default_operation_limits(request.steps)?;
+    run_file_bytes_with_limits(bytes, request, limits, cancel)
 }
 
-fn admit(request: &Request, cancel: &Option<CancelProbe>) -> Result<(), Refusal> {
+/// Like [`run_file_bytes`], with an already admitted operation budget. Budget
+/// mismatch or a pre-existing cancellation is refused before PE construction.
+pub fn run_file_bytes_with_limits(
+    bytes: Vec<u8>,
+    request: Request,
+    limits: ValidatedLimits,
+    cancel: Option<CancelProbe>,
+) -> Result<Outcome, Refusal> {
+    admit(&request, limits, cancel.as_ref())?;
+    let process = PeProcess::from_bytes("selected.exe", &bytes).map_err(|_| Refusal::NotPe)?;
+    drop(bytes);
+    run_process(process, request, limits, cancel)
+}
+
+fn default_operation_limits(steps: u64) -> Result<ValidatedLimits, Refusal> {
+    RequestedLimits { instructions: Some(steps), ..RequestedLimits::default() }
+        .validate()
+        .map_err(|_| Refusal::CallLimit)
+}
+
+fn admit(
+    request: &Request,
+    limits: ValidatedLimits,
+    cancel: Option<&CancelProbe>,
+) -> Result<(), Refusal> {
+    if request.steps != limits.instructions() {
+        return Err(Refusal::InstructionLimitMismatch {
+            requested: request.steps,
+            validated: limits.instructions(),
+        });
+    }
     request.validate()?;
-    if cancel.as_ref().is_some_and(|stop| stop()) {
+    if cancel.is_some_and(|stop| stop()) {
         return Err(Refusal::Cancelled);
     }
     Ok(())
@@ -114,6 +152,7 @@ fn admit(request: &Request, cancel: &Option<CancelProbe>) -> Result<(), Refusal>
 fn run_process(
     process: PeProcess,
     request: Request,
+    operation: ValidatedLimits,
     cancel: Option<CancelProbe>,
 ) -> Result<Outcome, Refusal> {
     let image = process.image();
@@ -125,7 +164,7 @@ fn run_process(
     }
 
     let mut limits = EmulateLimits::default();
-    limits.max_steps = request.steps;
+    limits.max_steps = operation.instructions();
     limits.max_returned = MAX_BUFFER_BYTES;
     let mut call = Call::new(request.entry, abi).limits(limits);
     let mut buffers = Vec::new();
@@ -151,10 +190,10 @@ fn run_process(
     }
 
     let mut options = EmulateOptions::new().with_budget(Budget {
-        instructions: Some(request.steps),
-        wall_time: Some(WALL),
-        calls: Some(CALLS),
-        host_bytes: Some(GUEST_HOST_BYTES),
+        instructions: Some(operation.instructions()),
+        wall_time: Some(Duration::from_millis(operation.wall_ms())),
+        calls: Some(operation.api_calls()),
+        host_bytes: Some(operation.host_payload_bytes()),
     });
     if let Some(cancel) = cancel {
         options = options.with_cancel(cancel);

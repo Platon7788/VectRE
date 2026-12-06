@@ -272,6 +272,9 @@ pub enum AgentCmd {
     /// вкладки — через шлюз записей агента (на паузе записей — отказ).
     /// Ответ — `Done { changed, .. }`.
     Analysis { tab: TabRef, pause: bool, origin: String },
+    /// Ask the operator to review one immutable emulation proposal. Sending
+    /// this command never starts a guest; only the local GUI approval can.
+    Emulate { tab: TabRef, proposal: Arc<crate::EmulationProposal> },
 }
 
 /// Чем стал `gui_goto` (MCP-1, модель внимания).

@@ -23,6 +23,9 @@ mod minidump;
 mod pe_fixture;
 #[path = "contract_test/schema.rs"]
 mod schema;
+mod contract_test {
+    pub(super) mod emulation;
+}
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -161,6 +164,8 @@ fn payload(tool: &str) -> Payload {
         "gui_open" => Fields(&["image", "path", "tab", "in_project"]),
         "close_request" | "close_status" => Fields(&["ticket", "decision", "path", "origin"]),
         "analysis_control" => Fields(&["image", "paused", "changed"]),
+        "emulate_request" => Fields(&["ticket", "decision"]),
+        "emulate_status" => Fields(&["decision"]),
         other => panic!("{other}: no entry in `payload` - decide where its answer lives"),
     }
 }
@@ -740,15 +745,8 @@ async fn classes_shapes(
 #[tokio::test(flavor = "multi_thread")]
 async fn every_gui_host_tool_has_a_payload_row_and_gui_tools_fit_their_schemas() {
     let exe = corpus("calls-x64-O2.exe");
-    let link = vect_mcp::testkit::FakeGuiLink::new();
-    let ws = std::sync::Arc::new(vect_mcp::Workspace::gui(link.clone()));
-    let live = common::start_server(
-        vect_mcp::VectServer::new(ws),
-        vect_mcp::HttpConfig { token: None, port: 0, ..Default::default() },
-        rmcp::model::ClientCapabilities::default(),
-    )
-    .await;
-    link.open_tab(&exe).unwrap();
+    let (link, live) = contract_test::emulation::start_gui().await;
+    let tab = link.open_tab(&exe).unwrap();
     let tools = live.client.list_all_tools().await.unwrap();
     let schemas: Map<String, Value> = tools
         .iter()
@@ -776,6 +774,7 @@ async fn every_gui_host_tool_has_a_payload_row_and_gui_tools_fit_their_schemas()
     checked(&live, &schemas, &mut seen, "images", json!({})).await;
     let now = checked(&live, &schemas, &mut seen, "gui_context", json!({})).await;
     assert_eq!(now["current"]["image"], "calls-x64-O2.exe", "{now}");
+    contract_test::emulation::check(&link, &live, &schemas, &mut seen, tab, main).await;
     let since = now["view_version"].clone();
     let idle = checked(
         &live,

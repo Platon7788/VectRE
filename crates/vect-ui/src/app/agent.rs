@@ -445,6 +445,7 @@ impl App {
     }
 
     fn apply_host(&mut self, want: Option<HostConfig>) {
+        self.emulation.expire_agent_reviews();
         if let Some(h) = &mut self.agent.hosting
             && let Some(old) = h.link.take()
         {
@@ -576,6 +577,18 @@ impl App {
             // MCP-2: просьба закрыть — решает человек (вид, не проект).
             AgentCmd::CloseRequest { tab, origin } => {
                 self.agent_close_request(env, tab, &origin);
+            }
+            AgentCmd::Emulate { tab, proposal } => {
+                let reply = if let Err(why) = self.live_tab(tab) {
+                    AgentReply::Gone(why)
+                } else if self.offer_emulation(tab, proposal) {
+                    AgentReply::Done { changed: true, change: None }
+                } else {
+                    AgentReply::Refused(
+                        "not a current PE function or already awaiting review".into(),
+                    )
+                };
+                env.reply(reply);
             }
             // MCP-2: пауза автоанализа — через политику записей агента.
             AgentCmd::Analysis { tab, pause, .. } => {

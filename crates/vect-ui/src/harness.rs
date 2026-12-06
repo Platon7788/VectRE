@@ -222,6 +222,16 @@ impl GuiHarness {
         self.run(|app| app.harness_host()).into()
     }
 
+    /// Simulate the operator reviewing a pending proposal and pressing Run.
+    pub fn approve_emulation(&self) -> bool {
+        self.run(App::harness_approve_emulation)
+    }
+
+    /// A completed local review reports whether the originating credential was revoked.
+    pub fn emulation_credential_revoked(&self) -> Option<bool> {
+        self.run(|app| app.harness_emulation_credential_revoked())
+    }
+
     /// Ждать устойчивого состояния хоста (не `Starting` / `Stopping`).
     pub fn wait_host(&self, limit: Duration) -> HostState {
         self.wait(limit, |app| match app.harness_host() {

@@ -20,6 +20,7 @@
 //! свой каталог, файлы пользователя не трогаются), иначе папка exe, если в
 //! неё можно писать (переносная установка), иначе `%LOCALAPPDATA%\VectRE`.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -48,6 +49,55 @@ pub struct KeyInfo {
     /// Последнее предъявление (обновляется раз за запуск процесса).
     #[serde(default)]
     pub last_used: Option<u64>,
+}
+
+/// Opaque proof of the particular credential that authenticated a request.
+/// A key name (and even its numeric id) can be reused after deletion.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeyGeneration {
+    path: PathBuf,
+    name: String,
+    id: u64,
+    verifier: String,
+}
+
+impl std::fmt::Debug for KeyGeneration {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("KeyGeneration").finish_non_exhaustive()
+    }
+}
+
+impl KeyGeneration {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn matches(&self, key: &KeyInfo) -> bool {
+        key.id == self.id
+            && key.name == self.name
+            && same(key.secret_sha256.as_bytes(), self.verifier.as_bytes())
+    }
+
+    /// Recheck from a fresh read of the host's own file. This neither consults
+    /// the timestamp cache nor writes `last_used`. Failure to read or decode
+    /// the store means that the delayed authorization cannot be established.
+    pub(crate) fn is_current(&self) -> bool {
+        const MAX_PROOF_FILE_BYTES: u64 = 4 << 20;
+        let mut open = std::fs::OpenOptions::new();
+        open.read(true);
+        let Ok(file) = vect_perf::recorded_path::open_own(&self.path, &open) else { return false };
+        if !file.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_PROOF_FILE_BYTES) {
+            return false;
+        }
+        let mut bytes = Vec::new();
+        if file.take(MAX_PROOF_FILE_BYTES + 1).read_to_end(&mut bytes).is_err()
+            || bytes.len() as u64 > MAX_PROOF_FILE_BYTES
+        {
+            return false;
+        }
+        serde_json::from_slice::<File>(&bytes)
+            .is_ok_and(|file| file.keys.iter().any(|key| self.matches(key)))
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -326,38 +376,42 @@ impl Credentials {
     /// `last_used` — только его, в свежий файл.
     #[must_use]
     pub fn verify(&self, secret: &str) -> Option<String> {
+        self.verify_generation(secret).map(|key| key.name)
+    }
+
+    pub(crate) fn verify_generation(&self, secret: &str) -> Option<KeyGeneration> {
         let hash = sha_hex(secret);
-        let name = {
+        let proof = {
             let mut st = self.state();
             self.refresh(&mut st);
-            let name = st
-                .keys
-                .iter()
-                .find(|k| same(k.secret_sha256.as_bytes(), hash.as_bytes()))
-                .map(|k| k.name.clone())?;
-            if st.touched.contains(&name) {
-                return Some(name);
+            let key = st.keys.iter().find(|k| same(k.secret_sha256.as_bytes(), hash.as_bytes()))?;
+            let proof = KeyGeneration {
+                path: self.path.clone(),
+                name: key.name.clone(),
+                id: key.id,
+                verifier: hash,
+            };
+            if st.touched.contains(&proof.name) {
+                return Some(proof);
             }
-            st.touched.push(name.clone());
-            name
+            st.touched.push(proof.name.clone());
+            proof
         };
         let t = now();
         let saved = self.update(|keys| {
-            let key = keys
-                .iter_mut()
-                .find(|k| k.name == name && same(k.secret_sha256.as_bytes(), hash.as_bytes()));
+            let key = keys.iter_mut().find(|k| proof.matches(k));
             Ok(key.map_or((false, false), |k| {
                 k.last_used = Some(t);
                 (true, true)
             }))
         });
         match saved {
-            Ok(true) => Some(name),
+            Ok(true) => Some(proof),
             Ok(false) => None, // отозван между чтением и записью
             Err(KeyError::Corrupt { .. }) => None,
             Err(e) => {
                 tracing::warn!(%e, "credentials.json: last_used not saved");
-                Some(name)
+                Some(proof)
             }
         }
     }
@@ -386,6 +440,34 @@ mod tests {
             .join("credentials.json");
         let _ = std::fs::remove_file(&p);
         p
+    }
+
+    #[test]
+    fn a_delayed_proof_is_read_only_and_refuses_a_reused_name_and_id() {
+        let path = tmp("delayed-proof");
+        let listener = Credentials::load(&path);
+        let admin = Credentials::load(&path);
+        let secret = admin.add("reviewer").unwrap();
+        let old = listener.verify_generation(&secret).unwrap();
+        let recorded = std::fs::read(&path).unwrap();
+        assert!(old.is_current());
+        assert_eq!(std::fs::read(&path).unwrap(), recorded);
+        assert!(!format!("{old:?}").contains(&old.verifier));
+        assert!(admin.remove("reviewer").unwrap());
+        assert!(!old.is_current());
+
+        let replacement = admin.add("reviewer").unwrap();
+        let new = listener.verify_generation(&replacement).unwrap();
+        assert_eq!(old.name, new.name);
+        assert_eq!(old.id, new.id, "the current store can reuse the last removed id");
+        assert_ne!(old, new);
+        assert!(!old.is_current());
+        assert!(new.is_current());
+
+        std::fs::write(&path, b"not-json").unwrap();
+        assert!(!new.is_current(), "an unreadable or malformed store grants no proof");
+        assert_eq!(std::fs::read(&path).unwrap(), b"not-json");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

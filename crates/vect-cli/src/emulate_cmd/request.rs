@@ -9,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use clap::builder::TypedValueParser;
 use clap::error::ErrorKind;
 use clap::{Args, ValueEnum};
+use vect_image::emulate::budget::{LimitError, RequestedLimits, ValidatedLimits};
 use vect_image::emulate::{Argument, Convention, MAX_STEPS, Request, parse_argument};
 
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -29,17 +30,35 @@ pub(crate) struct Options {
     /// Maximum guest instructions for the call.
     #[arg(long, default_value_t = MAX_STEPS, value_parser = clap::value_parser!(u64).range(1..=MAX_STEPS))]
     pub(super) steps: u64,
+    /// Guest execution wall-time limit in milliseconds; default 5000.
+    #[arg(long)]
+    wall_ms: Option<u64>,
+    /// Maximum emulated API calls; default 1024.
+    #[arg(long)]
+    api_calls: Option<u64>,
+    /// Host backing bytes charged by the guest engine; default 512 MiB.
+    #[arg(long)]
+    host_payload_bytes: Option<u64>,
 }
 
 impl Options {
-    pub(super) fn into_request(self) -> (PathBuf, Request) {
+    pub(super) fn into_request(
+        self,
+    ) -> std::result::Result<(PathBuf, Request, ValidatedLimits), LimitError> {
+        let limits = RequestedLimits {
+            instructions: Some(self.steps),
+            wall_ms: self.wall_ms,
+            api_calls: self.api_calls,
+            host_payload_bytes: self.host_payload_bytes,
+        }
+        .validate()?;
         let request = Request {
             entry: self.entry,
             abi: self.abi.map(Into::into),
             args: self.args,
-            steps: self.steps,
+            steps: limits.instructions(),
         };
-        (self.path, request)
+        Ok((self.path, request, limits))
     }
 }
 
@@ -203,7 +222,7 @@ mod tests {
                 Argument::Out(4),
             ]
         );
-        cli.into_request().1.validate().unwrap();
+        cli.into_request().unwrap().1.validate().unwrap();
     }
 
     #[test]

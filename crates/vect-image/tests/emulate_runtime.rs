@@ -6,9 +6,13 @@ mod pe_fixture;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rdex::facts::{CancelProbe, ProbeEnding};
+use rdex::facts::{BudgetResource, CancelProbe, ProbeEnding};
 use vect_image::Image;
-use vect_image::emulate::{Argument, Outcome, Refusal, Request, run_image};
+use vect_image::emulate::budget::RequestedLimits;
+use vect_image::emulate::{
+    Argument, Outcome, Refusal, Request, run_file_bytes_with_limits, run_image,
+    run_image_with_limits,
+};
 
 fn request(image: &Image, args: Vec<Argument>, steps: u64) -> Request {
     Request { entry: image.base() + u64::from(pe_fixture::TEXT_RVA), abi: None, args, steps }
@@ -73,4 +77,65 @@ fn cancel_during_guest_loop_has_no_return_even_after_eax_is_set() {
         Err(Refusal::Cancelled)
     ));
     assert!(calls.load(Ordering::Relaxed) > 16);
+}
+
+fn arithmetic_pe() -> (Vec<u8>, Image) {
+    // Win64: mov eax,ecx; add eax,edx; ret.
+    let bytes = pe_fixture::x64().with_text(vec![0x8b, 0xc1, 0x03, 0xc2, 0xc3]).build();
+    let image = Image::open_bytes(&bytes).unwrap();
+    (bytes, image)
+}
+
+#[test]
+fn validated_defaults_and_a_lower_instruction_limit_use_the_same_real_pe() {
+    let (bytes, image) = arithmetic_pe();
+    let args = || vec![Argument::Word(19), Argument::Word(23)];
+    let defaults = RequestedLimits::default().validate().unwrap();
+    let call = request(&image, args(), defaults.instructions());
+    let legacy = run_image(&image, call.clone(), None).unwrap();
+    assert!(matches!(legacy, Outcome::Returned { register: "rax", value: 42, .. }));
+    assert_eq!(run_image_with_limits(&image, call.clone(), defaults, None).unwrap(), legacy);
+    assert_eq!(run_file_bytes_with_limits(bytes, call, defaults, None).unwrap(), legacy);
+
+    // The guest computes 42, but the limit still prevents a return.
+    let lower =
+        RequestedLimits { instructions: Some(2), ..RequestedLimits::default() }.validate().unwrap();
+    assert!(matches!(
+        run_image_with_limits(&image, request(&image, args(), 2), lower, None),
+        Ok(Outcome::Stopped {
+            ending: ProbeEnding::StepLimit { .. }
+                | ProbeEnding::BudgetExhausted { resource: BudgetResource::Instructions, .. },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn lower_host_payload_limit_refuses_environment_setup_without_a_result() {
+    let (_, image) = arithmetic_pe();
+    let limit = RequestedLimits { host_payload_bytes: Some(1), ..RequestedLimits::default() }
+        .validate()
+        .unwrap();
+    let call = request(&image, vec![Argument::Word(19), Argument::Word(23)], limit.instructions());
+    assert!(matches!(
+        run_image_with_limits(&image, call, limit, None),
+        Err(Refusal::Budget {
+            stage: "environment_setup",
+            resource: BudgetResource::HostMemory,
+            limit: 1,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_request_cannot_change_validated_instructions_in_either_loader() {
+    let (_, image) = arithmetic_pe();
+    let lower =
+        RequestedLimits { instructions: Some(2), ..RequestedLimits::default() }.validate().unwrap();
+    let call = request(&image, vec![], 3);
+    let expected = Err(Refusal::InstructionLimitMismatch { requested: 3, validated: 2 });
+    assert_eq!(run_image_with_limits(&image, call.clone(), lower, None), expected);
+    // Refuse the mismatch before attempting to interpret even invalid bytes.
+    assert_eq!(run_file_bytes_with_limits(vec![0], call, lower, None), expected);
 }

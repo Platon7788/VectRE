@@ -299,7 +299,8 @@ impl Shared {
         let tab = match cmd {
             AgentCmd::Goto { tab, .. }
             | AgentCmd::Highlight { tab, .. }
-            | AgentCmd::Focus { tab, .. } => Some(*tab),
+            | AgentCmd::Focus { tab, .. }
+            | AgentCmd::Emulate { tab, .. } => Some(*tab),
             _ => None,
         };
         if let Some(tab) = tab
@@ -369,6 +370,11 @@ impl Shared {
                 let changed = t.paused != *pause;
                 t.paused = *pause;
                 AgentReply::Done { changed, change: None }
+            }
+            // Deliberately never starts the guest. The fixture may decide
+            // the captured proposal explicitly through its local Rust handle.
+            AgentCmd::Emulate { proposal, .. } => {
+                AgentReply::Done { changed: proposal.is_pending(), change: None }
             }
             _ => return AgentReply::Done { changed: false, change: None },
         };
@@ -681,6 +687,7 @@ impl GuiLink for FakeGuiLink {
                 | AgentCmd::Focus { .. }
                 | AgentCmd::Message { .. }
                 | AgentCmd::CloseRequest { .. }
+                | AgentCmd::Emulate { .. }
                 | AgentCmd::Analysis { .. } => shared.view(&cmd),
                 AgentCmd::UndoOrigin { project, .. } => {
                     if lock(&shared.inner).projects.iter().any(|p| &p.path == project) {

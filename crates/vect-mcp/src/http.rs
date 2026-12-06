@@ -37,7 +37,7 @@ use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 
 use crate::VectServer;
 use crate::caller::{AGENT_HEADER, Authed, BRIDGE_HEADER, BRIDGE_KEY, DEFAULT_KEY, clean_name};
-use crate::credentials::Credentials;
+use crate::credentials::{Credentials, KeyGeneration};
 use crate::sessions::{
     BoundedSessions, MAX_SESSIONS, ONE_SHOT_IDLE, REQUEST, RequestInfo, SessionBook,
 };
@@ -144,19 +144,27 @@ fn admits(token: &str, header: Option<&str>) -> bool {
             .is_some_and(|t| same_secret(t.as_bytes(), token.as_bytes()))
 }
 
+#[derive(Default)]
+struct Admission {
+    key: Option<String>,
+    generation: Option<KeyGeneration>,
+}
+
 /// Кто вошёл (см. модуль); `None` — дверь закрыта для этого запроса.
-fn admit(door: &Door, header: Option<&str>) -> Option<Option<String>> {
+fn admit(door: &Door, header: Option<&str>) -> Option<Admission> {
     if door.open {
-        return Some(None);
+        return Some(Admission::default());
     }
     if door.token.as_deref().is_some_and(|t| admits(t, header)) {
-        return Some(None);
+        return Some(Admission::default());
     }
     if door.bridge.as_deref().is_some_and(|t| admits(t, header)) {
-        return Some(Some(BRIDGE_KEY.to_owned()));
+        return Some(Admission { key: Some(BRIDGE_KEY.to_owned()), generation: None });
     }
     let presented = header.and_then(bearer_token).filter(|t| check_token(t).is_ok())?;
-    door.keys.as_ref()?.verify(presented).map(Some)
+    let generation = door.keys.as_ref()?.verify_generation(presented)?;
+    let key = generation.name().to_owned();
+    Some(Admission { key: Some(key), generation: Some(generation) })
 }
 
 /// Имена именованных ключей, которых запрос не предъявил: вошёл общим
@@ -178,7 +186,7 @@ async fn require_auth(State(door): State<Arc<Door>>, mut req: Request, next: Nex
     let authed = {
         let headers = req.headers();
         let presented = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-        let Some(key) = admit(&door, presented) else {
+        let Some(Admission { key, generation: key_generation }) = admit(&door, presented) else {
             return (
                 StatusCode::UNAUTHORIZED,
                 [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -191,7 +199,9 @@ async fn require_auth(State(door): State<Arc<Door>>, mut req: Request, next: Nex
             claimed: text(AGENT_HEADER).as_deref().and_then(clean_name),
             bridge_pid: text(BRIDGE_HEADER).and_then(|p| p.trim().parse().ok()),
             reserved: reserved_names(&door, key.as_deref()),
+            shared_token: !door.open && key.is_none(),
             key,
+            key_generation,
         };
         // Общим токеном не назваться именем чужого ключа: подпись
         // `agent:<имя>` и `undo_origin` его правок — только с его секретом.
@@ -234,7 +244,7 @@ fn bearer_token(header: &str) -> Option<&str> {
 
 /// Сравнение без ранних выходов по содержимому: длина — единственное, что
 /// видно по времени.
-fn same_secret(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn same_secret(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -290,14 +300,16 @@ mod tests {
             bridge: Some("bridge-secret".into()),
             open: false,
         };
-        assert_eq!(super::admit(&door, Some("Bearer shared")), Some(None));
-        assert_eq!(super::admit(&door, Some("Bearer bridge-secret")), Some(Some("bridge".into())));
-        assert_eq!(
-            super::admit(&door, Some(&format!("Bearer {secret}"))),
-            Some(Some("revr".into()))
-        );
-        assert_eq!(super::admit(&door, Some("Bearer wrong")), None);
-        assert_eq!(super::admit(&door, None), None);
+        let shared = super::admit(&door, Some("Bearer shared")).unwrap();
+        assert!(shared.key.is_none() && shared.generation.is_none());
+        let bridge = super::admit(&door, Some("Bearer bridge-secret")).unwrap();
+        assert_eq!(bridge.key.as_deref(), Some("bridge"));
+        assert!(bridge.generation.is_none());
+        let named = super::admit(&door, Some(&format!("Bearer {secret}"))).unwrap();
+        assert_eq!(named.key.as_deref(), Some("revr"));
+        assert_eq!(named.generation.unwrap().name(), "revr");
+        assert!(super::admit(&door, Some("Bearer wrong")).is_none());
+        assert!(super::admit(&door, None).is_none());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

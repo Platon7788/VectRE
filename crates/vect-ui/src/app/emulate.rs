@@ -8,13 +8,17 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use egui_modal::Modal;
 use rdex::facts::{BudgetResource, ProbeEnding, probe_from_flag};
 use vect_image::Image;
+use vect_image::emulate::budget::{LimitResource, RequestedLimits, ValidatedLimits};
 use vect_image::emulate::{
-    Convention, MAX_ARGUMENTS, MAX_STEPS, Outcome, Refusal, Request, parse_argument, run_image,
+    Convention, MAX_ARGUMENTS, MAX_STEPS, Outcome, Refusal, Request, parse_argument,
+    run_image_with_limits,
 };
+use vect_mcp::EmulationProposal;
 
 use super::App;
 use crate::i18n::{Key, Locale};
 
+mod mcp;
 #[cfg(test)]
 mod tests;
 
@@ -26,6 +30,7 @@ struct Target {
     id: u64,
     entry: u64,
     image: Arc<Image>,
+    label: String,
 }
 
 struct Dialog {
@@ -35,17 +40,21 @@ struct Dialog {
     arguments: String,
     invalid: Option<String>,
     result: Option<Completion>,
+    proposal: Option<(u64, Arc<EmulationProposal>)>,
+    budget: RequestedLimits,
 }
 
 enum Completion {
     Answer(Result<Outcome, Refusal>),
+    CredentialRevoked,
     WorkerFailed,
 }
 
 struct Job {
     target: Target,
     cancel: Arc<AtomicBool>,
-    rx: Receiver<Result<Outcome, Refusal>>,
+    rx: Receiver<Completion>,
+    proposal: Option<Arc<EmulationProposal>>,
 }
 
 impl Drop for Job {
@@ -58,9 +67,22 @@ impl Drop for Job {
 pub(super) struct Emulation {
     dialog: Option<Dialog>,
     inflight: Option<Job>,
+    pending: Option<mcp::Pending>,
 }
 
 impl App {
+    fn emulation_target(&self, image_id: u64, entry: u64) -> Option<Target> {
+        use vect_perf::recorded_path::shown_path;
+        let image = self.emulation_image(image_id, entry)?.clone();
+        let tab = self.view.images().iter().find(|tab| tab.image_id == image_id)?;
+        let path = shown_path(&tab.path);
+        let label = match self.view.project_of_tab(image_id) {
+            Some(project) => format!("{path} · {}", shown_path(project)),
+            None => path,
+        };
+        Some(Target { id: image_id, entry, image, label })
+    }
+
     fn emulation_image(&self, image_id: u64, entry: u64) -> Option<&Arc<Image>> {
         let tab = self.view.images().iter().find(|tab| tab.image_id == image_id)?;
         if tab.kind != vect_project::ImageKind::Pe {
@@ -81,43 +103,104 @@ impl App {
         if self.emulation.inflight.is_some() {
             return false;
         }
-        let Some(image) = self.emulation_image(image_id, entry).cloned() else { return false };
-        let abi = if image.bits() == 64 { Convention::Win64 } else { Convention::Cdecl };
+        let Some(target) = self.emulation_target(image_id, entry) else { return false };
+        self.emulation.close_dialog();
+        let abi = abi_default(&target);
         self.emulation.dialog = Some(Dialog {
-            target: Target { id: image_id, entry, image },
+            target,
             abi,
             steps: MAX_STEPS,
             arguments: String::new(),
             invalid: None,
             result: None,
+            proposal: None,
+            budget: RequestedLimits::default(),
         });
         true
     }
 
     pub(super) fn show_emulation(&mut self, ctx: &egui::Context) {
+        self.poll_emulation();
+        let loc = self.locale();
+        self.emulation.show(ctx, loc);
+    }
+
+    pub(super) fn poll_emulation(&mut self) {
+        if self.emulation.pending.as_ref().is_some_and(|pending| {
+            let t = &pending.target;
+            self.image_epoch.get(&t.id).copied() != Some(pending.epoch)
+                || !self
+                    .emulation_image(t.id, t.entry)
+                    .is_some_and(|img| Arc::ptr_eq(img, &t.image))
+                || !pending.proposal.is_pending()
+        }) {
+            self.emulation.expire_pending();
+        }
         if let Some(dialog) = &self.emulation.dialog {
             let target = &dialog.target;
-            if !self
+            let current = self
                 .emulation_image(target.id, target.entry)
-                .is_some_and(|image| Arc::ptr_eq(image, &target.image))
-            {
+                .is_some_and(|image| Arc::ptr_eq(image, &target.image));
+            let epoch_changed = dialog
+                .proposal
+                .as_ref()
+                .is_some_and(|(epoch, _)| self.image_epoch.get(&target.id) != Some(epoch));
+            if !current || epoch_changed {
+                if let Some((_, proposal)) = &dialog.proposal {
+                    proposal.expire();
+                }
                 self.emulation.close_dialog();
             }
         }
         self.emulation.poll();
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub(crate) fn harness_approve_emulation(&mut self) -> bool {
+        if self.emulation.pending.is_none() {
+            return false;
+        }
+        self.emulation.review_pending();
         let loc = self.locale();
-        self.emulation.show(ctx, loc);
+        self.emulation.start(&egui::Context::default(), loc);
+        self.emulation.inflight.is_some()
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub(crate) fn harness_emulation_credential_revoked(&self) -> Option<bool> {
+        self.emulation
+            .dialog
+            .as_ref()?
+            .result
+            .as_ref()
+            .map(|result| matches!(result, Completion::CredentialRevoked))
     }
 }
 
 impl Emulation {
+    pub(super) fn expire_agent_reviews(&mut self) {
+        self.expire_pending();
+        if self.dialog.as_ref().and_then(|d| d.proposal.as_ref()).is_some_and(|(_, p)| p.expire()) {
+            self.dialog = None;
+        }
+    }
+
     pub(super) fn close_dialog(&mut self) {
+        if let Some((_, proposal)) = self.dialog.as_ref().and_then(|d| d.proposal.as_ref()) {
+            proposal.decline();
+        }
         self.dialog = None;
         self.request_cancel();
     }
 
     pub(super) fn forget_image(&mut self, id: u64) {
+        if self.pending.as_ref().is_some_and(|pending| pending.target.id == id) {
+            self.expire_pending();
+        }
         if self.dialog.as_ref().is_some_and(|dialog| dialog.target.id == id) {
+            if let Some((_, proposal)) = self.dialog.as_ref().and_then(|d| d.proposal.as_ref()) {
+                proposal.expire();
+            }
             self.close_dialog();
         }
     }
@@ -131,10 +214,23 @@ impl Emulation {
     fn poll(&mut self) {
         let Some(job) = &self.inflight else { return };
         let completion = match job.rx.try_recv() {
-            Ok(answer) => Completion::Answer(answer),
+            Ok(completion) => completion,
             Err(TryRecvError::Disconnected) => Completion::WorkerFailed,
             Err(TryRecvError::Empty) => return,
         };
+        if let Some(proposal) = &job.proposal {
+            match &completion {
+                Completion::Answer(result) => {
+                    proposal.complete(result.clone());
+                }
+                Completion::CredentialRevoked => {
+                    proposal.reject_revoked_credential();
+                }
+                Completion::WorkerFailed => {
+                    proposal.complete(Err(Refusal::Emulator));
+                }
+            }
+        }
         if let Some(dialog) = &mut self.dialog
             && dialog.target.id == job.target.id
             && dialog.target.entry == job.target.entry
@@ -152,11 +248,20 @@ impl Emulation {
         let Some(dialog) = self.dialog.as_mut().filter(|dialog| dialog.result.is_none()) else {
             return;
         };
-        let request = match dialog.request(loc) {
-            Ok(request) => request,
-            Err(message) => {
-                dialog.invalid = Some(message);
+        let proposal = dialog.proposal.as_ref().map(|(_, p)| Arc::clone(p));
+        let (request, limits) = if let Some(proposal) = &proposal {
+            if !proposal.mark_running() {
+                dialog.invalid = Some(loc.t(Key::EmulateProposalExpired).into());
                 return;
+            }
+            (proposal.request().clone(), proposal.limits())
+        } else {
+            match dialog.request(loc).and_then(|r| dialog.admit().map(|limits| (r, limits))) {
+                Ok(operation) => operation,
+                Err(message) => {
+                    dialog.invalid = Some(message);
+                    return;
+                }
             }
         };
         let target = dialog.target.clone();
@@ -165,13 +270,27 @@ impl Emulation {
         let probe = probe_from_flag(Arc::clone(&cancel));
         let (tx, rx) = mpsc::channel();
         let repaint = ctx.clone();
+        let worker_proposal = proposal.as_ref().map(Arc::clone);
         match std::thread::Builder::new().name("vectre-emulate".into()).spawn(move || {
-            let answer = run_image(&image, request, Some(probe));
-            let _ = tx.send(answer);
+            // A named credential may be revoked after its MCP request but
+            // before the human clicks Run. Check its exact authenticated
+            // generation off the UI thread, immediately before the runner.
+            let completion = if worker_proposal.as_ref().is_some_and(|p| !p.credential_is_current())
+            {
+                Completion::CredentialRevoked
+            } else {
+                Completion::Answer(run_image_with_limits(&image, request, limits, Some(probe)))
+            };
+            let _ = tx.send(completion);
             repaint.request_repaint();
         }) {
-            Ok(_) => self.inflight = Some(Job { target, cancel, rx }),
-            Err(_) => dialog.result = Some(Completion::WorkerFailed),
+            Ok(_) => self.inflight = Some(Job { target, cancel, rx, proposal }),
+            Err(_) => {
+                if let Some(proposal) = proposal {
+                    proposal.complete(Err(Refusal::Emulator));
+                }
+                dialog.result = Some(Completion::WorkerFailed);
+            }
         }
     }
 
@@ -195,6 +314,7 @@ impl Emulation {
                     loc.t(Key::EmulateSource)
                         .replace("{address}", &format!("{:#x}", dialog.target.entry)),
                 );
+                ui.label(dialog.target.scope_label(loc));
                 ui.label(loc.t(Key::EmulateHelp));
                 ui.separator();
                 if let Some(result) = &dialog.result {
@@ -206,6 +326,11 @@ impl Emulation {
                         Key::EmulateRunning
                     }));
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                } else if let Some((_, proposal)) = &dialog.proposal {
+                    mcp::show_proposal(ui, loc, proposal, dialog.abi);
+                    if let Some(why) = &dialog.invalid {
+                        ui.colored_label(crate::theme::warn(), why);
+                    }
                 } else {
                     dialog.form(ui, loc);
                 }
@@ -217,7 +342,11 @@ impl Emulation {
                             .clicked();
                     } else {
                         if dialog.result.is_none() {
-                            run = ui.button(loc.t(Key::EmulateRun)).clicked();
+                            let allowed =
+                                dialog.proposal.as_ref().is_none_or(|(_, p)| p.is_pending());
+                            run = ui
+                                .add_enabled(allowed, egui::Button::new(loc.t(Key::EmulateRun)))
+                                .clicked();
                         }
                         close = ui.button(loc.t(Key::EmulateClose)).clicked();
                     }
@@ -234,6 +363,11 @@ impl Emulation {
 }
 
 impl Dialog {
+    fn admit(&self) -> Result<ValidatedLimits, String> {
+        RequestedLimits { instructions: Some(self.steps), ..self.budget }
+            .validate()
+            .map_err(|why| why.to_string())
+    }
     fn argument_widget_id(&self) -> egui::Id {
         egui::Id::unique(("vect-emulate-arguments", self.target.id, self.target.entry))
     }
@@ -283,6 +417,33 @@ impl Dialog {
                 self.invalid = None;
             }
         });
+        let mut budget_changed = false;
+        ui.collapsing(loc.t(Key::EmulateBudgetOptions), |ui| {
+            for (resource, label, slot) in [
+                (LimitResource::WallMs, Key::EmulateBudgetWall, &mut self.budget.wall_ms),
+                (LimitResource::ApiCalls, Key::EmulateBudgetCalls, &mut self.budget.api_calls),
+                (
+                    LimitResource::HostPayloadBytes,
+                    Key::EmulateBudgetBacking,
+                    &mut self.budget.host_payload_bytes,
+                ),
+            ] {
+                ui.horizontal(|ui| {
+                    let mut value = slot.unwrap_or_else(|| resource.ceiling());
+                    ui.label(loc.t(label));
+                    if ui
+                        .add(egui::DragValue::new(&mut value).range(1..=resource.ceiling()))
+                        .changed()
+                    {
+                        *slot = Some(value);
+                        budget_changed = true;
+                    }
+                });
+            }
+        });
+        if budget_changed {
+            self.invalid = None;
+        }
         ui.label(loc.t(Key::EmulateArgs));
         let input_id = self.argument_widget_id();
         if ui
@@ -304,6 +465,18 @@ impl Dialog {
         if let Some(why) = &self.invalid {
             ui.colored_label(crate::theme::warn(), why);
         }
+    }
+}
+
+fn abi_default(target: &Target) -> Convention {
+    if target.image.bits() == 64 { Convention::Win64 } else { Convention::Cdecl }
+}
+
+impl Target {
+    fn scope_label(&self, loc: Locale) -> String {
+        loc.t(Key::EmulateTargetScope)
+            .replace("{tab}", &self.id.to_string())
+            .replace("{image}", &self.label)
     }
 }
 
@@ -365,6 +538,10 @@ fn show_result(ui: &mut egui::Ui, loc: Locale, result: &Completion) {
         Completion::Answer(Err(why)) => {
             ui.strong(loc.t(Key::EmulateRefused));
             ui.label(why.to_string());
+        }
+        Completion::CredentialRevoked => {
+            ui.strong(loc.t(Key::EmulateRefused));
+            ui.label(loc.t(Key::EmulateCredentialRevoked));
         }
         Completion::WorkerFailed => {
             ui.strong(loc.t(Key::EmulateWorkerFailed));

@@ -213,6 +213,7 @@ impl App {
         self.show_search(ui, tokens);
         self.show_sample_offer(ui, tokens);
         self.show_rename(ui);
+        self.show_emulation_banner(ui);
         self.show_emulation(ui.ctx());
         drop(tool_windows);
         {

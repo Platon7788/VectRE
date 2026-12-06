@@ -25,6 +25,7 @@ pub mod changes;
 pub mod check;
 pub mod credentials;
 pub mod discovery;
+mod emulation;
 pub mod folder_watch;
 pub mod help;
 pub mod http;
@@ -32,6 +33,7 @@ pub mod inflight;
 pub mod journal;
 pub mod resources;
 pub mod sessions;
+mod standalone_emulation;
 pub mod status;
 pub mod tasks;
 #[cfg(feature = "test-hooks")]
@@ -57,7 +59,9 @@ use rmcp::task_manager::TaskManager;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool_handler};
 use tokio_util::sync::CancellationToken;
 
+pub use emulation::EmulationProposal;
 pub use http::{HttpConfig, router};
+pub use standalone_emulation::serve_approved_stdio;
 pub use tasks::{DEFAULT_TTL_MS, PROGRESS_EVERY, TASK_THRESHOLD};
 pub use tools::{both, parse_hex};
 pub use workspace::{
@@ -137,6 +141,8 @@ pub const GUI_ONLY: &[&str] = &[
     "close_request",
     "close_status",
     "analysis_control",
+    "emulate_request",
+    "emulate_status",
 ];
 
 /// Инструменты, которых у GUI-хоста нет (спек MG §5.6): патч изменил бы базу
@@ -202,6 +208,7 @@ pub struct VectServer {
     inflight: Arc<inflight::InFlight>,
     /// MCP-1: как хост слушает и чем открыта дверь — для `server_info`.
     host: Arc<HostInfo>,
+    emulation: Arc<std::sync::Mutex<emulation::Proposals>>,
     /// Засов обходов переписи — только для тестов (фича `test-hooks`).
     #[cfg(feature = "test-hooks")]
     walk_gate: Option<Arc<test_hooks::WalkGate>>,
@@ -238,6 +245,7 @@ impl VectServer {
             }
             tool_router.merge(Self::gui_tool_router());
             tool_router.merge(Self::gui_requests_tool_router());
+            tool_router.merge(Self::gui_emulation_tool_router());
         }
         // MCP-2: конверт `status` — в схеме ответа каждого инструмента.
         for route in tool_router.map.values_mut() {
@@ -248,6 +256,7 @@ impl VectServer {
         Self {
             ws,
             tool_router,
+            emulation: Arc::default(),
             tasks: TaskManager::new(),
             task_ttl_ms: Some(tasks::DEFAULT_TTL_MS),
             shutdown: CancellationToken::new(),
@@ -284,6 +293,9 @@ impl VectServer {
             .and_then(serde_json::Value::as_object)
             .map(|p| p.keys().map(String::as_str).collect())
             .unwrap_or_default();
+        // The capability ticket and proposed guest inputs never enter logs,
+        // even in the optional full-arguments mode.
+        let args = if emulation::is_tool(name) { None } else { args };
         Some(journal.begin(kind, name, args, &order))
     }
 
@@ -614,6 +626,7 @@ mod tests {
     fn gui_only_is_the_gui_router_and_nothing_shared() {
         let mut router = VectServer::gui_tool_router();
         router.merge(VectServer::gui_requests_tool_router());
+        router.merge(VectServer::gui_emulation_tool_router());
         let gui: Vec<String> = router.list_all().iter().map(|t| t.name.to_string()).collect();
         let mut want: Vec<String> = GUI_ONLY.iter().map(|s| (*s).to_owned()).collect();
         let mut got = gui.clone();
@@ -624,7 +637,7 @@ mod tests {
         for name in GUI_ONLY {
             assert!(!shared.has_route(name), "{name} is a shared tool");
             // Вид или вкладку меняют все, кроме чтений и открытия вкладки.
-            let reads = ["gui_context", "close_status", "gui_open"];
+            let reads = ["gui_context", "close_status", "gui_open", "emulate_status"];
             assert_eq!(journal::is_write(name), !reads.contains(name), "{name}");
         }
     }

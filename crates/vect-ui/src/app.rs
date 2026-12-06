@@ -706,6 +706,7 @@ impl App {
     /// другими: ответы воркера разбираются, автоанализ подаёт задания.
     pub(crate) fn tick_background(&mut self) {
         self.poll_worker();
+        self.poll_emulation();
         self.agent_tick();
         self.memory_tick();
         self.request_missing();

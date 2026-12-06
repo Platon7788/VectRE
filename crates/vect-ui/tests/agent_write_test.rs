@@ -9,8 +9,8 @@
 //! - Правка пользователя видна следующему вызову агента; правка внешнего
 //!   писателя — после reload; `undo` проекта снимает запись агента, как
 //!   запись пользователя.
-//! - Пауза — отказ, вид и файл не тронуты; каждый инструмент записи из
-//!   `tools/list` проходит шлюз.
+//! - Пауза — отказ, вид и файл не тронуты; каждый инструмент правок проекта
+//!   из `tools/list` проходит шлюз. Просьба, которую решает человек, — не правка.
 //! - Вкладку закрыли / проект сменили / GUI закрывается — отказ или «записано»,
 //!   без зависания и без записи после отказа.
 //! - `open` агентом файла, открытого вкладкой проекта без слота, — та же
@@ -339,10 +339,10 @@ async fn make_function_by_the_agent_reaches_the_rows_the_project_and_the_live_sl
     assert!(block(|| h.shutdown()));
 }
 
-/// Спек MG §12: каждый инструмент записи из `tools/list` GUI-хоста проходит
-/// шлюз `App::agent_write`: на паузе — отказ, вид и файл не тронуты; без
-/// паузы — записано. Новый инструмент записи роняет тест, пока его не
-/// провели через шлюз и не дали ему аргументы здесь.
+/// Спек MG §12: каждый инструмент правок проекта из `tools/list` GUI-хоста
+/// проходит шлюз `App::agent_write`: на паузе — отказ, вид и файл не тронуты;
+/// без паузы — записано. Новая такая команда роняет тест, пока её не провели
+/// через шлюз и не дали ей аргументы здесь.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_agent_write_goes_through_the_gate() {
     let Some(fx) = fixture("gate") else { return };
@@ -350,9 +350,9 @@ async fn every_agent_write_goes_through_the_gate() {
     let id = fx.image_id;
     let entry = entry(&c).await;
     // Записи проекта; `gui_*` (MG-5) меняют вид, не проект, — не шлюз;
-    // MCP-2: `close_request` решает человек, `analysis_control` — состояние
-    // анализа, не проект (пауза записей его останавливает — ниже).
-    let gui_state = ["close_request", "analysis_control"];
+    // `close_request` и `emulate_request` — просьбы, которые решает человек.
+    // `analysis_control` меняет не проект, а анализ, но тоже подчиняется паузе.
+    let gui_state = ["close_request", "analysis_control", "emulate_request"];
     let mut writes: Vec<String> = c
         .list_all_tools()
         .await
@@ -386,8 +386,34 @@ async fn every_agent_write_goes_through_the_gate() {
     let paused = call(&c, "analysis_control", json!({ "image": "img1", "action": "pause" })).await;
     assert_eq!(paused.is_error, Some(true), "{}", text(&paused));
     assert_eq!(text(&paused), PAUSED);
+
+    // Записанная в журнал GUI-интеракция — не мутация проекта. Агент может
+    // поставить просьбу даже на паузе; без отдельного Run от человека это
+    // лишь pending, а не запущенная функция или полученные наблюдения.
+    let tab = block(|| h.tab(&fx.sample).expect("the project tab").image_id);
+    let offer = call(
+        &c,
+        "emulate_request",
+        json!({ "tab": tab, "addr": entry, "budget": { "instructions": 1 } }),
+    )
+    .await;
+    assert_ne!(offer.is_error, Some(true), "{}", text(&offer));
+    let offer = offer.structured_content.expect("an emulation proposal");
+    assert_eq!(offer["decision"], "pending");
+    assert_eq!(offer["status"]["state"], "pending");
+    let ticket = offer["ticket"].as_str().expect("opaque proposal ticket");
+    let status = call(&c, "emulate_status", json!({ "ticket": ticket })).await;
+    assert_ne!(status.is_error, Some(true), "{}", text(&status));
+    let status = status.structured_content.expect("a proposal receipt");
+    assert_eq!(status["decision"], "pending");
+    assert!(status.get("outcome").is_none());
     block(|| {
         assert_eq!(h.gate_log(), writes, "every write tool reached the gate");
+        let journal = h.mcp_journal();
+        let proposal =
+            journal.iter().find(|r| r.name == "emulate_request").expect("proposal audit");
+        assert!(proposal.write, "GUI interaction remains visible in the journal");
+        assert!(proposal.change.is_none(), "a proposal does not claim a project edit");
         assert_eq!(h.names_version(id), version, "the view is untouched");
         assert_eq!(h.row_name(id, entry), name);
         assert_eq!(h.row_name(id, fx.seed), None, "no optimistic row");

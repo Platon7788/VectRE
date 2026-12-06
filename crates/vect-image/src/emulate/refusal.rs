@@ -15,6 +15,7 @@ pub enum Refusal {
     TooManyArguments,
     BufferLimit,
     CallLimit,
+    InstructionLimitMismatch { requested: u64, validated: u64 },
     EnvironmentSetup,
     CallSetup,
     Budget { stage: &'static str, resource: BudgetResource, limit: u64, spent: u64 },
@@ -72,6 +73,12 @@ impl fmt::Display for Refusal {
             }
             Self::ArgumentWidth { argument } => {
                 return write!(out, "refused reason=argument_width arg={argument}");
+            }
+            Self::InstructionLimitMismatch { requested, validated } => {
+                return write!(
+                    out,
+                    "refused reason=instruction_limit_mismatch requested={requested} validated={validated}"
+                );
             }
             Self::TooManyArguments => "at most 32 arguments",
             Self::BufferLimit => "argument buffers exceed 64 KiB in total",
