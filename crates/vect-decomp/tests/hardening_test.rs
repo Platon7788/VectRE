@@ -14,8 +14,8 @@ use smallvec::smallvec;
 use vect_decomp::high::{ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarOrigin};
 use vect_decomp::out_of_ssa::out_of_ssa;
 use vect_decomp::{
-    Abi, Budget, Frame, Meter, Profile, Region, Signature, Structured, build_high, build_structure,
-    emit_c, simplify,
+    Abi, Budget, DiagnosticKind, Frame, Meter, Profile, Region, Signature, Structured, build_high,
+    build_structure, emit_c, simplify, stmt_coverage,
 };
 use vect_ir::{BlockId, OpCode};
 
@@ -290,6 +290,45 @@ fn block_chain(n: usize) -> HighFunc {
         h.blocks.push(HighBlock { id, start, end: start + 0x10, succs, preds, stmts });
     }
     h
+}
+
+/// Two ordinary blocks consume one operation each; the last block returns directly.
+#[test]
+fn region_operation_budget_stops_at_the_first_unbuilt_block() {
+    let high = block_chain(3);
+    let at_limit = build_structure(&high, None, None, Budget { ops: 2, ..budget() });
+    assert!(at_limit.done, "{:?}", at_limit.diagnostics);
+    assert!(at_limit.diagnostics.is_empty());
+    stmt_coverage(&high, &at_limit.value).expect("all assignments are structured at the limit");
+
+    let exhausted = build_structure(&high, None, None, Budget { ops: 1, ..budget() });
+    assert!(!exhausted.done);
+    let [diag] = exhausted.diagnostics.as_slice() else {
+        panic!("expected exactly one budget diagnostic: {:?}", exhausted.diagnostics);
+    };
+    assert_eq!(diag.kind, DiagnosticKind::BudgetExhausted);
+    assert_eq!(diag.addr, high.blocks[1].start);
+
+    // Check the visible tree: leftover blocks can be interned without being reachable.
+    let tree = &exhausted.value;
+    let mut pending = vec![tree.root.expect("the first block was structured")];
+    let mut visible = Vec::new();
+    while let Some(id) = pending.pop() {
+        match tree.region(id) {
+            Region::Seq(parts) => pending.extend(parts.iter().rev().copied()),
+            region => visible.push(region),
+        }
+    }
+    assert_eq!(
+        visible,
+        [
+            &Region::Leaf(high.blocks[0].id),
+            &Region::Opaque {
+                blocks: vec![high.blocks[1].id],
+                reason: DiagnosticKind::BudgetExhausted,
+            },
+        ],
+    );
 }
 
 /// DEC-7 / DEC-3: 20 000 блоков подряд — Havlak DFS без рекурсии,

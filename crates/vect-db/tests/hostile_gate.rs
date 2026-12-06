@@ -29,6 +29,10 @@
 
 #[path = "helpers/hostile_pe.rs"]
 mod hostile_pe;
+#[path = "helpers/kuna_h1.rs"]
+mod kuna_h1;
+#[path = "helpers/structure_pe.rs"]
+mod structure_pe;
 
 use std::time::{Duration, Instant};
 
@@ -268,6 +272,9 @@ fn run() {
     }
     if wanted("h5") {
         h5();
+    }
+    if wanted("kuna-h1") {
+        kuna_h1::run();
     }
     if wanted("leak") {
         leak();
