@@ -1,6 +1,7 @@
 //! Which entry values the function reads: φ and slot assemblies count only
 //! when their result reaches a real operation (R15, R16).
 use super::*;
+use crate::byte_mask::{Part, whole};
 
 mod byte_demand;
 
@@ -221,49 +222,8 @@ fn parts(
     }
 }
 
-/// How an assembly input's bytes sit in the output.
-#[derive(Clone, Copy)]
-enum Part {
-    /// Copy and bytewise operators need the same bytes of each input.
-    Same,
-    /// Modular arithmetic may propagate carry from any lower byte.
-    Prefix,
-    /// Any demand into a sign extension also needs its source sign byte.
-    Sign(u16),
-    /// `SubPiece(x, k)`: output byte `i` is `x`'s byte `i + k`.
-    Slice(u64),
-    /// `Piece(_, lo)`: `lo` (this many bytes) is the output's low bytes.
-    Low(u64),
-    /// `Piece(hi, _)`: `hi` starts above this many low bytes.
-    High(u64),
-}
-
-impl Part {
-    /// The input's bytes demanded when the output's bytes `m` are.
-    fn carry(self, m: u64) -> u64 {
-        let shift = |k: u64| u32::try_from(k).unwrap_or(u32::MAX);
-        match self {
-            Part::Same => m,
-            Part::Prefix => whole((u64::BITS - m.leading_zeros()) as u16),
-            Part::Sign(width) => {
-                let low = whole(width);
-                let sign = if m & !low == 0 { 0 } else { low ^ whole(width - 1) };
-                (m & low) | sign
-            }
-            Part::Slice(k) => m.checked_shl(shift(k)).unwrap_or(0),
-            Part::Low(w) => m & whole(u16::try_from(w).unwrap_or(u16::MAX)),
-            Part::High(w) => m.checked_shr(shift(w)).unwrap_or(0),
-        }
-    }
-}
-
 fn value_size(ssa: &SsaFunc, v: ValueId) -> u16 {
     ssa.values.get(v.index()).map_or(0, |d| d.size)
-}
-
-/// Mask of all `size` bytes.
-fn whole(size: u16) -> u64 {
-    if size >= 64 { u64::MAX } else { (1u64 << size) - 1 }
 }
 
 /// Bytes of slot `slot` that name the register: in 32-bit mode only the low

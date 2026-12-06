@@ -20,6 +20,7 @@
 
 pub mod abi;
 mod budget;
+mod byte_mask;
 mod c_check;
 mod c_preamble;
 pub mod c_print;

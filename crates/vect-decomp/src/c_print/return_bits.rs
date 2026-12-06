@@ -5,6 +5,24 @@ mod nested_slices;
 pub(super) mod store_slice;
 mod upper_snapshot;
 
+/// Print a proven zero upper part of a PE32 partial-register word. The
+/// initial unsigned narrow cast matters when the low operand is signed.
+pub(super) fn emit_zero_msb(p: &mut Printer, high: &HighFunc, args: &[ExprId], size: u16) -> bool {
+    let &[hi, lo] = args else { return false };
+    let width = expr_size(high, lo);
+    if p.abi.bits != 32
+        || !matches!(size, 4 | 8)
+        || !matches!(width, 1 | 2)
+        || !matches!(high.expr(hi), ExprKind::Const { value: 0, .. })
+    {
+        return false;
+    }
+    p.write(&format!("({})({})", int_name(false, size), int_name(false, width)));
+    emit_wrapped(p, high, lo);
+    p.set_out(CTy::U(size), Shape::Other);
+    true
+}
+
 /// The low 32 bits of a 64-bit product of extended 32-bit values equal
 /// their unsigned 32-bit product, for both sign and zero extension. Print
 /// each original operand once; do not evaluate an overflowing signed C MUL.

@@ -322,7 +322,8 @@ impl Product for Decompile {
     /// 128 — B1(a): ignore merged call leftovers; do not shift argument positions.
     /// 129 — B1(b): full-width import pointers and disjoint call declaration keys.
     /// 130 — B4.1: exact byte demand removes false callers' register arguments.
-    const VERSION: u32 = 130;
+    /// 131 — B4.2: print only observed bytes of materialized x86 GP writes.
+    const VERSION: u32 = 131;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

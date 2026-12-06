@@ -299,7 +299,7 @@ pub(super) fn emit_piece(p: &mut Printer, high: &HighFunc, args: &[ExprId], size
         semantic::emit_unknown(p, high, OpCode::Piece, args, size);
         return;
     }
-    if emit_byte_merge(p, high, args, size) {
+    if return_bits::emit_zero_msb(p, high, args, size) || emit_byte_merge(p, high, args, size) {
         return;
     }
     let carrier = semantic::structural_carrier(size);

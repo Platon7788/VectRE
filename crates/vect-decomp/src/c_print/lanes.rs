@@ -15,12 +15,14 @@
 //! What stays 16 bytes and is only moved — loaded, stored, copied, merged —
 //! splits into two 8-byte halves ([`mod@split`]).
 use super::*;
+use byte_demand::project_partial_gp;
 use divide::narrow_divisions;
 use group::narrow_groups;
 use slice::{SLICE_DEPTH, push_low_slices, slice_of, sliceable};
 use smallvec::SmallVec;
 use split::{SplitGroup, split_moves};
 
+mod byte_demand;
 mod defs;
 mod divide;
 mod group;
@@ -51,17 +53,36 @@ pub(super) fn lower(
 ) -> (out_of_ssa::OutOfSsa, bool) {
     let ret = ret_slot(sig, abi);
     let mut keep: HashSet<VarId> = HashSet::new();
+    let mut slot_reads = BTreeSet::new();
+    let mut retry_bytes = false;
+    let mut allow_bytes = true;
     let mut round = 0;
     loop {
         let mut projected = high.clone();
         fp::normalize(&mut projected);
         let groups = project(&mut projected, st, ret.map(|r| r.offset), abi, &keep);
+        // Prove demand while the original eight-byte backing widths still
+        // describe the structural slices. Do not change any Var's width here.
+        let mut changed_bytes = false;
         if abi.bits == 32 {
+            changed_bytes =
+                allow_bytes && project_partial_gp(&mut projected, st, sig, abi, ret, &slot_reads);
             return_bits::project_gp32(&mut projected, st, abi);
         }
         let wide_ret = wide_return::compose(&mut projected, sig, abi);
         traps::pin_stack_divisions(&mut projected, abi);
         let lowered = out_of_ssa::out_of_ssa(&projected, st, abi, ret, addr);
+        // A complete syntactic phi can still fall back to last-slot reads
+        // when an edge copy has no legal placement in this Structured tree.
+        if changed_bytes && lowered.slot_phi_slots.iter().any(|s| !slot_reads.contains(s)) {
+            if retry_bytes {
+                allow_bytes = false;
+            } else {
+                slot_reads.extend(lowered.slot_phi_slots);
+                retry_bytes = true;
+            }
+            continue;
+        }
         let slots: HashSet<u64> = lowered.slot_phi_slots.iter().copied().collect();
         let fell = |g: &&SplitGroup| g.slots.iter().any(|s| slots.contains(s));
         if !groups.iter().any(|g| fell(&g)) {

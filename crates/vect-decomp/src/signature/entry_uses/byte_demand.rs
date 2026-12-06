@@ -3,9 +3,9 @@
 use smallvec::SmallVec;
 
 use super::{
-    BlockId, Carry, Exhausted, Meter, OpCode, Operand, Part, SsaFunc, SsaOp, ValueId, Work,
-    value_size, whole,
+    BlockId, Carry, Exhausted, Meter, OpCode, Operand, SsaFunc, SsaOp, ValueId, Work, value_size,
 };
+use crate::byte_mask::{Part, equal_width_part, whole};
 
 /// An arithmetic path can reduce demand only if a real slice can observe it.
 const ARITHMETIC: u8 = 1;
@@ -241,29 +241,16 @@ fn exact_op<'a>(ssa: &SsaFunc, op: &SsaOp) -> Option<Node<'a>> {
             push(1, Part::Low(split));
             0
         }
-        (OpCode::IntAdd | OpCode::IntSub | OpCode::IntMult, [a, b])
-            if width(a) == output && width(b) == output =>
-        {
-            push(0, Part::Prefix);
-            push(1, Part::Prefix);
+        (code, inputs) => {
+            let part = equal_width_part(code, inputs.len())?;
+            if !inputs.iter().all(|input| width(input) == output) {
+                return None;
+            }
+            for index in 0..inputs.len() {
+                push(index, part);
+            }
             if output > 1 { ARITHMETIC } else { 0 }
         }
-        (OpCode::IntNegate, [input]) if width(input) == output => {
-            push(0, Part::Prefix);
-            if output > 1 { ARITHMETIC } else { 0 }
-        }
-        (OpCode::IntAnd | OpCode::IntOr | OpCode::IntXor, [a, b])
-            if width(a) == output && width(b) == output =>
-        {
-            push(0, Part::Same);
-            push(1, Part::Same);
-            if output > 1 { ARITHMETIC } else { 0 }
-        }
-        (OpCode::IntNot, [input]) if width(input) == output => {
-            push(0, Part::Same);
-            if output > 1 { ARITHMETIC } else { 0 }
-        }
-        _ => return None,
     };
     Some(Node::Op { edges, marks })
 }

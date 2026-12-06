@@ -295,3 +295,91 @@ fn narrow_stores_project_structural_values_but_retain_effectful_high_operands() 
         }
     }
 }
+
+#[path = "common/x86_materialized_byte.rs"]
+mod materialized_byte;
+
+// Independently check the same native bytes reach the normal optimized SSA
+// with a full-width ECX read. The separate model pins the materialization
+// instead of depending on the current heuristic that inlines short trees.
+fn assert_native_owner_shape(observe: materialized_byte::Observe) {
+    use vect_analysis::{build_ssa, lift_function, recover_cfg, run_passes};
+    use vect_disasm::Disassembler;
+    use vect_ir::{Location, Operand};
+    use vect_lift::x86::X86Lifter;
+
+    let code =
+        common::Slice { base: materialized_byte::ENTRY, bytes: materialized_byte::native(observe) };
+    let dis = Disassembler::new(32).unwrap();
+    let cfg = recover_cfg(&code, &dis, code.base, None);
+    let lifter = X86Lifter::new(32);
+    let low = lift_function(&code, &dis, &cfg, &lifter);
+    assert!(low.is_complete(), "{:?}", low.refused);
+    let mut ssa = build_ssa(&low, &cfg, &lifter.layout()).unwrap();
+    run_passes(&mut ssa);
+    ssa.validate().unwrap();
+
+    let ops = || ssa.blocks.iter().flat_map(|b| &b.ops);
+    let add =
+        ops().find(|o| o.code == OpCode::IntAdd && o.addr == code.base + 6).expect("32-bit LEA");
+    assert_eq!(ssa.values[add.output.unwrap().index()].size, 4);
+    let [Operand::Value(ecx_use), Operand::Const { value: 1, .. }] = add.inputs.as_slice() else {
+        panic!("not the owner LEA: {add:?}");
+    };
+    let read = ops().find(|o| o.output == Some(*ecx_use)).unwrap();
+    assert_eq!(read.code, OpCode::SubPiece, "{read:?}");
+    let [Operand::Value(ecx_value), Operand::Const { value: 0, .. }] = read.inputs.as_slice()
+    else {
+        panic!("not a full dword read of the ECX slot: {read:?}");
+    };
+    assert_eq!(ssa.values[ecx_value.index()].location, Location::Slot(Varnode::reg(8, 8)));
+    assert_eq!(ops().find(|o| o.output == Some(*ecx_value)).unwrap().code, OpCode::Piece);
+    let store = ops().find(|o| o.code == OpCode::Store).unwrap();
+    let Operand::Value(stored) = store.inputs[1] else { panic!("expected hardware result") };
+    assert_eq!(ssa.values[stored.index()].size, observe.store_size());
+}
+
+fn print_materialized_byte(observe: materialized_byte::Observe) -> String {
+    use materialized_byte::{ENTRY, MEMORY};
+    assert_native_owner_shape(observe);
+    let (high, structure, sig) = materialized_byte::materialized(observe);
+    let original_high = high.clone();
+    let original_structure = structure.clone();
+    assert!(sig.params.is_empty() && sig.ret.is_none());
+    let c = emit_c(&high, &structure, &sig, ENTRY, 32, None);
+    assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
+    assert_eq!(high, original_high, "printer projection must use a clone");
+    assert_eq!(structure, original_structure, "existing structured expression IDs must not change");
+    assert!(
+        c.text.contains("void sub_401000()") || c.text.contains("void sub_401000(void)"),
+        "do not infer EAX return or ECX argument to make the fixture easy:\n{}",
+        c.text
+    );
+    // No names/overlays are supplied: [m] is one actual load and one store.
+    let address_hex = format!("0x{MEMORY:X}");
+    let address_decimal = MEMORY.to_string();
+    assert_eq!(
+        c.text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| s.eq_ignore_ascii_case(&address_hex) || *s == address_decimal.as_str())
+            .count(),
+        2,
+        "read lost, replayed, or store lost:\n{}",
+        c.text
+    );
+    c.text
+}
+
+#[test]
+fn materialized_lea_used_only_as_al_does_not_read_old_ecx() {
+    let text = print_materialized_byte(materialized_byte::Observe::Al);
+    assert!(!text.contains("__vect_entry_ecx"), "undemanded upper ECX bytes:\n{text}");
+}
+
+#[test]
+fn materialized_lea_used_as_ah_or_eax_keeps_old_ecx() {
+    for observe in [materialized_byte::Observe::Ah, materialized_byte::Observe::Eax] {
+        let text = print_materialized_byte(observe);
+        assert!(text.contains("__vect_entry_ecx"), "lost real input in {observe:?}:\n{text}");
+    }
+}
