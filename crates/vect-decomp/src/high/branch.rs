@@ -187,26 +187,28 @@ impl Builder<'_> {
             return self.x86_passed_through(bi, oi);
         }
         let block = self.ssa.blocks[bi].id;
-        let written = |b: &mut Self, r: Varnode| {
-            reaching_in(&b.sites, b.ssa, block, oi, r)
-                .iter()
-                .any(|&v| matches!(b.ssa.values[v.index()].origin, Origin::Op | Origin::Phi))
-                && !args::leftover_register(
-                    b.ssa,
-                    b.abi,
-                    &b.sites,
-                    bi,
-                    oi,
-                    ArgPlace::Reg(r),
-                    b.sig_param_reg(r).is_some(),
-                )
+        let written = |r: Varnode| {
+            let roots = reaching_in(&self.sites, self.ssa, block, oi, r);
+            let e = self.sites.register_evidence(self.ssa, self.abi, r, roots, None);
+            // No direct-call return heuristic here. Neither incomplete
+            // evidence nor conditional forwarding of this function's own
+            // parameter certifies that this is a hole in the tail's ABI.
+            let conditional = e.entry && e.leftover && self.sig_param_reg(r).is_some();
+            if e.placed {
+                Some(true)
+            } else if e.incomplete || conditional {
+                None
+            } else {
+                Some(false)
+            }
         };
-        let int: Vec<Varnode> = self.abi.reg_args(self.self_sig.convention).to_vec();
-        let float: Vec<Varnode> = self.abi.float_args.to_vec();
-        if float.into_iter().any(|r| written(self, r)) {
-            return None;
+        let int = self.abi.reg_args(self.self_sig.convention);
+        for &r in self.abi.float_args {
+            if written(r)? {
+                return None;
+            }
         }
-        let flags: Vec<bool> = int.iter().map(|&r| written(self, r)).collect();
+        let flags: Vec<bool> = int.iter().map(|&r| written(r)).collect::<Option<_>>()?;
         let count = flags.iter().rposition(|&w| w).map_or(0, |i| i + 1);
         if count == int.len() || flags[..count].iter().any(|&w| !w) {
             return None;

@@ -8,8 +8,9 @@ use common::{ORIGIN, budget, build};
 use iced_x86::code_asm::*;
 use vect_decomp::abi::{Abi, RCX, RDX};
 use vect_decomp::frame::analyze_frame;
-use vect_decomp::{CallerSite, Confidence, ParamLoc, caller_site, infer_signature};
-use vect_ir::OpCode;
+use vect_decomp::high::{ExprKind, Stmt};
+use vect_decomp::{CallerSite, Confidence, ParamLoc, ValueKind, caller_site, infer_signature};
+use vect_ir::{Location, OpCode, Origin, SsaFunc};
 
 fn first_call(ssa: &vect_ir::SsaFunc) -> u64 {
     ssa.blocks
@@ -18,6 +19,169 @@ fn first_call(ssa: &vect_ir::SsaFunc) -> u64 {
         .find(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
         .map(|o| o.addr)
         .unwrap()
+}
+
+// Two distinct call sites join before the call under test. The stores keep
+// both register versions live in the optimized SSA without writing either
+// argument register. This fixture is assembled and analyzed, never executed.
+fn x86_joined_calls(write_ecx_on_right: bool, write_edx_after: bool) -> (SsaFunc, [u64; 3]) {
+    let ssa = build(32, |a| {
+        let mut right = a.create_label();
+        let mut join = a.create_label();
+        let mut clobber = a.create_label();
+        let mut target = a.create_label();
+        a.test(eax, eax)?;
+        a.je(right)?;
+        a.call(clobber)?;
+        a.jmp(join)?;
+        a.set_label(&mut right)?;
+        a.call(clobber)?;
+        if write_ecx_on_right {
+            a.mov(ecx, 17)?;
+        }
+        a.set_label(&mut join)?;
+        a.mov(dword_ptr(esi), ecx)?;
+        a.mov(dword_ptr(esi + 4), edx)?;
+        if write_edx_after {
+            a.mov(edx, 17)?;
+        }
+        a.call(target)?;
+        a.ret()?;
+        a.set_label(&mut clobber)?;
+        a.ret()?;
+        a.set_label(&mut target)?;
+        a.ret()
+    });
+    let mut calls: Vec<_> = ssa
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .filter(|o| o.code == OpCode::Call)
+        .map(|o| o.addr)
+        .collect();
+    calls.sort_unstable();
+    (ssa, calls.try_into().expect("two predecessor calls and the joined call"))
+}
+
+fn join_origins(ssa: &SsaFunc, abi: &Abi, at: u64, register: usize) -> Vec<Origin> {
+    let loc = Location::Slot(abi.fastcall_args[register]);
+    let phi = ssa
+        .blocks
+        .iter()
+        .filter(|b| b.start <= at)
+        .flat_map(|b| &b.phis)
+        .find(|p| ssa.values[p.output.index()].location == loc)
+        .expect("the fixture must retain this argument-register phi");
+    phi.args.iter().map(|&(_, v)| ssa.values[v.index()].origin).collect()
+}
+
+#[test]
+fn two_joined_call_clobbers_do_not_place_x86_register_arguments() {
+    let abi = Abi::for_bits(32);
+    let (ssa, [left, right, at]) = x86_joined_calls(false, false);
+    for register in 0..2 {
+        let leaves = join_origins(&ssa, &abi, at, register);
+        assert_eq!(leaves.len(), 2);
+        assert!(leaves.contains(&Origin::Call { at: left }), "{leaves:?}");
+        assert!(leaves.contains(&Origin::Call { at: right }), "{leaves:?}");
+    }
+
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let site = caller_site(&ssa, &frame, &abi, at).unwrap();
+    assert!(site.placed_regs.is_empty(), "call clobbers are not placed ECX/EDX: {site:?}");
+}
+
+#[test]
+fn an_explicit_x86_register_write_on_one_join_arm_is_still_placed() {
+    let abi = Abi::for_bits(32);
+    let (ssa, [left, _, at]) = x86_joined_calls(true, false);
+    let leaves = join_origins(&ssa, &abi, at, 0);
+    assert_eq!(leaves.len(), 2);
+    assert!(leaves.contains(&Origin::Call { at: left }), "{leaves:?}");
+    assert!(leaves.contains(&Origin::Op), "{leaves:?}");
+
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let site = caller_site(&ssa, &frame, &abi, at).unwrap();
+    assert!(site.placed_regs.contains(&(0, ValueKind::Int)), "{site:?}");
+}
+
+#[test]
+fn an_unknown_x86_call_does_not_move_edx_into_the_ecx_argument() {
+    let abi = Abi::for_bits(32);
+    let (ssa, [_, _, at]) = x86_joined_calls(false, true);
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let site = caller_site(&ssa, &frame, &abi, at).unwrap();
+    assert_eq!(site.placed_regs, [(1, ValueKind::Int)], "{site:?}");
+    let high = assert_unknown_first_arg(&ssa, &frame, &abi, at);
+    let call_type = high.call_types.iter().find(|ty| ty.addr == at).unwrap();
+    assert_eq!(call_type.passing.ecx_edx, 2, "{call_type:?}");
+}
+
+#[test]
+fn an_unknown_win64_call_does_not_move_xmm1_into_the_first_argument() {
+    let abi = Abi::for_bits(64);
+    let h = ORIGIN + 0x1200;
+    let ssa = build(64, |a| {
+        let mut other = a.create_label();
+        let mut join = a.create_label();
+        a.sub(rsp, 0x28)?;
+        a.test(eax, eax)?;
+        a.je(other)?;
+        a.call(ORIGIN + 0x1000)?;
+        a.jmp(join)?;
+        a.set_label(&mut other)?;
+        a.call(ORIGIN + 0x1100)?;
+        a.set_label(&mut join)?;
+        a.mov(qword_ptr(rbx), rcx)?;
+        a.movq(xmm1, qword_ptr(rbx + 8))?;
+        a.call(h)?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    });
+    let at = ssa
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .filter(|o| o.code == OpCode::Call)
+        .map(|o| o.addr)
+        .max()
+        .unwrap();
+    let frame = analyze_frame(&ssa, &abi, budget()).value;
+    let site = caller_site(&ssa, &frame, &abi, at).unwrap();
+    assert_eq!(site.placed, [(1, ValueKind::Float)], "{site:?}");
+    let high = assert_unknown_first_arg(&ssa, &frame, &abi, at);
+    let call_type = high.call_types.iter().find(|ty| ty.addr == at).unwrap();
+    assert_eq!(call_type.doubles, 1 << 1, "{call_type:?}");
+}
+
+fn assert_unknown_first_arg(
+    ssa: &SsaFunc,
+    frame: &vect_decomp::Frame,
+    abi: &Abi,
+    at: u64,
+) -> vect_decomp::high::HighFunc {
+    let sig = infer_signature(ssa, frame, abi, &[], &[], budget()).value;
+    let result = vect_decomp::build_high(ssa, frame, abi, &sig, &[], budget());
+    let high = result.value;
+    let args = high
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .find_map(|s| match s {
+            Stmt::Call { args, addr, .. } if *addr == at => Some(args),
+            _ => None,
+        })
+        .expect("joined call");
+    assert_eq!(args.len(), 2, "the second argument must not move to position zero");
+    assert!(matches!(high.expr(args[0]), ExprKind::Var(v)
+        if high.vars[v.index()].name.starts_with("unresolved_arg_")));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.addr == at && d.kind == vect_decomp::DiagnosticKind::UndefinedRead)
+    );
+    high
 }
 
 /// A caller computing `r8` for its own test and calling with it still there.

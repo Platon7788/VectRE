@@ -319,7 +319,8 @@ impl Product for Decompile {
     /// 125 — a neighbour export that never returns ends its callers' paths
     /// 126 — S1: x86 SEH helper returns give the caller a recoverable frame.
     /// 127 — E1–E3: observed x86 C++ exceptions in the shared C view.
-    const VERSION: u32 = 127;
+    /// 128 — B1(a): ignore merged call leftovers; do not shift argument positions.
+    const VERSION: u32 = 128;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

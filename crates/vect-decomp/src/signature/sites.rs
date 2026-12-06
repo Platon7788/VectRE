@@ -120,13 +120,26 @@ impl SiteCtx {
 }
 
 /// [`caller_site`] на заранее посчитанных картах функции.
-pub(crate) fn caller_site_in(
+fn caller_site_in(
     ctx: &SiteCtx,
     ssa: &SsaFunc,
     frame: &Frame,
     abi: &Abi,
     at: u64,
 ) -> Option<CallerSite> {
+    caller_site_with_register_gaps(ctx, ssa, frame, abi, at).map(|(site, _)| site)
+}
+
+/// Return the regular facts and a private ABI mask of previously admitted
+/// register merges proved to contain nothing but volatile call leftovers.
+/// The mask is diagnostic to High, never argument evidence or a cache field.
+pub(crate) fn caller_site_with_register_gaps(
+    ctx: &SiteCtx,
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    at: u64,
+) -> Option<(CallerSite, u8)> {
     let (block, index) = ctx.call_ops.get(&at).copied()?;
     let calls = &ctx.calls;
     let entries = &ctx.entries;
@@ -155,6 +168,8 @@ pub(crate) fn caller_site_in(
     let behind_check =
         |v: ValueId| check.is_none_or(|at| ops.iter().any(|o| o.output == Some(v) && o.addr > at));
     let positions = abi.int_args.len().max(abi.fastcall_args.len()).max(abi.float_args.len());
+    debug_assert!(positions <= u8::BITS as usize);
+    let mut gaps = 0u8;
     for i in 0..positions {
         let int_reg = if abi.bits == 64 { abi.int_args.get(i) } else { abi.fastcall_args.get(i) };
         // Положил — значит **написал операцией**. Ни входное значение
@@ -164,25 +179,27 @@ pub(crate) fn caller_site_in(
         // спрашивать «не `Origin::Entry`» значило бы считать мусор
         // аргументом (R17, задача 5b). Единственная оговорка — [`passed_on`]
         // (R18).
-        let defined = |r: Option<&Varnode>| {
-            r.is_some_and(|&r| {
-                reaching(ssa, calls, entries, block, index, r).iter().any(|&v| {
-                    let general = abi.fastcall_args.contains(&r);
-                    if target_regs.contains(&v) || (general && !behind_check(v)) {
-                        return false;
-                    }
-                    match ssa.values[v.index()].origin {
-                        Origin::Op | Origin::Phi => true,
-                        Origin::Call { at } => passed_on(abi, r, at, prev_call),
-                        Origin::Entry => false,
-                    }
-                })
-            })
+        let classify = |r: Option<&Varnode>| {
+            let Some(&r) = r else { return (false, false) };
+            let mut merged = false;
+            let general = abi.fastcall_args.contains(&r);
+            let roots = reaching(ssa, calls, entries, block, index, r)
+                .into_iter()
+                .filter(|v| !target_regs.contains(v) && (!general || behind_check(*v)))
+                .inspect(|&v| merged |= ssa.values[v.index()].origin == Origin::Phi);
+            let e = ctx.register_evidence(ssa, abi, r, roots, prev_call);
+            (e.placed, merged && e.leftover && !e.entry && !e.incomplete)
         };
-        if defined(int_reg) {
+        let (int_placed, int_gap) = classify(int_reg);
+        if int_placed {
             regs.push((i, ValueKind::Int));
-        } else if defined(abi.float_args.get(i)) {
-            regs.push((i, ValueKind::Float));
+        } else {
+            let (float_placed, float_gap) = classify(abi.float_args.get(i));
+            if float_placed {
+                regs.push((i, ValueKind::Float));
+            } else if int_gap || float_gap {
+                gaps |= 1 << i;
+            }
         }
     }
     let site = ctx.frame_call(frame, at);
@@ -301,21 +318,24 @@ pub(crate) fn caller_site_in(
 
     let ret_hi = abi.ret_hi.map_or(HighHalf::Unused, |hi| high_half(ctx, ssa, abi, at, hi));
 
-    Some(CallerSite {
-        caller: ssa.entry_addr,
-        at,
-        placed,
-        placed_regs,
-        cleanup: site.map_or(0, |c| c.cleanup),
-        ret_used,
-        ret_hi,
-        ret_lo,
-        ret_xmm,
-        ret_byte,
-        ret_full,
-        ret_dword,
-        ret_handed,
-    })
+    Some((
+        CallerSite {
+            caller: ssa.entry_addr,
+            at,
+            placed,
+            placed_regs,
+            cleanup: site.map_or(0, |c| c.cleanup),
+            ret_used,
+            ret_hi,
+            ret_lo,
+            ret_xmm,
+            ret_byte,
+            ret_full,
+            ret_dword,
+            ret_handed,
+        },
+        gaps,
+    ))
 }
 
 /// What the operations of the caller read of each value ([`low_reads`]),

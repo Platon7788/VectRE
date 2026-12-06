@@ -25,7 +25,8 @@ use crate::budget::{Budget, Meter};
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::frame::{Frame, IndexedObject, Rel, SlotKind};
 use crate::signature::{
-    Confidence, ParamLoc, Signature, SiteCtx, ValueKind, caller_site_in, reaching_in,
+    Confidence, ParamLoc, Signature, SiteCtx, ValueKind, caller_site_with_register_gaps,
+    reaching_in,
 };
 
 mod args;

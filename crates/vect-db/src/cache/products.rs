@@ -370,7 +370,8 @@ plain!(Local, 5, "local_facts", "local", 68, Now, false, LocalFacts);
 // imports: Calls 42 — см. `Sig` 60. guard: 43 — см. `Sig` 61.
 // neighbours: Calls 52 — снятия вызовов соседей меняют кадр точек вызова.
 // S1: x86 frame helper sites no longer mix frame allocation with ABI arguments.
-plain!(Calls, 6, "call_facts", "calls", 53, Now, false, CallFacts);
+// B1(a): a join of call clobbers does not place a register argument.
+plain!(Calls, 6, "call_facts", "calls", 54, Now, false, CallFacts);
 // exit-shapes: Sig 39 — не сильное своё целое: половина `mul`/`div`, чью
 // другую половину (`edx`) читают, значение инструкции, пишущей и в память
 // (`xchg`/`xadd`/`cmpxchg [m]`); `x ± c` теряет силу, только если флаги
@@ -553,7 +554,8 @@ plain!(Calls, 6, "call_facts", "calls", 53, Now, false, CallFacts);
 // Sig 73 — B1(a): a caller's stack word the callee provably never reads is no
 // parameter of it.
 // S1: signatures see the recovered frame instead of treating SEH as cdecl.
-plain!(Sig, 7, "signature", "sig", 74, Later, false, Partial<Signature>);
+// B1(a): register hypotheses require a write, not just a caller's phi.
+plain!(Sig, 7, "signature", "sig", 75, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.

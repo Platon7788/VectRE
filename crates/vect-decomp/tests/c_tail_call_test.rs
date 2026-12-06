@@ -113,6 +113,44 @@ fn an_import_tail_jump_passes_the_registers_written_before_it() {
     assert!(c.text.contains("(a1, a3)"), "{}", c.text);
 }
 
+/// RCX reaches an undeclared tail import as the caller's own argument on
+/// one path and a call clobber on the other. Neither zero nor one argument
+/// is established; retain the unresolved machine transfer.
+#[test]
+fn an_import_tail_jump_does_not_guess_at_conditional_forwarding() {
+    let code = common::build(64, |a| {
+        let mut join = a.create_label();
+        let mut slot = a.create_label();
+        a.sub(rsp, 0x28)?;
+        a.test(eax, eax)?;
+        a.je(join)?;
+        a.call(TARGET)?;
+        a.set_label(&mut join)?;
+        a.mov(qword_ptr(rbx), rcx)?;
+        a.add(rsp, 0x28)?;
+        a.jmp(qword_ptr(slot))?;
+        a.set_label(&mut slot)?;
+        a.dq(&[0x1_4000_9000])
+    });
+    let abi = Abi::for_bits(64);
+    let frame = analyze_frame(&code, &abi, budget()).value;
+    assert_eq!(frame.tails.len(), 1, "{:?}", frame.tails);
+    let mut sig = two_int_params();
+    sig.ret = None;
+    sig.params.truncate(1);
+    let high = build_high(&code, &frame, &abi, &sig, &[], budget()).value;
+    assert!(high.blocks.iter().flat_map(|b| &b.stmts).any(|s| matches!(s, Stmt::JumpInd { .. })));
+    assert!(
+        !high
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .any(|s| matches!(s, Stmt::Call { target: CallTarget::TailInd(_), .. })),
+        "{:?}",
+        high.blocks
+    );
+}
+
 /// x86: an import takes its arguments on the stack — at the jump they are the
 /// caller's own incoming ones, which no register shows. No guessed call.
 #[test]

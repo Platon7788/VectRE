@@ -41,15 +41,15 @@ impl Passing {
         freed: impl FnOnce(i64) -> bool,
     ) -> Passing {
         let regs = places.iter().map(|p| match p {
-            ArgPlace::Reg(r) => Some(*r),
-            ArgPlace::Frame { .. } | ArgPlace::Unknown => None,
+            ArgPlace::Reg(r) | ArgPlace::Unknown(Some(r)) => Some(*r),
+            ArgPlace::Frame { .. } | ArgPlace::Unknown(None) => None,
         });
         let on_stack = abi.bits == 32 && regs.clone().any(|r| r.is_none());
         let purge = sig.map_or(0, |s| s.purge).max(site.map_or(0, |c| c.purge));
         let known = || {
             let ends = places.iter().filter_map(|p| match p {
                 ArgPlace::Frame { offset, size } => offset.checked_add(i64::from(*size)),
-                ArgPlace::Reg(_) | ArgPlace::Unknown => None,
+                ArgPlace::Reg(_) | ArgPlace::Unknown(_) => None,
             });
             sig.is_some_and(|s| s.convention_confidence != Confidence::Unknown)
                 || ends.max().is_some_and(freed)

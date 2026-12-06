@@ -203,6 +203,7 @@ mod out_params;
 mod params;
 mod proof;
 mod reads;
+mod register_evidence;
 mod sites;
 mod summary;
 mod summary_outputs;
@@ -229,7 +230,7 @@ pub(crate) use reads::value_read;
 use reads::{LowReads, Span, low_bytes_read, low_reads};
 pub use sites::{SiteHints, caller_site, caller_sites, caller_sites_kept, reaching_versions};
 use sites::{call_ops, entry_values, reaching};
-pub(crate) use sites::{caller_site_in, passed_on, reaching_in};
+pub(crate) use sites::{caller_site_with_register_gaps, passed_on, reaching_in};
 pub use summary::{
     CallPass, Kept, KeptHow, LocalSummary, PASSES_MAX, Proof, RegDeps, RetDeps, RetSite, SITES_MAX,
     SummaryCall, WriteBy, Written, local_summary, summary_registers,
@@ -515,6 +516,8 @@ pub(crate) struct SiteCtx {
     pub(crate) escape_floor: std::cell::OnceCell<i64>,
     /// Записи слотов по блокам — при первом вопросе (`sites::reaching_in`).
     pub(crate) writes: std::cell::OnceCell<sites::Writes>,
+    /// Definition of each φ, indexed only if an argument reaches through one.
+    register_phis: std::cell::OnceCell<register_evidence::PhiIndex>,
     /// x86: the `edx` and `eax` leaves reaching each `Return` — at the
     /// first question ([`HighHalf::Forwarded`]).
     exit_pairs: std::cell::OnceCell<exit_leaves::ExitPairs>,
@@ -559,6 +562,7 @@ impl SiteCtx {
             callee_at: std::cell::OnceCell::new(),
             escape_floor: std::cell::OnceCell::new(),
             writes: std::cell::OnceCell::new(),
+            register_phis: std::cell::OnceCell::new(),
             exit_pairs: std::cell::OnceCell::new(),
             exit_lo: std::cell::OnceCell::new(),
             xmm_flow: std::cell::OnceCell::new(),

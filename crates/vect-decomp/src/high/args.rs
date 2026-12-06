@@ -7,7 +7,7 @@ use super::*;
 pub(super) enum ArgPlace {
     Reg(Varnode),
     Frame { offset: i64, size: u16 },
-    Unknown,
+    Unknown(Option<Varnode>),
 }
 
 pub(super) fn arg_places(
@@ -27,10 +27,24 @@ pub(super) fn arg_places(
             .map(|p| place_from_loc(frame, abi, sites, op.addr, p.loc, p.size))
             .collect();
     }
-    let Some(site) = caller_site_in(sites, ssa, frame, abi, op.addr) else {
+    let Some((site, gaps)) = caller_site_with_register_gaps(sites, ssa, frame, abi, op.addr) else {
         return Vec::new();
     };
-    // x86: регистры (fastcall/thiscall: `this` в `ecx`), затем стек.
+    if abi.bits == 64 {
+        // Only a proved discarded merge before a later observed position
+        // is a new hole. An undeclared callee has no promised arity: do not
+        // turn all other unobserved slots into undefined reads.
+        let mut holes = (0..abi.int_args.len()).filter(|&i| gaps & (1u8 << i) != 0).peekable();
+        let mut places = Vec::new();
+        for &(i, kind) in &site.placed {
+            while holes.next_if(|&hole| hole < i).is_some() {
+                places.push(ArgPlace::Unknown(None));
+            }
+            places.push(place_from_placed(frame, abi, sites, op.addr, i, kind));
+        }
+        return places;
+    }
+    // x86: register arguments come before a separate sequence of stack slots.
     let call = sites.call_op(op.addr);
     let left = |r| {
         call.is_some_and(|call| {
@@ -38,15 +52,21 @@ pub(super) fn arg_places(
                 && passing::own_value(ssa, abi, sites, call, r)
         })
     };
-    let regs = site.placed_regs.iter().filter_map(|&(i, kind)| match kind {
-        ValueKind::Int => {
-            abi.fastcall_args.get(i).filter(|&&r| !left(r)).map(|&r| ArgPlace::Reg(r))
+    let mut places = Vec::new();
+    for &(i, _) in &site.placed_regs {
+        let Some(&reg) = abi.fastcall_args.get(i).filter(|&&r| !left(r)) else { continue };
+        // EDX is the second position, even when ECX's value is unproved.
+        if gaps & ((1u8 << i) - 1) != 0 {
+            for &earlier in &abi.fastcall_args[places.len()..i] {
+                places.push(ArgPlace::Unknown(Some(earlier)));
+            }
         }
-        ValueKind::Float => abi.float_args.get(i).map(|&r| ArgPlace::Reg(r)),
-    });
-    let stack =
-        site.placed.iter().map(|&(i, kind)| place_from_placed(frame, abi, sites, op.addr, i, kind));
-    regs.chain(stack).collect()
+        places.push(ArgPlace::Reg(reg));
+    }
+    places.extend(
+        site.placed.iter().map(|&(i, kind)| place_from_placed(frame, abi, sites, op.addr, i, kind)),
+    );
+    places
 }
 
 /// Параметр-регистр, заведённый [`Builder::passed_on_param`] без значения
@@ -141,44 +161,8 @@ pub(super) fn leftover_register(
         .rev()
         .find(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
         .map(|o| o.addr);
-    if versions.is_empty() {
-        return false;
-    }
-    // Through φs too: two branches calling different functions and joining
-    // before this call leave `φ(leftover, leftover)` in the register — still
-    // nothing the caller put there. Every leaf must be a call's leftover (a
-    // leaf of another block is never the result passed on: that is only the
-    // call right before this one).
-    let mut stack: Vec<(ValueId, bool)> = versions.iter().map(|&v| (v, true)).collect();
-    let mut seen: HashSet<ValueId> = HashSet::new();
-    let mut leftovers = false;
-    while let Some((v, here)) = stack.pop() {
-        if !seen.insert(v) || seen.len() > 64 {
-            if seen.len() > 64 {
-                return false;
-            }
-            continue;
-        }
-        match ssa.values[v.index()].origin {
-            Origin::Call { at } => {
-                let prev = if here { prev } else { None };
-                if crate::signature::passed_on(abi, slot, at, prev) {
-                    return false;
-                }
-                leftovers = true;
-            }
-            Origin::Entry if !own_param => {}
-            Origin::Phi => {
-                let Some(phi) = ssa.blocks.iter().flat_map(|b| &b.phis).find(|p| p.output == v)
-                else {
-                    return false;
-                };
-                stack.extend(phi.args.iter().map(|&(_, a)| (a, false)));
-            }
-            _ => return false,
-        }
-    }
-    leftovers
+    let evidence = sites.register_evidence(ssa, abi, slot, versions, prev);
+    evidence.leftover && !evidence.placed && !evidence.incomplete && !(own_param && evidence.entry)
 }
 
 /// MEM-1b: место вызова в кадре — по индексу `sites` (у входа h3 150 000
@@ -197,8 +181,8 @@ fn place_from_loc(
             Some(sp) => sp
                 .checked_sub(i64::from(abi.ptr))
                 .and_then(|x| x.checked_add(offset))
-                .map_or(ArgPlace::Unknown, |offset| ArgPlace::Frame { offset, size }),
-            None => ArgPlace::Unknown,
+                .map_or(ArgPlace::Unknown(None), |offset| ArgPlace::Frame { offset, size }),
+            None => ArgPlace::Unknown(None),
         },
     }
 }
@@ -221,10 +205,10 @@ fn place_from_placed(
         return ArgPlace::Reg(r);
     }
     let Some(c) = sites.frame_call(frame, at) else {
-        return ArgPlace::Unknown;
+        return ArgPlace::Unknown(None);
     };
     let Some(sp) = c.sp else {
-        return ArgPlace::Unknown;
+        return ArgPlace::Unknown(None);
     };
     let ptr = i64::from(abi.ptr);
     let base = if abi.bits == 64 { 4 } else { 0 };
@@ -235,7 +219,7 @@ fn place_from_placed(
         .and_then(|i| i.checked_mul(ptr))
         .and_then(|d| sp.checked_add(abi.shadow)?.checked_add(d))
     else {
-        return ArgPlace::Unknown;
+        return ArgPlace::Unknown(None);
     };
     let size = c.stack_args.iter().find(|a| a.index == index).map_or(abi.ptr, |a| a.size);
     ArgPlace::Frame { offset, size }
@@ -265,7 +249,7 @@ pub(super) fn operand_at_place(
                 |at: u64| private && passing::above_arguments(frame, abi, sites, at, offset);
             stored_at(ssa, frame, bi, oi, slot, private, &crossable, meter)
         }
-        ArgPlace::Unknown => None,
+        ArgPlace::Unknown(_) => None,
     }
 }
 
@@ -311,7 +295,7 @@ pub(super) fn merged_at_place(
         ArgPlace::Frame { offset, size } => {
             stack_merge(ssa, frame, abi, bi, oi, offset, size, sites, meter)
         }
-        ArgPlace::Unknown => None,
+        ArgPlace::Unknown(_) => None,
     }
 }
 
@@ -702,7 +686,7 @@ impl Builder<'_> {
                 }
                 (param.index, size)
             }
-            ArgPlace::Unknown => return None,
+            ArgPlace::Unknown(_) => return None,
         };
         let known = self.vars.iter().find(|v| v.origin == VarOrigin::Param { index });
         if let Some(v) = known {
@@ -754,7 +738,7 @@ impl Builder<'_> {
             ArgPlace::Reg(r) if self.abi.bits == 32 && r.offset < 128 => r.size.min(self.abi.ptr),
             ArgPlace::Reg(r) => r.size,
             ArgPlace::Frame { size, .. } => size,
-            ArgPlace::Unknown => self.abi.ptr,
+            ArgPlace::Unknown(_) => self.abi.ptr,
         };
         self.vars.push(Var {
             id,
@@ -793,7 +777,7 @@ impl Builder<'_> {
                 let name = format!("merged_arg_{}_{}", offset.unsigned_abs(), id.0);
                 (name, size, VarOrigin::Scratch)
             }
-            ArgPlace::Unknown => return None,
+            ArgPlace::Unknown(_) => return None,
         };
         self.vars.push(Var { id, name, hint: TypeHint::Unknown { size }, origin });
         self.phi.push(false);
