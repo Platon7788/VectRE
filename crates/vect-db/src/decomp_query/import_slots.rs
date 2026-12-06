@@ -95,7 +95,17 @@ fn import_regs(name: &str) -> ImportRegs {
 
 /// The signature of the import a slot names, from its declaration.
 pub(super) fn import_slot_signature(db: &dyn Db, img: ImageInput, slot: u64) -> Option<Signature> {
+    import_slot_declaration(db, img, slot).flatten()
+}
+
+/// Recognize the import by IAT or accepted dump evidence, independently
+/// of whether a prototype is available.
+pub(super) fn import_slot_declaration(
+    db: &dyn Db,
+    img: ImageInput,
+    slot: u64,
+) -> Option<Option<Signature>> {
     let token = crate::iat_query::iat_name(db, img, slot).ok()?.token;
     let name = token.rsplit_once('!').map_or(token.as_str(), |(_, n)| n);
-    crate::import_sig::import_signature(name, img.parsed(db).bits())
+    Some(crate::import_sig::import_signature(name, img.parsed(db).bits()))
 }

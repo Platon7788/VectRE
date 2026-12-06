@@ -6,7 +6,7 @@ pub(super) fn collect_uses(
     ssa: &SsaFunc,
     frame: &Frame,
     abi: &Abi,
-    callees: &[(u64, Signature)],
+    callees: CalleeDeclarations<'_>,
     sites: &SiteCtx,
     silent: &[u64],
     meter: &mut Meter,
@@ -403,32 +403,4 @@ pub(super) fn mem_barrier(
         }
     }
     false
-}
-
-/// Values loaded from a constant cell → the cell's address (`call [slot]`
-/// of an import: the lifter puts `[disp32]` as `Copy const`, then `Load`).
-pub fn slot_loads(ssa: &SsaFunc) -> vect_ir::ImageHashMap<vect_ir::ValueId, u64> {
-    let mut consts: vect_ir::ImageHashMap<vect_ir::ValueId, u64> = Default::default();
-    for o in ssa.blocks.iter().flat_map(|b| &b.ops) {
-        if let (OpCode::Copy, Some(out), Some(Operand::Const { value, .. })) =
-            (o.code, o.output, o.inputs.first())
-        {
-            consts.insert(out, *value);
-        }
-    }
-    let mut loads = vect_ir::ImageHashMap::default();
-    for o in ssa.blocks.iter().flat_map(|b| &b.ops) {
-        if o.code != OpCode::Load {
-            continue;
-        }
-        let addr = match o.inputs.first() {
-            Some(Operand::Const { value, .. }) => Some(*value),
-            Some(Operand::Value(v)) => consts.get(v).copied(),
-            None => None,
-        };
-        if let (Some(out), Some(addr)) = (o.output, addr) {
-            loads.insert(out, addr);
-        }
-    }
-    loads
 }

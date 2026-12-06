@@ -14,13 +14,11 @@ pub(super) fn arg_places(
     ssa: &SsaFunc,
     frame: &Frame,
     abi: &Abi,
-    callees: &[(u64, Signature)],
+    callees: CalleeDeclarations<'_>,
     op: &SsaOp,
     sites: &SiteCtx,
 ) -> Vec<ArgPlace> {
-    if let Some(addr) = sites.callee_key(ssa, op)
-        && let Some(sig) = sites.callee(callees, addr)
-    {
+    if let Some(sig) = callees.for_op(sites, ssa, op) {
         return sig
             .params
             .iter()
@@ -94,11 +92,11 @@ pub(super) fn param_entries(vars: &[Var], sig: &Signature, out: &mut Vec<(VarId,
 /// сигнатуры — все места (это и так только то, что вызывающий определил).
 pub(super) fn required_args(
     ssa: &SsaFunc,
-    callees: &[(u64, Signature)],
+    callees: CalleeDeclarations<'_>,
     op: &SsaOp,
     sites: &SiteCtx,
 ) -> usize {
-    sites.callee_key(ssa, op).and_then(|k| sites.callee(callees, k)).map_or(usize::MAX, |sig| {
+    callees.for_op(sites, ssa, op).map_or(usize::MAX, |sig| {
         match sig.purge {
             0 => sig.confirmed_count(),
             // `ret N` takes away every one of them.
@@ -630,9 +628,7 @@ impl Builder<'_> {
         if prev.addr != at || !crate::signature::passed_on(self.abi, slot, at, Some(prev.addr)) {
             return false;
         }
-        let Some(sig) =
-            self.sites.callee_key(self.ssa, prev).and_then(|k| self.sites.callee(self.callees, k))
-        else {
+        let Some(sig) = self.callees.for_op(&self.sites, self.ssa, prev) else {
             // Nobody knows the previous callee; the caller reads its `rax`,
             // so that is what it returns.
             let of_prev = self.sites.calls.get(&at).into_iter().flatten();

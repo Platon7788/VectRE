@@ -50,7 +50,7 @@ use std::collections::HashMap;
 use vect_analysis::{LiftedFunc, Refusal, SsaBuildError};
 use vect_decomp::abi::Abi;
 use vect_decomp::frame::{Frame, analyze_frame_with};
-use vect_decomp::high::{HighFunc, build_high};
+use vect_decomp::high::{CalleeDeclarations, HighFunc, build_high_with_callees};
 use vect_decomp::signature::Signature;
 use vect_decomp::{
     Budget, CalleeReads, Decompiled, Diagnostic, DiagnosticKind, Meter, Partial, Profile,
@@ -76,7 +76,7 @@ pub(crate) mod transient;
 pub use transient::transient_divergence;
 
 pub use cycle_cap::{cap_cycle, cycle_capped, mark_capped};
-use import_slots::{import_slot_signature, slot_calls_of, slot_tails_of};
+use import_slots::{import_slot_declaration, slot_calls_of, slot_tails_of};
 pub(crate) use keeps::{calls_keeping, ssa_with_keeps};
 pub use local::{FrameFacts, LocalFacts, frame_facts, local_facts, local_signature, local_summary};
 use provenance::{inherit, inherit_all};
@@ -210,7 +210,7 @@ pub(crate) fn frame_of<'db>(
 }
 
 /// VIR-High функции `f` (B2/G): SSA после проходов, кадр, сигнатура
-/// и сигнатуры прямых вызываемых — в [`build_high`], затем [`simplify`],
+/// и сигнатуры прямых вызываемых — в [`build_high_with_callees`], затем [`simplify`],
 /// затем [`vect_deobf::deobf`].
 ///
 /// **Не цикличный.** [`signature`] цикличный, и `high` его читает (свою и
@@ -296,12 +296,13 @@ pub(crate) fn high_value<'db>(
     }
     // Imports called (or tail-jumped to) through their IAT slot: the
     // declaration from the name.
+    let mut imports = Vec::new();
+    let mut seen_slots = vect_ir::ImageHashSet::default();
     for (_, slot) in slot_calls_of(ssa).into_iter().chain(slot_tails_of(ssa)) {
-        if callees.iter().any(|&(k, _)| k == slot) {
-            continue;
-        }
-        if let Some(sig) = import_slot_signature(db, img, slot) {
-            callees.push((slot, sig));
+        if seen_slots.insert(slot)
+            && let Some(declaration) = import_slot_declaration(db, img, slot)
+        {
+            imports.push((slot, declaration));
         }
     }
     // N3: calls and tails into a neighbour module — what the export's name
@@ -321,7 +322,14 @@ pub(crate) fn high_value<'db>(
         callees.push((c.target, sig.clone()));
     }
     let budget = Budget::deterministic(Profile::Default);
-    let mut p = build_high(ssa, &fr.value, &abi_of(db, img), &self_sig.value, &callees, budget);
+    let mut p = build_high_with_callees(
+        ssa,
+        &fr.value,
+        &abi_of(db, img),
+        &self_sig.value,
+        CalleeDeclarations { direct: &callees, imports: &imports },
+        budget,
+    );
     for c in contradicted {
         p.done = false;
         p.push(Diagnostic {

@@ -751,8 +751,8 @@ lua-x64-Od.exe	tmove	3	8	6966	BuilderLimit
 lua-x64-Od.exe	trymt	2	0	2258	BuilderLimit
 lua-x64-Od.exe	txtToken	3	0	2452	BuilderLimit
 lua-x64-Od.exe	utf8_decode	1	19	5710	BuilderLimit
-lua-x86-O2.exe	*	219	10420	1450461
-lua-x86-O2.exe	addliteral	3	71	21314	BuilderLimit
+lua-x86-O2.exe	*	219	10420	1450673
+lua-x86-O2.exe	addliteral	3	71	21382	BuilderLimit
 lua-x86-O2.exe	adjust_assign	1	80	2217	BuilderLimit
 lua-x86-O2.exe	arith	4	34	3244	BuilderLimit
 lua-x86-O2.exe	auxresume	1	0	3042	BuilderLimit

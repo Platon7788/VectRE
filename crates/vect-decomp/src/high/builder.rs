@@ -8,12 +8,12 @@ impl<'a> Builder<'a> {
         frame: &'a Frame,
         abi: &'a Abi,
         self_sig: &'a Signature,
-        callees: &'a [(u64, Signature)],
+        callees: CalleeDeclarations<'a>,
         budget: Budget,
     ) -> Self {
         let n = ssa.values.len();
         let mut sites = SiteCtx::new(ssa);
-        sites.takes = passing::stack_bytes(ssa, abi, callees);
+        sites.takes = passing::stack_bytes(ssa, abi, callees.direct);
         Builder {
             ssa,
             frame,

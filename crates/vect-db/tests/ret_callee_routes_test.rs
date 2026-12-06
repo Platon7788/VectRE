@@ -31,8 +31,10 @@ use common::ret_dyn::{dword_dyn, own_edx_dyn};
 use common::ret_oracle_x64::{SiteCache, Take};
 use common::ret_oracle_x86::own_edx_fact;
 use vect_db::queries::{Function, functions, vir_ssa};
-use vect_db::{Database, ImageInput, signature, summary};
-use vect_decomp::{Confidence, Return};
+use vect_db::{Database, ImageInput, high, iat_name, signature, summary};
+use vect_decomp::high::{CallResult, Stmt, slot_loads};
+use vect_decomp::{Confidence, Return, ValueKind};
+use vect_ir::{OpCode, Operand};
 
 const ENTRY: u64 = pe_fixture::PREFERRED_BASE_64 + pe_fixture::TEXT_RVA as u64;
 const ENTRY32: u64 = pe_fixture::PREFERRED_BASE_32 + pe_fixture::TEXT_RVA as u64;
@@ -610,4 +612,165 @@ fn an_import_s_edx_is_own_only_when_no_input_of_it_may_be_the_caller_s() {
         }
     }
     assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// Assemble a synthetic PE32, check its real IAT, and inspect lifted SSA and
+/// High at the same indirect call. No DLL or guest code is executed.
+fn observe_iat_call(body: Body) -> (Option<u64>, Option<CallResult>) {
+    let (db, img, entries) =
+        image_importing(32, &[body], Some(("msvcrt.dll", &["isxdigit", "free"])));
+    let first = iat_name(&db, img, u64::from(iat(0))).expect("fixture's first IAT cell");
+    let second = iat_name(&db, img, u64::from(iat(1))).expect("fixture's second IAT cell");
+    assert!(first.token.ends_with("!isxdigit"), "{}", first.token);
+    assert!(second.token.ends_with("!free"), "{}", second.token);
+    let fun = Function::new(&db, entries[0]);
+    let ssa = vir_ssa(&db, img, fun).as_ref().expect("lifted SSA");
+    let calls: Vec<_> =
+        ssa.blocks.iter().flat_map(|b| &b.ops).filter(|o| o.code == OpCode::CallInd).collect();
+    let [call] = calls.as_slice() else { panic!("expected exactly one indirect call: {calls:?}") };
+    let Some(Operand::Value(target)) = call.inputs.first() else {
+        panic!("indirect call has no SSA target: {call:?}");
+    };
+    assert_eq!(ssa.values[target.index()].size, 4, "PE32 call target width");
+    let lifted_slot = slot_loads(ssa).get(target).copied();
+    let ir = &high(&db, img, fun).value;
+    assert!(
+        ir.blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .any(|s| { matches!(s, Stmt::Call { addr, .. } if *addr == call.addr) }),
+        "High lost the call at {:#x}",
+        call.addr
+    );
+    (lifted_slot, ir.call_types.iter().find(|ty| ty.addr == call.addr).map(|ty| ty.ret))
+}
+
+#[test]
+fn b1b_register_import_direct_cell_stays_typed() {
+    let got = observe_iat_call(|a, _| {
+        a.push(0x41)?;
+        a.call(dword_ptr(iat(0)))?;
+        a.add(esp, 4)?;
+        a.ret()
+    });
+    assert_eq!(got, (Some(u64::from(iat(0))), Some(CallResult::Value(ValueKind::Int, 4))));
+}
+
+#[test]
+fn b1b_register_import_survives_a_full_edi_write_in_a_loop() {
+    let got = observe_iat_call(|a, _| {
+        let mut repeat = a.create_label();
+        a.push(edi)?;
+        a.push(ebx)?;
+        a.mov(ebx, 2)?;
+        a.set_label(&mut repeat)?;
+        a.mov(edi, dword_ptr(iat(0)))?;
+        a.push(0x41)?;
+        a.call(edi)?;
+        a.add(esp, 4)?;
+        a.dec(ebx)?;
+        a.jne(repeat)?;
+        a.pop(ebx)?;
+        a.pop(edi)?;
+        a.ret()
+    });
+    assert_eq!(got, (Some(u64::from(iat(0))), Some(CallResult::Value(ValueKind::Int, 4))));
+}
+
+#[test]
+fn b1b_register_import_does_not_follow_a_partial_di_overwrite() {
+    let got = observe_iat_call(|a, _| {
+        a.push(edi)?;
+        a.mov(edi, dword_ptr(iat(0)))?;
+        a.mov(di, 0x1234)?;
+        a.push(0x41)?;
+        a.call(edi)?;
+        a.add(esp, 4)?;
+        a.pop(edi)?;
+        a.ret()
+    });
+    assert_eq!(got.0, None, "{got:?}");
+    assert!(got.1.is_none_or(|ret| ret == CallResult::Unknown), "{got:?}");
+}
+
+#[test]
+fn b1b_register_import_does_not_choose_between_different_iat_cells() {
+    let got = observe_iat_call(|a, _| {
+        let mut other = a.create_label();
+        let mut join = a.create_label();
+        a.push(edi)?;
+        a.cmp(dword_ptr(esp + 8), 0)?;
+        a.je(other)?;
+        a.mov(edi, dword_ptr(iat(0)))?;
+        a.jmp(join)?;
+        a.set_label(&mut other)?;
+        a.mov(edi, dword_ptr(iat(1)))?;
+        a.set_label(&mut join)?;
+        a.push(0x41)?;
+        a.call(edi)?;
+        a.add(esp, 4)?;
+        a.pop(edi)?;
+        a.ret()
+    });
+    assert_eq!(got.0, None, "{got:?}");
+    assert!(got.1.is_none_or(|ret| ret == CallResult::Unknown), "{got:?}");
+}
+
+#[test]
+fn b1b_register_import_cell_address_does_not_borrow_a_local_callee_type() {
+    let (db, img, entries) = image(
+        32,
+        &[
+            |a, f| {
+                a.push(edi)?;
+                a.push(ebx)?;
+                a.call(f[1])?;
+                a.mov(ebx, eax)?;
+                // This reads the first four code bytes as a value, not
+                // the address as a direct target. Static analysis only.
+                a.mov(edi, dword_ptr(u32::try_from(f[1]).expect("PE32 address")))?;
+                a.call(edi)?;
+                a.mov(eax, ebx)?;
+                a.pop(ebx)?;
+                a.pop(edi)?;
+                a.ret()
+            },
+            |a, _| {
+                a.mov(eax, 7)?;
+                a.ret()
+            },
+        ],
+    );
+    let cell = entries[1];
+    assert!(iat_name(&db, img, cell).is_err(), "there is no IAT in this fixture");
+    let fun = Function::new(&db, entries[0]);
+    let ssa = vir_ssa(&db, img, fun).as_ref().expect("lifted SSA");
+    let ops = || ssa.blocks.iter().flat_map(|b| &b.ops);
+    let direct = ops().find(|o| o.code == OpCode::Call).expect("direct control");
+    assert!(matches!(direct.inputs.first(), Some(Operand::Const { value, .. }) if *value == cell));
+    let indirect = ops().find(|o| o.code == OpCode::CallInd).expect("register call");
+    let Some(Operand::Value(target)) = indirect.inputs.first() else {
+        panic!("indirect call has no SSA target: {indirect:?}");
+    };
+    assert_eq!(ssa.values[target.index()].size, 4);
+    assert_eq!(slot_loads(ssa).get(target).copied(), Some(cell), "raw cell provenance");
+
+    let ir = &high(&db, img, fun).value;
+    for call in [direct, indirect] {
+        assert!(
+            ir.blocks
+                .iter()
+                .flat_map(|b| &b.stmts)
+                .any(|s| { matches!(s, Stmt::Call { addr, .. } if *addr == call.addr) }),
+            "High lost the call at {:#x}",
+            call.addr
+        );
+    }
+    let result = |at| ir.call_types.iter().find(|ty| ty.addr == at).map(|ty| ty.ret);
+    assert_eq!(result(direct.addr), Some(CallResult::Value(ValueKind::Int, 4)));
+    let observed = result(indirect.addr);
+    assert!(
+        observed.is_none_or(|ret| ret == CallResult::Unknown),
+        "non-IAT cell borrowed a type from the same-numbered code target: {observed:?}"
+    );
 }

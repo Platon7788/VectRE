@@ -33,15 +33,12 @@ impl Builder<'_> {
             }
         };
         let places = self.call_places(bi, oi, op);
-        if let Some(sig) =
-            self.sites.callee_key(self.ssa, op).and_then(|k| self.sites.callee(self.callees, k))
-        {
+        let sig = self.callees.for_op(&self.sites, self.ssa, op);
+        if let Some(sig) = sig {
             let writes = sig.out_params.iter().filter(|o| o.index < places.len());
             self.callee_writes.extend(writes.map(|o| (op.addr, o.index, o.size)));
         }
-        let sig = self.sites.callee_key(self.ssa, op);
-        let sig = sig.and_then(|k| self.sites.callee(self.callees, k)).cloned();
-        self.type_call(op.addr, sig.as_ref(), &places);
+        self.type_call(op.addr, sig, &places);
         let marked: Vec<_> = places.iter().map(|p| self.intern_place(bi, oi, *p)).collect();
         let args: Vec<ExprId> = places
             .iter()
@@ -149,10 +146,7 @@ impl Builder<'_> {
 
     pub(super) fn call_ret(&mut self, op: &SsaOp, _target: &CallTarget) -> Option<VarId> {
         // `call f` by its address, `call [slot]` of an import by its slot.
-        let known = self
-            .sites
-            .callee_key(self.ssa, op)
-            .and_then(|key| self.sites.callee(self.callees, key));
+        let known = self.callees.for_op(&self.sites, self.ssa, op);
         let slot = match known {
             Some(sig) => match sig.ret?.kind {
                 ValueKind::Int => self.abi.ret_int,
@@ -188,8 +182,7 @@ impl Builder<'_> {
     fn wide_ret_hi(&self, op: &SsaOp) -> Option<ValueId> {
         let abi = self.abi;
         let hi = abi.ret_hi.filter(|_| abi.bits == 32)?;
-        let sig =
-            self.sites.callee_key(self.ssa, op).and_then(|k| self.sites.callee(self.callees, k))?;
+        let sig = self.callees.for_op(&self.sites, self.ssa, op)?;
         let ret = sig.ret?;
         if ret.kind != ValueKind::Int || ret.size != 2 * abi.ptr {
             return None;

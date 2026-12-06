@@ -320,7 +320,8 @@ impl Product for Decompile {
     /// 126 — S1: x86 SEH helper returns give the caller a recoverable frame.
     /// 127 — E1–E3: observed x86 C++ exceptions in the shared C view.
     /// 128 — B1(a): ignore merged call leftovers; do not shift argument positions.
-    const VERSION: u32 = 128;
+    /// 129 — B1(b): full-width import pointers and disjoint call declaration keys.
+    const VERSION: u32 = 129;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

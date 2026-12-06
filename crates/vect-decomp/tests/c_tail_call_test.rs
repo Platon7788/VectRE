@@ -3,10 +3,11 @@
 //! evaluation still leaves the function at the jump.
 mod common;
 use common::{ORIGIN, Slice, budget, origin};
+use iced_x86::BlockEncoderOptions;
 use iced_x86::code_asm::*;
 use vect_analysis::{build_ssa, lift_function, recover_cfg, run_passes};
 use vect_decomp::abi::{RCX, RDX};
-use vect_decomp::high::{CallTarget, Stmt};
+use vect_decomp::high::{CallTarget, CalleeDeclarations, Stmt, build_high_with_callees};
 use vect_decomp::{
     Abi, Confidence, Meter, Param, ParamLoc, Return, Signature, ValueKind, analyze_frame,
     build_high, build_structure, emit_c, infer_signature, simplify,
@@ -72,31 +73,65 @@ fn a_tail_jump_to_a_known_function_prints_as_return_of_its_call() {
     assert!(!c.text.contains("__vect_transfer"), "{}", c.text);
 }
 
-/// `jmp [slot]` of an undeclared import (a C name: `realloc`): the arguments
-/// are the registers the function writes before the jump, contiguous from
-/// `rcx` (`mov rcx, rdx; mov rdx, r9`; `r8` untouched is no argument).
-#[test]
-fn an_import_tail_jump_passes_the_registers_written_before_it() {
+fn assemble_import_tail64(
+    emit: impl FnOnce(&mut CodeAssembler, CodeLabel) -> Result<(), IcedError>,
+) -> (vect_ir::SsaFunc, u64) {
     // The IAT cell RIP-relative, as real imports are: `jmp [rip + slot]`.
     let mut a = CodeAssembler::new(64).unwrap();
     let mut slot = a.create_label();
-    a.mov(rcx, rdx).unwrap();
-    a.mov(rdx, r9).unwrap();
-    a.jmp(qword_ptr(slot)).unwrap();
+    emit(&mut a, slot).unwrap();
     a.set_label(&mut slot).unwrap();
     a.dq(&[0x1_4000_9000]).unwrap();
-    let bytes = a.assemble(origin(64)).unwrap();
-    let code = Slice { base: origin(64), bytes };
+    let base = origin(64);
+    let assembled =
+        a.assemble_options(base, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+    let slot = assembled.label_ip(&slot).unwrap();
+    let code = Slice { base, bytes: assembled.inner.code_buffer };
     let dis = Disassembler::new(64).unwrap();
     let cfg = recover_cfg(&code, &dis, code.base, None);
     let lifter = X86Lifter::new(64);
     let low = lift_function(&code, &dis, &cfg, &lifter);
+    assert!(low.is_complete(), "{:?}", low.refused);
     let mut ssa = build_ssa(&low, &cfg, &lifter.layout()).unwrap();
     run_passes(&mut ssa);
+    ssa.validate().unwrap();
+    (ssa, slot)
+}
+
+/// `jmp [slot]` of an identified import without a prototype (a C name:
+/// `realloc`): the arguments are the registers the function writes before the
+/// jump, contiguous from `rcx` (`mov rcx, rdx; mov rdx, r9`).
+#[test]
+fn an_import_tail_jump_passes_the_registers_written_before_it() {
+    let (ssa, slot) = assemble_import_tail64(|a, slot| {
+        a.mov(rcx, rdx)?;
+        a.mov(rdx, r9)?;
+        a.jmp(qword_ptr(slot))
+    });
     let abi = Abi::for_bits(64);
     let frame = analyze_frame(&ssa, &abi, budget()).value;
     let sig = infer_signature(&ssa, &frame, &abi, &[], &[], budget()).value;
-    let mut high = build_high(&ssa, &frame, &abi, &sig, &[], budget()).value;
+    // The identical memory jump without IAT identity stays a transfer.
+    let ordinary = build_high(&ssa, &frame, &abi, &sig, &[], budget()).value;
+    assert!(
+        ordinary.blocks.iter().flat_map(|b| &b.stmts).any(|s| matches!(s, Stmt::JumpInd { .. }))
+    );
+    assert!(
+        !ordinary
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .any(|s| matches!(s, Stmt::Call { target: CallTarget::TailInd(_), .. }))
+    );
+    let mut high = build_high_with_callees(
+        &ssa,
+        &frame,
+        &abi,
+        &sig,
+        CalleeDeclarations { direct: &[], imports: &[(slot, None)] },
+        budget(),
+    )
+    .value;
     assert!(
         high.blocks.iter().flat_map(|b| &b.stmts).any(|s| matches!(
             s,
@@ -107,20 +142,19 @@ fn an_import_tail_jump_passes_the_registers_written_before_it() {
     );
     simplify(&mut high, &mut Meter::new(budget())).unwrap();
     let st = build_structure(&high, Some(&ssa), None, budget()).value;
-    let c = emit_c(&high, &st, &sig, code.base, 64, None);
+    let c = emit_c(&high, &st, &sig, origin(64), 64, None);
     assert!(c.diagnostics.is_empty(), "{:?}\n{}", c.diagnostics, c.text);
     assert!(!c.text.contains("tail ABI arguments unresolved"), "{}", c.text);
     assert!(c.text.contains("(a1, a3)"), "{}", c.text);
 }
 
-/// RCX reaches an undeclared tail import as the caller's own argument on
+/// RCX reaches a tail import without a prototype as the caller's own argument on
 /// one path and a call clobber on the other. Neither zero nor one argument
 /// is established; retain the unresolved machine transfer.
 #[test]
 fn an_import_tail_jump_does_not_guess_at_conditional_forwarding() {
-    let code = common::build(64, |a| {
+    let (code, slot) = assemble_import_tail64(|a, slot| {
         let mut join = a.create_label();
-        let mut slot = a.create_label();
         a.sub(rsp, 0x28)?;
         a.test(eax, eax)?;
         a.je(join)?;
@@ -128,9 +162,7 @@ fn an_import_tail_jump_does_not_guess_at_conditional_forwarding() {
         a.set_label(&mut join)?;
         a.mov(qword_ptr(rbx), rcx)?;
         a.add(rsp, 0x28)?;
-        a.jmp(qword_ptr(slot))?;
-        a.set_label(&mut slot)?;
-        a.dq(&[0x1_4000_9000])
+        a.jmp(qword_ptr(slot))
     });
     let abi = Abi::for_bits(64);
     let frame = analyze_frame(&code, &abi, budget()).value;
@@ -138,7 +170,15 @@ fn an_import_tail_jump_does_not_guess_at_conditional_forwarding() {
     let mut sig = two_int_params();
     sig.ret = None;
     sig.params.truncate(1);
-    let high = build_high(&code, &frame, &abi, &sig, &[], budget()).value;
+    let high = build_high_with_callees(
+        &code,
+        &frame,
+        &abi,
+        &sig,
+        CalleeDeclarations { direct: &[], imports: &[(slot, None)] },
+        budget(),
+    )
+    .value;
     assert!(high.blocks.iter().flat_map(|b| &b.stmts).any(|s| matches!(s, Stmt::JumpInd { .. })));
     assert!(
         !high
@@ -170,7 +210,15 @@ fn an_x86_import_tail_jump_stays_a_transfer() {
     let abi = Abi::for_bits(32);
     let frame = analyze_frame(&ssa, &abi, budget()).value;
     let sig = infer_signature(&ssa, &frame, &abi, &[], &[], budget()).value;
-    let high = build_high(&ssa, &frame, &abi, &sig, &[], budget()).value;
+    let high = build_high_with_callees(
+        &ssa,
+        &frame,
+        &abi,
+        &sig,
+        CalleeDeclarations { direct: &[], imports: &[(SLOT32, None)] },
+        budget(),
+    )
+    .value;
     assert!(
         !high
             .blocks
@@ -215,7 +263,15 @@ fn an_x86_import_thunk_passes_its_stack_parameters_through() {
     }
     sig.ret = Some(Return { kind: ValueKind::Int, size: 4, confidence: Confidence::Confirmed });
     sig.confidence = Confidence::Confirmed;
-    let mut high = build_high(&ssa, &frame, &abi, &sig, &[], budget()).value;
+    let mut high = build_high_with_callees(
+        &ssa,
+        &frame,
+        &abi,
+        &sig,
+        CalleeDeclarations { direct: &[], imports: &[(SLOT32, None)] },
+        budget(),
+    )
+    .value;
     assert!(
         high.blocks.iter().flat_map(|b| &b.stmts).any(|s| matches!(
             s,

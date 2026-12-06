@@ -25,7 +25,7 @@ use crate::budget::{Budget, Meter};
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::frame::{Frame, IndexedObject, Rel, SlotKind};
 use crate::signature::{
-    Confidence, ParamLoc, Signature, SiteCtx, ValueKind, caller_site_with_register_gaps,
+    CalleeKey, Confidence, ParamLoc, Signature, SiteCtx, ValueKind, caller_site_with_register_gaps,
     reaching_in,
 };
 
@@ -35,7 +35,8 @@ mod builder;
 mod call;
 pub(crate) mod division;
 mod facts;
-pub use facts::slot_loads;
+mod import_slots;
+pub use import_slots::slot_loads;
 mod param_slots;
 mod passing;
 use facts::*;
@@ -543,6 +544,47 @@ pub fn build_high(
     callees: &[(u64, Signature)],
     budget: Budget,
 ) -> Partial<HighFunc> {
+    build_high_with_callees(
+        ssa,
+        frame,
+        abi,
+        self_sig,
+        CalleeDeclarations { direct: callees, imports: &[] },
+        budget,
+    )
+}
+
+/// Signatures keyed by route, not a shared address table.
+#[derive(Clone, Copy, Default)]
+pub struct CalleeDeclarations<'a> {
+    /// Direct code targets, keyed by function address.
+    pub direct: &'a [(u64, Signature)],
+    /// Cells independently identified by the image as named imports (IAT
+    /// entries or accepted dump evidence). A name without a declaration
+    /// has a row with `None`.
+    pub imports: &'a [(u64, Option<Signature>)],
+}
+
+impl<'a> CalleeDeclarations<'a> {
+    fn declaration(self, sites: &SiteCtx, key: CalleeKey) -> Option<Option<&'a Signature>> {
+        sites.declaration(key, self.direct, self.imports)
+    }
+
+    fn for_op(self, sites: &SiteCtx, ssa: &SsaFunc, op: &SsaOp) -> Option<&'a Signature> {
+        self.declaration(sites, sites.callee_key(ssa, op)?).flatten()
+    }
+}
+
+/// Build High with direct signatures and verified import declarations.
+/// An indirect transfer remains indirect, including when its import is known.
+pub fn build_high_with_callees(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    self_sig: &Signature,
+    callees: CalleeDeclarations<'_>,
+    budget: Budget,
+) -> Partial<HighFunc> {
     let mut b = Builder::new(ssa, frame, abi, self_sig, callees, budget);
     b.build();
     // Истина для `while (1)`, что строит структурирование: в конце арены,
@@ -615,7 +657,7 @@ struct Builder<'a> {
     frame: &'a Frame,
     abi: &'a Abi,
     self_sig: &'a Signature,
-    callees: &'a [(u64, Signature)],
+    callees: CalleeDeclarations<'a>,
     meter: Meter,
     exprs: Vec<ExprKind>,
     vars: Vec<Var>,

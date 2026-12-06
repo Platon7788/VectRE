@@ -228,9 +228,9 @@ use params::{Evidence, MAX_PARAMS, arg_index, fill};
 pub use proof::{ProofRole, RetFact, ret_proof_violations};
 pub(crate) use reads::value_read;
 use reads::{LowReads, Span, low_bytes_read, low_reads};
+pub(crate) use sites::{CalleeKey, caller_site_with_register_gaps, passed_on, reaching_in};
 pub use sites::{SiteHints, caller_site, caller_sites, caller_sites_kept, reaching_versions};
 use sites::{call_ops, entry_values, reaching};
-pub(crate) use sites::{caller_site_with_register_gaps, passed_on, reaching_in};
 pub use summary::{
     CallPass, Kept, KeptHow, LocalSummary, PASSES_MAX, Proof, RegDeps, RetDeps, RetSite, SITES_MAX,
     SummaryCall, WriteBy, Written, local_summary, summary_registers,
@@ -508,9 +508,10 @@ pub(crate) struct SiteCtx {
     /// Адрес вызова → место в `Frame::calls` (первое с этим адресом) — при
     /// первом вопросе; кадр у всех вопросов одного `SiteCtx` один.
     frame_sites: std::cell::OnceCell<ImageHashMap<u64, usize>>,
-    /// MEM-1b: адрес цели → место в списке сигнатур вызываемых (первое) —
-    /// при первом вопросе ([`Self::callee`]); список у `SiteCtx` один.
+    /// MEM-1b: first declaration of a direct target, indexed lazily.
     callee_at: std::cell::OnceCell<ImageHashMap<u64, usize>>,
+    /// First declaration of a confirmed IAT cell, in its own namespace.
+    import_at: std::cell::OnceCell<ImageHashMap<u64, usize>>,
     /// Нижняя граница утёкших адресов кадра (`high::args::escape_floor`) —
     /// при первом вопросе; кадр у всех вопросов одного `SiteCtx` один.
     pub(crate) escape_floor: std::cell::OnceCell<i64>,
@@ -560,6 +561,7 @@ impl SiteCtx {
             read: std::cell::OnceCell::new(),
             frame_sites: std::cell::OnceCell::new(),
             callee_at: std::cell::OnceCell::new(),
+            import_at: std::cell::OnceCell::new(),
             escape_floor: std::cell::OnceCell::new(),
             writes: std::cell::OnceCell::new(),
             register_phis: std::cell::OnceCell::new(),

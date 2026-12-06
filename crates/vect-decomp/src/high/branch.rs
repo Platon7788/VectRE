@@ -51,7 +51,9 @@ impl Builder<'_> {
                 if let Some(o) = op.inputs.first() {
                     self.intern_operand(o);
                 }
-                if let Some(call) = self.tail_call(bi, oi, op, target, CallTarget::Tail(target)) {
+                if let Some(call) =
+                    self.tail_call(bi, oi, op, CalleeKey::Direct(target), CallTarget::Tail(target))
+                {
                     self.blocks[bi].stmts.push(call);
                 }
                 self.blocks[bi].stmts.push(Stmt::Branch {
@@ -84,15 +86,15 @@ impl Builder<'_> {
         bi: usize,
         oi: usize,
         op: &SsaOp,
-        key: u64,
+        key: CalleeKey,
         call: CallTarget,
     ) -> Option<Stmt> {
         let tail_sp = self.frame.tails.iter().find(|&&(at, _)| at == op.addr).map(|&(_, sp)| sp)?;
-        let sig = match self.sites.callee(self.callees, key) {
-            Some(s) if s.confidence != Confidence::Unknown => s.clone(),
-            // An import without a declaration (a C name): what the jump hands
-            // over, as at a call to it ([`Self::placed_at_jump`]).
-            None if matches!(call, CallTarget::TailInd(_)) => self.placed_at_jump(bi, oi)?,
+        let sig = match self.callees.declaration(&self.sites, key) {
+            Some(Some(s)) if s.confidence != Confidence::Unknown => s.clone(),
+            // A verified named import lacking a prototype can use the
+            // tail ABI proof. An ordinary cell is not such an import.
+            Some(None) => self.placed_at_jump(bi, oi)?,
             _ => return None,
         };
         match (self.self_sig.ret, sig.ret) {

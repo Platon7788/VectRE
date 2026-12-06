@@ -83,20 +83,21 @@ impl SiteCtx {
             .map(|&i| &frame.calls[i])
     }
 
-    /// Сигнатура цели `addr` в списке вызываемых `callees` — первая с этим
-    /// адресом; индекс — один раз на `SiteCtx` (MEM-1b: у входа h3 150 000
-    /// вызовов, и поиск по списку на каждый был квадратом — 37 с `high`).
-    pub(crate) fn callee<'c, S>(&self, callees: &'c [(u64, S)], addr: u64) -> Option<&'c S> {
-        self.callee_at
-            .get_or_init(|| {
-                let mut index: ImageHashMap<u64, usize> = ImageHashMap::default();
-                for (i, (a, _)) in callees.iter().enumerate() {
-                    index.entry(*a).or_insert(i);
-                }
-                index
-            })
-            .get(&addr)
-            .map(|&i| &callees[i].1)
+    /// Distinct namespaces: a cell address is not a direct code target,
+    /// even if both have the same number. Only an entry in the image's
+    /// import list can identify an import with no declaration (inner None).
+    pub(crate) fn declaration<'c>(
+        &self,
+        key: CalleeKey,
+        direct: &'c [(u64, Signature)],
+        imports: &'c [(u64, Option<Signature>)],
+    ) -> Option<Option<&'c Signature>> {
+        match key {
+            CalleeKey::Direct(addr) => lookup(&self.callee_at, direct, addr).map(Some),
+            CalleeKey::ImportCell(slot) => {
+                lookup(&self.import_at, imports, slot).map(Option::as_ref)
+            }
+        }
     }
 
     /// Block and op of the call at `at`.
@@ -104,19 +105,46 @@ impl SiteCtx {
         self.call_ops.get(&at).copied()
     }
 
-    /// Ключ сигнатуры цели вызова `op` в списке вызываемых: константная цель
-    /// `call f` — её адрес; `call [slot]` — адрес ячейки (сигнатура импорта
-    /// лежит в списке под адресом своего слота IAT).
-    pub(crate) fn callee_key(&self, ssa: &SsaFunc, op: &SsaOp) -> Option<u64> {
+    /// Constant call targets and cells supplying an indirect target do not
+    /// share a declaration key. A proven cell alone does not identify an
+    /// import; the image supplies that fact from the IAT or dump evidence.
+    pub(crate) fn callee_key(&self, ssa: &SsaFunc, op: &SsaOp) -> Option<CalleeKey> {
         match (op.code, op.inputs.first()?) {
-            (OpCode::Call, Operand::Const { value, .. }) => Some(*value),
-            // `jmp [slot]` (an import tail call) the same way.
-            (OpCode::CallInd | OpCode::BranchInd, Operand::Value(v)) => {
-                self.slot_loads.get_or_init(|| crate::high::slot_loads(ssa)).get(v).copied()
-            }
+            (OpCode::Call, Operand::Const { value, .. }) => Some(CalleeKey::Direct(*value)),
+            (OpCode::CallInd | OpCode::BranchInd, Operand::Value(v)) => self
+                .slot_loads
+                .get_or_init(|| crate::high::slot_loads(ssa))
+                .get(v)
+                .copied()
+                .map(CalleeKey::ImportCell),
             _ => None,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CalleeKey {
+    Direct(u64),
+    ImportCell(u64),
+}
+
+/// First declaration for an address, indexed once per namespace and context.
+/// A linear scan at every call would be quadratic on a large call fan-out.
+fn lookup<'c, S>(
+    cache: &std::cell::OnceCell<ImageHashMap<u64, usize>>,
+    rows: &'c [(u64, S)],
+    addr: u64,
+) -> Option<&'c S> {
+    cache
+        .get_or_init(|| {
+            let mut index = ImageHashMap::default();
+            for (i, (a, _)) in rows.iter().enumerate() {
+                index.entry(*a).or_insert(i);
+            }
+            index
+        })
+        .get(&addr)
+        .map(|&i| &rows[i].1)
 }
 
 /// [`caller_site`] на заранее посчитанных картах функции.
