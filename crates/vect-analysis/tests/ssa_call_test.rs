@@ -320,3 +320,52 @@ fn the_oracle_agrees_when_both_sides_share_the_purge_table_and_diverges_otherwis
     run_passes(&mut plain);
     assert!(matches!(compare_one(&lifted, &plain, 32, st, None, &table), Outcome::Diverged { .. }));
 }
+
+#[test]
+fn architectural_escape_walk_keeps_the_pre_call_value_and_propagates_budget_failure() {
+    use std::cell::Cell;
+    use std::convert::Infallible;
+    use vect_analysis::visit_architectural_escape_values;
+
+    let (_, ssa) = build(64, |a| {
+        a.mov(rax, 1i64)?;
+        a.call(rbx)?;
+        a.mov(rax, 7i64)?;
+        a.ret()
+    });
+    let b = ssa
+        .blocks
+        .iter()
+        .find(|b| b.ops.iter().any(|op| op.code == OpCode::CallInd))
+        .expect("block containing the opaque call");
+    let at = b.ops.iter().position(|op| op.code == OpCode::CallInd).unwrap();
+    let rax_in = |ops: &[SsaOp]| {
+        ops.iter()
+            .filter_map(|op| op.output)
+            .find(|&v| ssa.values[v.index()].location == Location::Slot(RAX))
+            .expect("an explicit RAX write in this part of the call block")
+    };
+    let before = rax_in(&b.ops[..at]);
+    let after = rax_in(&b.ops[at + 1..]);
+    let clobber = call_defs(&ssa, RAX)[0];
+
+    let mut complete = Vec::new();
+    visit_architectural_escape_values(&ssa, |_| Ok::<_, Infallible>(()), |v| complete.push(v))
+        .expect("complete walk");
+    assert!(complete.contains(&before), "the callee can see RAX before the later overwrite");
+    assert!(complete.contains(&after), "the return exposes the later RAX");
+    assert!(!complete.contains(&clobber), "the call result is overwritten before any escape");
+
+    // Refuse the next unit of work after one visit. This does not depend
+    // on seeded hash traversal order or on the cost of constructing indexes.
+    #[derive(Debug, PartialEq, Eq)]
+    struct BudgetSpent;
+    let emitted = Cell::new(0);
+    let stopped = visit_architectural_escape_values(
+        &ssa,
+        |_| if emitted.get() == 0 { Ok(()) } else { Err(BudgetSpent) },
+        |_| emitted.set(emitted.get() + 1),
+    );
+    assert_eq!(stopped, Err(BudgetSpent), "an incomplete walk is never a success");
+    assert_eq!(emitted.get(), 1, "there are no visits after metering refuses");
+}

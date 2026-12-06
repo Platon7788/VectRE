@@ -113,7 +113,7 @@ pub use noreturn::{
 pub use noreturn_self::{SelfTerminate, is_current_process_import, is_terminate_import};
 pub use passes::{
     eliminate_dead, fold_conditions, fold_relations, fold_slices, forward_spills, join_branches,
-    propagate_copies, run_passes,
+    propagate_copies, run_passes, visit_architectural_escape_values,
 };
 pub use prologue::{hole_starts, seedless_starts};
 pub use purge::{

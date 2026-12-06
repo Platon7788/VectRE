@@ -14,7 +14,7 @@ mod spills;
 pub use branches::join_branches;
 pub use conditions::fold_conditions;
 pub use copies::propagate_copies;
-pub use dce::eliminate_dead;
+pub use dce::{eliminate_dead, visit_architectural_escape_values};
 pub use relations::fold_relations;
 pub use slices::fold_slices;
 pub use spills::forward_spills;

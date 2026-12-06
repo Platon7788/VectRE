@@ -2,6 +2,8 @@
 //! when their result reaches a real operation (R15, R16).
 use super::*;
 
+mod byte_demand;
+
 /// По индексу значения: слот, чьё это входное значение.
 pub(super) fn entry_slots(ssa: &SsaFunc) -> Vec<Option<Varnode>> {
     ssa.values
@@ -46,89 +48,146 @@ pub(super) fn reads_above_the_register(abi: &Abi, slot: Varnode, op: &SsaOp, inp
     matches!(op.inputs.get(1), Some(Operand::Const { value, .. }) if *value >= u64::from(abi.ptr))
 }
 
-/// Bytes of each value whose content reaches a real operation (R16, R19,
-/// задача 5b), as a mask (bit `i` — byte `i`; slots wider than 64 bytes do
-/// not occur).
-///
-/// Demand flows **backwards from real operations**: every input of a non-φ,
-/// non-assembly op is demanded whole; a φ hands its demand to every argument
-/// (φ here are not made by reads — the builder snapshots every slot of every
-/// block, so a φ appears at joins where nobody needs the register); an
-/// assembly ([`assembles_slot`]) hands each input exactly the bytes it supplies —
-/// `SubPiece(x, k)` shifts the demand up by `k`, `Piece(hi, lo)` splits it at
-/// `lo`'s width. A loop rewriting `dl` (`mov dl, [m]; and dl, 0FCh`) joins
-/// whole register versions in φs; read through them only `dl` is demanded,
-/// and `edx`'s upper bytes — up to its entry value — are not (a false
-/// `fastcall` before this).
-///
-/// Worklist: a value is revisited only when its mask grows, at most once per
-/// byte.
-pub(super) fn demanded_bytes(
-    ssa: &SsaFunc,
-    meter: &mut Meter,
-    ignored: &dead_inputs::Ignored,
-) -> Result<Vec<u64>, Exhausted> {
-    let mut demand = vec![0u64; ssa.values.len()];
-    let mut work: Vec<ValueId> = Vec::new();
-    let add = |v: ValueId, m: u64, demand: &mut Vec<u64>, work: &mut Vec<ValueId>| {
-        if let Some(d) = demand.get_mut(v.index())
-            && *d | m != *d
+type ByteFlows = FxHashMap<ValueId, Vec<(ValueId, Part)>>;
+type PhiArgs<'a> = FxHashMap<ValueId, &'a [(BlockId, ValueId)]>;
+
+struct Demand {
+    /// Bit i denotes a demanded byte i.
+    bits: Vec<u64>,
+    flows: ByteFlows,
+}
+
+struct Work {
+    bits: Vec<u64>,
+    queued: Vec<bool>,
+    ready: Vec<ValueId>,
+}
+
+impl Work {
+    fn new(n: usize) -> Self {
+        Self { bits: vec![0; n], queued: vec![false; n], ready: Vec::new() }
+    }
+
+    fn add(&mut self, v: ValueId, add: u64) {
+        if let Some(bits) = self.bits.get_mut(v.index())
+            && *bits | add != *bits
         {
-            *d |= m;
-            work.push(v);
-        }
-    };
-    let carry = Carry::of(ssa);
-    // Each bookkeeping op's inputs, by its output, with how its bytes map.
-    let mut assembled: FxHashMap<ValueId, Vec<(ValueId, Part)>> = FxHashMap::default();
-    for (bi, b) in ssa.blocks.iter().enumerate() {
-        for (oi, op) in b.ops.iter().enumerate() {
-            meter.spend_ops(1)?;
-            if let Some(out) = op.output.filter(|_| carry.transparent(ssa, op)) {
-                assembled.insert(out, parts(ssa, ignored, bi, oi, op));
-                continue;
-            }
-            // A real slice reads exactly its bytes of the source.
-            if let Some((x, read)) = real_slice(ssa, ignored, bi, oi, op) {
-                add(x, read, &mut demand, &mut work);
-                continue;
-            }
-            for (i, input) in op.inputs.iter().enumerate() {
-                if ignored.input(bi, oi, i) {
-                    continue;
-                }
-                let Operand::Value(v) = *input else { continue };
-                add(v, whole(value_size(ssa, v)), &mut demand, &mut work);
+            *bits |= add;
+            if !std::mem::replace(&mut self.queued[v.index()], true) {
+                self.ready.push(v);
             }
         }
     }
-    let mut args_of: FxHashMap<ValueId, &[(BlockId, ValueId)]> = FxHashMap::default();
-    for b in &ssa.blocks {
+
+    fn propagate(
+        &mut self,
+        ssa: &SsaFunc,
+        args_of: &PhiArgs<'_>,
+        flows: &ByteFlows,
+        meter: &mut Meter,
+    ) -> Result<(), Exhausted> {
+        while let Some(v) = self.ready.pop() {
+            self.queued[v.index()] = false;
+            let bits = self.bits[v.index()];
+            if let Some(args) = args_of.get(&v).copied() {
+                meter.spend_ops(1 + args.len() as u64)?;
+                for &(_, arg) in args {
+                    self.add(arg, bits);
+                }
+            }
+            if let Some(parts) = flows.get(&v) {
+                meter.spend_ops(1 + parts.len() as u64)?;
+                for &(arg, part) in parts {
+                    self.add(arg, part.carry(bits) & whole(value_size(ssa, arg)));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Backward byte demands (R16/R19). Existing slot assemblies and phis move
+/// only the demanded bytes. Pure arithmetic and real slices do so as well
+/// only inside the checked, non-escaping byte-demand graph. Unsupported
+/// operations remain eager reads. Every worklist visit adds at least one
+/// byte to a value's mask since it was last visited.
+fn demanded_bytes(
+    ssa: &SsaFunc,
+    meter: &mut Meter,
+    ignored: &dead_inputs::Ignored,
+) -> Result<Demand, Exhausted> {
+    let mut work = Work::new(ssa.values.len());
+    let carry = Carry::of(ssa);
+    let plan = byte_demand::Plan::build(ssa, &carry, meter)?;
+    let mut flows = ByteFlows::default();
+    let mut args_of = PhiArgs::default();
+    let mut extended = Vec::new();
+    for (bi, b) in ssa.blocks.iter().enumerate() {
+        for (oi, op) in b.ops.iter().enumerate() {
+            meter.spend_ops(1)?;
+            if let Some(out) = op.output
+                && let Some(edges) = plan.edges(out)
+            {
+                flows.insert(
+                    out,
+                    edges
+                        .iter()
+                        .filter(|e| !ignored.input(bi, oi, e.operand))
+                        .map(|e| (e.input, e.part))
+                        .collect(),
+                );
+                extended.push((bi, oi, out));
+            } else if let Some(out) = op.output.filter(|_| carry.transparent(ssa, op)) {
+                flows.insert(out, parts(ssa, ignored, bi, oi, op));
+            } else {
+                eager_inputs(ssa, ignored, (bi, oi), op, &mut work);
+            }
+        }
         for phi in &b.phis {
             meter.spend_ops(1)?;
             args_of.insert(phi.output, &phi.args);
         }
     }
-    // Перенос: своей платы не берёт — значение возвращается в список только
-    // с выросшей маской, не больше раза на байт, а появление значений уже
-    // оплачено обходами выше.
-    while let Some(v) = work.pop() {
-        let m = demand[v.index()];
-        if let Some(args) = args_of.get(&v).copied() {
-            for &(_, a) in args {
-                add(a, m, &mut demand, &mut work);
-            }
-        }
-        if let Some(parts) = assembled.get(&v) {
-            for &(a, part) in parts {
-                let into = part.carry(m) & whole(value_size(ssa, a));
-                if into != 0 {
-                    add(a, into, &mut demand, &mut work);
-                }
-            }
+    work.propagate(ssa, &args_of, &flows, meter)?;
+
+    // No proven explicit demand is not evidence that a read is absent.
+    // Preserve the old dependency at such roots. Select all of them before
+    // seeding any newly eager inputs, so the result does not depend on order.
+    extended.retain(|&(_, _, v)| work.bits[v.index()] == 0);
+    for (bi, oi, out) in extended {
+        meter.spend_ops(1)?;
+        let op = &ssa.blocks[bi].ops[oi];
+        if carry.transparent(ssa, op) {
+            flows.insert(out, parts(ssa, ignored, bi, oi, op));
+        } else {
+            flows.remove(&out);
+            eager_inputs(ssa, ignored, (bi, oi), op, &mut work);
         }
     }
-    Ok(demand)
+    work.propagate(ssa, &args_of, &flows, meter)?;
+    Ok(Demand { bits: work.bits, flows })
+}
+
+fn eager_inputs(
+    ssa: &SsaFunc,
+    ignored: &dead_inputs::Ignored,
+    (bi, oi): (usize, usize),
+    op: &SsaOp,
+    work: &mut Work,
+) {
+    // The eagerly observed width of a real slice is its output, not the
+    // backing register's size.
+    if let Some((arg, bits)) = real_slice(ssa, ignored, bi, oi, op) {
+        work.add(arg, bits);
+        return;
+    }
+    for (i, input) in op.inputs.iter().enumerate() {
+        if let Operand::Value(v) = *input
+            && !ignored.input(bi, oi, i)
+        {
+            work.add(v, whole(value_size(ssa, v)));
+        }
+    }
 }
 
 /// An assembly's value inputs and how their bytes sit in its output.
@@ -165,6 +224,12 @@ fn parts(
 /// How an assembly input's bytes sit in the output.
 #[derive(Clone, Copy)]
 enum Part {
+    /// Copy and bytewise operators need the same bytes of each input.
+    Same,
+    /// Modular arithmetic may propagate carry from any lower byte.
+    Prefix,
+    /// Any demand into a sign extension also needs its source sign byte.
+    Sign(u16),
     /// `SubPiece(x, k)`: output byte `i` is `x`'s byte `i + k`.
     Slice(u64),
     /// `Piece(_, lo)`: `lo` (this many bytes) is the output's low bytes.
@@ -178,6 +243,13 @@ impl Part {
     fn carry(self, m: u64) -> u64 {
         let shift = |k: u64| u32::try_from(k).unwrap_or(u32::MAX);
         match self {
+            Part::Same => m,
+            Part::Prefix => whole((u64::BITS - m.leading_zeros()) as u16),
+            Part::Sign(width) => {
+                let low = whole(width);
+                let sign = if m & !low == 0 { 0 } else { low ^ whole(width - 1) };
+                (m & low) | sign
+            }
             Part::Slice(k) => m.checked_shl(shift(k)).unwrap_or(0),
             Part::Low(w) => m & whole(u16::try_from(w).unwrap_or(u16::MAX)),
             Part::High(w) => m.checked_shr(shift(w)).unwrap_or(0),
@@ -304,8 +376,7 @@ pub(super) fn entry_uses(
     meter: &mut Meter,
 ) -> Result<ImageHashSet<Varnode>, Exhausted> {
     let ignored = dead_inputs::collect(ssa, frame, abi, out_args, meter)?;
-    let demand = demanded_bytes(ssa, meter, &ignored)?;
-    let carry = Carry::of(ssa);
+    let Demand { bits, flows } = demanded_bytes(ssa, meter, &ignored)?;
     let mut used = ImageHashSet::default();
     // Through φs and assemblies an entry value is read when a real op
     // demands a byte of it that names the register.
@@ -313,7 +384,7 @@ pub(super) fn entry_uses(
     for (bi, b) in ssa.blocks.iter().enumerate() {
         for phi in &b.phis {
             meter.spend_ops(1)?;
-            let m = demand.get(phi.output.index()).copied().unwrap_or(0);
+            let m = bits.get(phi.output.index()).copied().unwrap_or(0);
             for &(_, v) in &phi.args {
                 if let Some(t) = through.get_mut(v.index()) {
                     *t |= m;
@@ -321,20 +392,19 @@ pub(super) fn entry_uses(
             }
         }
         for (oi, op) in b.ops.iter().enumerate() {
-            if let Some((x, read)) = real_slice(ssa, &ignored, bi, oi, op)
-                && !carry.transparent(ssa, op)
+            if let Some(out) = op.output
+                && let Some(parts) = flows.get(&out)
             {
-                if let Some(t) = through.get_mut(x.index()) {
-                    *t |= read;
+                let m = bits[out.index()];
+                for &(x, part) in parts {
+                    if let Some(t) = through.get_mut(x.index()) {
+                        *t |= part.carry(m);
+                    }
                 }
-                continue;
-            }
-            let Some(out) = op.output.filter(|_| carry.transparent(ssa, op)) else { continue };
-            let m = demand.get(out.index()).copied().unwrap_or(0);
-            for (x, part) in parts(ssa, &ignored, bi, oi, op) {
-                if let Some(t) = through.get_mut(x.index()) {
-                    *t |= part.carry(m);
-                }
+            } else if let Some((x, read)) = real_slice(ssa, &ignored, bi, oi, op)
+                && let Some(t) = through.get_mut(x.index())
+            {
+                *t |= read;
             }
         }
     }
@@ -355,7 +425,8 @@ pub(super) fn entry_uses(
                 let Operand::Value(v) = *input else { continue };
                 let Some(Some(slot)) = entry_slot.get(v.index()) else { continue };
                 // Slices and bookkeeping are counted above, by bytes.
-                if op.code == OpCode::SubPiece || carry.transparent(ssa, op) {
+                if op.code == OpCode::SubPiece || op.output.is_some_and(|o| flows.contains_key(&o))
+                {
                     continue;
                 }
                 // Пролог, сохраняющий callee-saved регистр, параметра не

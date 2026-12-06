@@ -22,6 +22,19 @@ pub(super) fn fill(
     let defs = definitions(ssa, meter)?;
     let calls = ssa.call_results();
     let entries = entry_values(ssa);
+    // Returns use the SSA exits and definitions, not the inferred
+    // arguments. Record this independent fact before a backward argument
+    // proof can exhaust the same budget. No partially inferred parameters
+    // become visible on that path.
+    let exits = exits(ssa, frame, meter)?;
+    let inferred =
+        infer_return(ssa, frame, abi, &defs, &calls, &entries, &exits, callers, callees, hints);
+    signature.ret = inferred.ret;
+    signature.ret_byte_fit = inferred.byte_fit;
+    signature.ret_pending = inferred.pending;
+    signature.ret_width_guessed = inferred.width_guessed;
+    signature.ret_proof = inferred.proof;
+
     let entry_slot = entry_slots(ssa);
     let va = varargs::va_floor(ssa, frame, abi, &calls, &entries);
     let callee_at: ImageHashMap<u64, &Signature> = callees.iter().copied().collect();
@@ -143,15 +156,7 @@ pub(super) fn fill(
         position_of.push(usize::MAX);
     }
 
-    // 4. Выход: `Return`, а при их отсутствии — хвосты (выход предположен).
-    let exits = exits(ssa, frame, meter)?;
-    let inferred =
-        infer_return(ssa, frame, abi, &defs, &calls, &entries, &exits, callers, callees, hints);
-    signature.ret = inferred.ret;
-    signature.ret_byte_fit = inferred.byte_fit;
-    signature.ret_pending = inferred.pending;
-    signature.ret_width_guessed = inferred.width_guessed;
-    signature.ret_proof = inferred.proof;
+    // 4. Дополнительные факты о выходах.
     signature.preserved = if exits.assumed {
         Vec::new()
     } else {

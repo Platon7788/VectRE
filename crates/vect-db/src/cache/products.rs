@@ -271,7 +271,8 @@ plain!(StackPurge, 3, "stack_purge", "purge", 13, Now, false, vect_analysis::Sta
 // neighbours: Local 67 — см. `Sig` 72.
 // S1: observed x86 SEH prolog/epilog stack and frame base effects in Low.
 // B1(b): a complete register-carried IAT pointer supplies import return facts.
-plain!(Local, 5, "local_facts", "local", 69, Now, false, LocalFacts);
+// B4.1: only observed bytes of wide arithmetic contribute local inputs.
+plain!(Local, 5, "local_facts", "local", 70, Now, false, LocalFacts);
 // saved-not-args: Calls 17, Sig 20 — слот `Saved` (входное значение
 // сохраняемого регистра) не исходящий аргумент точки вызова, даже если его
 // не сняли (функция кончается невозвратным вызовом).
@@ -373,7 +374,8 @@ plain!(Local, 5, "local_facts", "local", 69, Now, false, LocalFacts);
 // S1: x86 frame helper sites no longer mix frame allocation with ABI arguments.
 // B1(a): a join of call clobbers does not place a register argument.
 // B1(b): x64 import declarations also govern a register-carried call's XMM0 demand.
-plain!(Calls, 6, "call_facts", "calls", 55, Now, false, CallFacts);
+// B4.1: the callee byte-demand proof changes which register inputs it reads.
+plain!(Calls, 6, "call_facts", "calls", 56, Now, false, CallFacts);
 // exit-shapes: Sig 39 — не сильное своё целое: половина `mul`/`div`, чью
 // другую половину (`edx`) читают, значение инструкции, пишущей и в память
 // (`xchg`/`xadd`/`cmpxchg [m]`); `x ± c` теряет силу, только если флаги
@@ -558,7 +560,8 @@ plain!(Calls, 6, "call_facts", "calls", 55, Now, false, CallFacts);
 // S1: signatures see the recovered frame instead of treating SEH as cdecl.
 // B1(a): register hypotheses require a write, not just a caller's phi.
 // B1(b): a verified register-carried import can supply the exit declaration.
-plain!(Sig, 7, "signature", "sig", 76, Later, false, Partial<Signature>);
+// B4.1: unused upper register bytes are not evidence of an input parameter.
+plain!(Sig, 7, "signature", "sig", 77, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.

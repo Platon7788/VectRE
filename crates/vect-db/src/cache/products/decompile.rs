@@ -321,7 +321,8 @@ impl Product for Decompile {
     /// 127 — E1–E3: observed x86 C++ exceptions in the shared C view.
     /// 128 — B1(a): ignore merged call leftovers; do not shift argument positions.
     /// 129 — B1(b): full-width import pointers and disjoint call declaration keys.
-    const VERSION: u32 = 129;
+    /// 130 — B4.1: exact byte demand removes false callers' register arguments.
+    const VERSION: u32 = 130;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;
