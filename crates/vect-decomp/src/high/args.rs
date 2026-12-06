@@ -4,7 +4,7 @@
 use super::*;
 
 mod stored;
-pub(super) use stored::{merged_at_place, operand_at_place};
+pub(super) use stored::{ReachingArg, reaching_at, reaching_words};
 
 #[derive(Clone, Copy)]
 pub(super) enum ArgPlace {
@@ -20,7 +20,11 @@ pub(super) fn arg_places(
     callees: CalleeDeclarations<'_>,
     op: &SsaOp,
     sites: &SiteCtx,
+    meter: &mut Meter,
 ) -> Vec<ArgPlace> {
+    if let Some(&fixed) = sites.variadic_words.get(&op.addr) {
+        return variadic_places(ssa, frame, abi, sites, op.addr, fixed, meter);
+    }
     if let Some(sig) = callees.for_op(sites, ssa, op) {
         return sig
             .params
@@ -67,6 +71,45 @@ pub(super) fn arg_places(
     places.extend(
         site.placed.iter().map(|&(i, kind)| place_from_placed(frame, abi, sites, op.addr, i, kind)),
     );
+    places
+}
+
+/// The declared fixed prefix cannot shrink. A contiguous optional word
+/// must be owned by this call and still have its local full-width store.
+fn variadic_places(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    sites: &SiteCtx,
+    at: u64,
+    fixed: usize,
+    meter: &mut Meter,
+) -> Vec<ArgPlace> {
+    let place = |i| match place_from_placed(frame, abi, sites, at, i, ValueKind::Int) {
+        ArgPlace::Frame { offset, .. } => ArgPlace::Frame { offset, size: 4 },
+        other => other,
+    };
+    let mut places = Vec::new();
+    for i in 0..fixed {
+        if meter.spend_ops(1).is_err() {
+            return places;
+        }
+        places.push(place(i));
+    }
+    let Some(call) = sites.frame_call(frame, at) else { return places };
+    for arg in call.stack_args.iter().filter(|a| a.index >= fixed) {
+        let word = place(arg.index);
+        if arg.index != places.len()
+            || arg.size != 4
+            || !stored::locally_written_word(ssa, frame, abi, at, word, sites, meter)
+        {
+            // There are observed writes but no complete argument layout:
+            // keep the existing UndefinedRead path rather than guessing.
+            places.push(ArgPlace::Unknown(None));
+            break;
+        }
+        places.push(word);
+    }
     places
 }
 
@@ -266,7 +309,18 @@ impl Builder<'_> {
     /// аргумент этой точки (`push edi` сохранения прямо над аргументами:
     /// в слоте есть запись, но это сохранённый регистр, а не аргумент).
     pub(super) fn call_places(&mut self, bi: usize, oi: usize, op: &SsaOp) -> Vec<ArgPlace> {
-        let mut places = arg_places(self.ssa, self.frame, self.abi, self.callees, op, &self.sites);
+        let mut places = arg_places(
+            self.ssa,
+            self.frame,
+            self.abi,
+            self.callees,
+            op,
+            &self.sites,
+            &mut self.meter,
+        );
+        if self.sites.variadic_words.contains_key(&op.addr) {
+            return places;
+        }
         let required = required_args(self.ssa, self.callees, op, &self.sites);
         let own_regs: Vec<Varnode> = self
             .self_sig
@@ -304,25 +358,8 @@ impl Builder<'_> {
     /// Whether something puts a value into `place` before op `oi`.
     pub(super) fn placed(&mut self, bi: usize, oi: usize, place: ArgPlace) -> bool {
         let (ssa, frame, abi, sites) = (self.ssa, self.frame, self.abi, &self.sites);
-        operand_at_place(ssa, frame, abi, bi, oi, place, sites, &mut self.meter).is_some()
-            || merged_at_place(ssa, frame, abi, bi, oi, place, sites, &mut self.meter).is_some()
-            || self.all_placed(bi, oi, &self.words(place))
-    }
-
-    /// The stack words of an eight-byte argument, the high one first. x64 has
-    /// only the low one: of a four-byte argument the caller stores that much.
-    fn words(&self, place: ArgPlace) -> Vec<ArgPlace> {
-        let ArgPlace::Frame { offset, size: 8 } = place else { return Vec::new() };
-        let from = if self.abi.bits == 32 { &[4, 0][..] } else { &[0] };
-        from.iter()
-            .map(|at| ArgPlace::Frame { offset: offset.saturating_add(*at), size: 4 })
-            .collect()
-    }
-
-    /// Whether every one of `words` has its value; an argument without them
-    /// has none.
-    fn all_placed(&mut self, bi: usize, oi: usize, words: &[ArgPlace]) -> bool {
-        !words.is_empty() && words.iter().all(|&w| self.placed(bi, oi, w))
+        reaching_at(ssa, frame, abi, bi, oi, place, sites, &mut self.meter).is_some()
+            || reaching_words(ssa, frame, abi, bi, oi, place, sites, &mut self.meter).is_some()
     }
 
     /// Register place `p` at op `oi` holds only the previous call's leftover
@@ -416,32 +453,27 @@ impl Builder<'_> {
     }
 
     pub(super) fn intern_place(&mut self, bi: usize, oi: usize, place: ArgPlace) -> (ExprId, bool) {
-        if let Some(op) = operand_at_place(
-            self.ssa,
-            self.frame,
-            self.abi,
-            bi,
-            oi,
-            place,
-            &self.sites,
-            &mut self.meter,
-        ) {
-            return (self.intern_operand(&op), true);
+        let (ssa, frame, abi) = (self.ssa, self.frame, self.abi);
+        if let Some(value) =
+            reaching_at(ssa, frame, abi, bi, oi, place, &self.sites, &mut self.meter)
+            && let Some(expr) = self.intern_reaching(place, value)
+        {
+            return (expr, true);
         }
         if self.meter.exhausted().is_some() {
             self.spend();
         }
-        if let Some(e) = self.merged_arg(bi, oi, place) {
-            return (e, true);
-        }
         if let Some(var) = self.passed_on_param(bi, oi, place) {
             return (self.intern(ExprKind::Var(var)), true);
         }
-        let words = self.words(place);
-        if self.all_placed(bi, oi, &words) {
+        if let Some(words) =
+            reaching_words(ssa, frame, abi, bi, oi, place, &self.sites, &mut self.meter)
+        {
             let code = if words.len() == 2 { OpCode::Piece } else { OpCode::IntZExt };
-            let args = words.iter().map(|&w| self.intern_place(bi, oi, w).0).collect();
-            return (self.intern(ExprKind::Op { code, args, size: 8 }), true);
+            if let Some(args) = words.into_iter().map(|(p, v)| self.intern_reaching(p, v)).collect()
+            {
+                return (self.intern(ExprKind::Op { code, args, size: 8 }), true);
+            }
         }
         let addr = self.ssa.blocks[bi].ops[oi].addr;
         let id = VarId(self.vars.len() as u32);
@@ -467,13 +499,14 @@ impl Builder<'_> {
         (self.intern(ExprKind::Var(id)), false)
     }
 
-    /// An argument merged from several paths ([`merged_at_place`]): a
-    /// variable written at the end of each predecessor with the value
-    /// leaving it, as a φ's edge writes are — not the value of one path.
-    fn merged_arg(&mut self, bi: usize, oi: usize, place: ArgPlace) -> Option<ExprId> {
-        let (ssa, frame, abi) = (self.ssa, self.frame, self.abi);
-        let leaving =
-            merged_at_place(ssa, frame, abi, bi, oi, place, &self.sites, &mut self.meter)?;
+    /// Merged values use a variable written with the value leaving each
+    /// predecessor, as a φ's edge writes are — not the value of one path.
+    fn intern_reaching(&mut self, place: ArgPlace, value: ReachingArg) -> Option<ExprId> {
+        let leaving = match value {
+            ReachingArg::One(op) => return Some(self.intern_operand(&op)),
+            ReachingArg::Merged(leaving) => leaving,
+        };
+        let abi = self.abi;
         let id = VarId(self.vars.len() as u32);
         let (name, size, origin) = match place {
             ArgPlace::Reg(slot) => {

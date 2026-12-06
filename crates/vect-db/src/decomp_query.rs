@@ -50,14 +50,14 @@ use std::collections::HashMap;
 use vect_analysis::{LiftedFunc, Refusal, SsaBuildError};
 use vect_decomp::abi::Abi;
 use vect_decomp::frame::{Frame, analyze_frame_with};
-use vect_decomp::high::{CalleeDeclarations, HighFunc, build_high_with_callees};
+use vect_decomp::high::{CalleeDeclarations, HighFunc, build_high_with_prototypes};
 use vect_decomp::signature::Signature;
 use vect_decomp::{
     Budget, CalleeReads, Decompiled, Diagnostic, DiagnosticKind, Meter, Partial, Profile,
     Structured, build_structure, infer, simplify, types_for_func,
 };
 use vect_ir::{Operand, SsaFunc};
-use vect_types::{Field, Type, TypeId, TypeStore};
+use vect_types::{CallConv, Field, ThisArg, Type, TypeId, TypeStore};
 
 use crate::queries::{Function, functions, vir_low, vir_ssa};
 use crate::{Db, ImageInput, PageSource};
@@ -210,7 +210,7 @@ pub(crate) fn frame_of<'db>(
 }
 
 /// VIR-High функции `f` (B2/G): SSA после проходов, кадр, сигнатура
-/// и сигнатуры прямых вызываемых — в [`build_high_with_callees`], затем [`simplify`],
+/// и сигнатуры прямых вызываемых — в [`build_high_with_prototypes()`], затем [`simplify`],
 /// затем [`vect_deobf::deobf`].
 ///
 /// **Не цикличный.** [`signature`] цикличный, и `high` его читает (свою и
@@ -322,12 +322,15 @@ pub(crate) fn high_value<'db>(
         callees.push((c.target, sig.clone()));
     }
     let budget = Budget::deterministic(Profile::Default);
-    let mut p = build_high_with_callees(
+    let abi = abi_of(db, img);
+    let variadic = if abi.bits == 32 { x86_variadic_words(db, img, &callees) } else { Vec::new() };
+    let mut p = build_high_with_prototypes(
         ssa,
         &fr.value,
-        &abi_of(db, img),
+        &abi,
         &self_sig.value,
         CalleeDeclarations { direct: &callees, imports: &imports },
+        &variadic,
         budget,
     );
     for c in contradicted {
@@ -601,6 +604,37 @@ fn pdb_type_store(db: &dyn Db, img: ImageInput) -> Partial<Option<TypeStore>> {
             },
         ),
     }
+}
+
+/// Match declared x86 cdecl variadics with a known scalar word layout.
+/// A PDB body-independent prefix is not a bound on optional reads.
+fn x86_variadic_words(
+    db: &dyn Db,
+    img: ImageInput,
+    callees: &[(u64, Signature)],
+) -> Vec<(u64, usize)> {
+    if callees.is_empty() {
+        return Vec::new();
+    }
+    let Some(store) = pdb_type_store(db, img).value.as_ref() else { return Vec::new() };
+    let base = img.parsed(db).base();
+    let word = |id| matches!(store.get(id), Type::Int { size: 4, .. } | Type::Ptr { size: 4, .. });
+    callees
+        .iter()
+        .filter_map(|(target, sig)| {
+            let rva = u32::try_from(target.checked_sub(base)?).ok()?;
+            let proto = store.prototype_at(rva)?;
+            let ret = proto.ret?;
+            (sig.purge == 0
+                && proto.variadic
+                && proto.convention == CallConv::NearC
+                && proto.this == ThisArg::None
+                && !proto.cxx_return_udt
+                && (word(ret) || matches!(store.get(ret), Type::Void))
+                && proto.params.iter().copied().all(word))
+            .then_some((*target, proto.params.len()))
+        })
+        .collect()
 }
 
 /// PDB в арену, затем вывод: печать предпочтёт пользовательское имя.

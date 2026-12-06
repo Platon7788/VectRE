@@ -48,7 +48,7 @@ use remap::*;
 mod stack;
 mod store;
 
-use args::{ArgPlace, arg_places, merged_at_place, operand_at_place};
+use args::{ArgPlace, ReachingArg, arg_places, reaching_at, reaching_words};
 
 /// Индекс выражения в [`HighFunc::exprs`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -585,7 +585,22 @@ pub fn build_high_with_callees(
     callees: CalleeDeclarations<'_>,
     budget: Budget,
 ) -> Partial<HighFunc> {
-    let mut b = Builder::new(ssa, frame, abi, self_sig, callees, budget);
+    build_high_with_prototypes(ssa, frame, abi, self_sig, callees, &[], budget)
+}
+
+/// Build High with verified x86 cdecl variadic declarations, keyed by direct
+/// target address. A row is the number of fixed, one-word parameters from the
+/// declaration. The inferred callee signature still describes body reads.
+pub fn build_high_with_prototypes(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    self_sig: &Signature,
+    callees: CalleeDeclarations<'_>,
+    x86_variadic: &[(u64, usize)],
+    budget: Budget,
+) -> Partial<HighFunc> {
+    let mut b = Builder::new(ssa, frame, abi, self_sig, callees, x86_variadic, budget);
     b.build();
     // Истина для `while (1)`, что строит структурирование: в конце арены,
     // чтобы первая ненулевая константа функции (её и печатают) не сдвинулась
@@ -682,7 +697,7 @@ struct Builder<'a> {
     defs: Vec<Option<(u32, u32)>>,
     /// Нижняя граница утёкших адресов кадра ([`crate::frame_dead::escape_floor`]).
     escape_floor: Option<i64>,
-    /// Edge writes of merged call arguments ([`Builder::merged_arg`]):
+    /// Edge writes of merged call arguments (queued by `Builder::intern_reaching`):
     /// `(predecessor, merge variable, value leaving it)`, placed once every
     /// block is built.
     merge_writes: Vec<(usize, VarId, Operand)>,

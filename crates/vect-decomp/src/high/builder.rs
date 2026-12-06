@@ -1,6 +1,7 @@
 //! The High builder's core: values to expressions and variables, block
 //! by block, under the budget.
 use super::*;
+use vect_ir::ImageHashMap;
 
 impl<'a> Builder<'a> {
     pub(super) fn new(
@@ -9,11 +10,23 @@ impl<'a> Builder<'a> {
         abi: &'a Abi,
         self_sig: &'a Signature,
         callees: CalleeDeclarations<'a>,
+        x86_variadic: &[(u64, usize)],
         budget: Budget,
     ) -> Self {
         let n = ssa.values.len();
         let mut sites = SiteCtx::new(ssa);
         sites.takes = passing::stack_bytes(ssa, abi, callees.direct);
+        if abi.bits == 32 && !x86_variadic.is_empty() {
+            let fixed: ImageHashMap<_, _> = x86_variadic.iter().copied().collect();
+            for op in ssa.blocks.iter().flat_map(|b| &b.ops) {
+                if op.code == OpCode::Call
+                    && let Some(Operand::Const { value, .. }) = op.inputs.first()
+                    && let Some(&words) = fixed.get(value)
+                {
+                    sites.variadic_words.insert(op.addr, words);
+                }
+            }
+        }
         Builder {
             ssa,
             frame,

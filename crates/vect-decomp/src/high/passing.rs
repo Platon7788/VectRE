@@ -176,6 +176,11 @@ pub(super) fn above_arguments(
     at: u64,
     offset: i64,
 ) -> bool {
+    // A variadic callee's fixed prefix (or a finite inferred body-read
+    // window) is not an upper bound on the words that this call can read.
+    if sites.variadic_words.contains_key(&at) {
+        return false;
+    }
     let sp = || sites.frame_call(frame, at)?.sp;
     let taken = || sites.takes.get(&at).zip(sp());
     crate::frame_dead::above_arguments(frame, abi, at, offset)

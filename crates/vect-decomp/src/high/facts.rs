@@ -41,20 +41,36 @@ pub(super) fn collect_uses(
                     add(&mut uses, *v, bi, oi, false);
                 }
             }
-            if matches!(op.code, OpCode::Call | OpCode::CallInd) {
-                for place in arg_places(ssa, frame, abi, callees, op, sites) {
-                    if let Some(Operand::Value(v)) =
-                        operand_at_place(ssa, frame, abi, bi, oi, place, sites, meter)
-                    {
-                        add(&mut uses, v, bi, oi, false);
-                    } else {
-                        // A merged argument reads each value at the end of
-                        // its predecessor (`Builder::merged_arg`).
-                        let merged = merged_at_place(ssa, frame, abi, bi, oi, place, sites, meter);
-                        for (p, v) in merged.into_iter().flatten() {
+            let places = if matches!(op.code, OpCode::Call | OpCode::CallInd) {
+                arg_places(ssa, frame, abi, callees, op, sites, meter)
+            } else if let Some(places) =
+                branch::declared_tail_places(ssa, frame, callees, sites, block, op)
+            {
+                places
+            } else {
+                continue;
+            };
+            {
+                let mut record = |value| match value {
+                    ReachingArg::One(Operand::Value(v)) => add(&mut uses, v, bi, oi, false),
+                    ReachingArg::One(Operand::Const { .. }) => {}
+                    ReachingArg::Merged(leaving) => {
+                        // Merged reads happen at the predecessor's exit.
+                        for (p, v) in leaving {
                             if let Operand::Value(v) = v {
                                 add(&mut uses, v, p, ssa.blocks[p].ops.len(), false);
                             }
+                        }
+                    }
+                };
+                for place in places {
+                    if let Some(value) = reaching_at(ssa, frame, abi, bi, oi, place, sites, meter) {
+                        record(value);
+                    } else if let Some(words) =
+                        reaching_words(ssa, frame, abi, bi, oi, place, sites, meter)
+                    {
+                        for (_, value) in words {
+                            record(value);
                         }
                     }
                 }

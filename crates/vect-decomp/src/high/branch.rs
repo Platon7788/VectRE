@@ -1,6 +1,51 @@
 //! High control transfers.
 use super::*;
 
+fn tail_sp(frame: &Frame, addr: u64) -> Option<crate::frame::Rel> {
+    frame.tails.iter().find(|&&(at, _)| at == addr).map(|&(_, sp)| sp)
+}
+
+fn tail_places(sig: &Signature, sp: crate::frame::Rel) -> Option<Vec<ArgPlace>> {
+    sig.params
+        .iter()
+        .map(|p| match (p.loc, sp) {
+            (ParamLoc::Reg(r), _) => Some(ArgPlace::Reg(r)),
+            (ParamLoc::Stack { offset }, crate::frame::Rel::Known(sp)) => {
+                Some(ArgPlace::Frame { offset: sp.checked_add(offset)?, size: p.size })
+            }
+            (ParamLoc::Stack { .. }, _) => None,
+        })
+        .collect()
+}
+
+/// Declared argument candidates for the use pass. A hypothesis may be
+/// trimmed by the builder, but any candidate it can emit must be a read
+/// before expressions are folded. Undeclared import inference cannot
+/// reconstruct an outgoing stack store.
+pub(super) fn declared_tail_places(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    callees: CalleeDeclarations<'_>,
+    sites: &SiteCtx,
+    block: &vect_ir::SsaBlock,
+    op: &SsaOp,
+) -> Option<Vec<ArgPlace>> {
+    if !block.succs.is_empty() || (callees.direct.is_empty() && callees.imports.is_empty()) {
+        return None;
+    }
+    let key = match (op.code, op.inputs.first()) {
+        (OpCode::Branch, Some(Operand::Const { value, .. })) => CalleeKey::Direct(*value),
+        (OpCode::BranchInd, _) => sites.callee_key(ssa, op)?,
+        _ => return None,
+    };
+    let sp = tail_sp(frame, op.addr)?;
+    let sig = callees.declaration(sites, key).flatten()?;
+    if sig.confidence == Confidence::Unknown {
+        return None;
+    }
+    tail_places(sig, sp)
+}
+
 impl Builder<'_> {
     pub(super) fn emit_branch(&mut self, bi: usize, oi: usize, op: &SsaOp) {
         // BranchInd — свой оператор, не `Return` (RV-G, ревью 8): выход из
@@ -77,8 +122,8 @@ impl Builder<'_> {
     /// `jmp f` (or `jmp [slot]` of an import, keyed by its slot) at a frame
     /// tail, with a known signature: the call the jump
     /// makes, to print as `return f(args);` ([`CallTarget::Tail`]). Only when
-    /// every parameter is a register that holds a value at the jump (a stack
-    /// parameter would be read at the jump's incoming-argument offsets) and
+    /// every parameter has a value at the jump (stack parameters use the
+    /// jump's incoming-argument offsets) and
     /// the results agree (the function returns nothing, or both return an
     /// integer); otherwise the jump stays a transfer.
     fn tail_call(
@@ -89,7 +134,7 @@ impl Builder<'_> {
         key: CalleeKey,
         call: CallTarget,
     ) -> Option<Stmt> {
-        let tail_sp = self.frame.tails.iter().find(|&&(at, _)| at == op.addr).map(|&(_, sp)| sp)?;
+        let tail_sp = tail_sp(self.frame, op.addr)?;
         let sig = match self.callees.declaration(&self.sites, key) {
             Some(Some(s)) if s.confidence != Confidence::Unknown => s.clone(),
             // A verified named import lacking a prototype can use the
@@ -104,17 +149,7 @@ impl Builder<'_> {
         }
         // A stack parameter is read at the target's incoming offsets — with
         // the SP at the jump known, those are this frame's slots.
-        let mut places: Vec<ArgPlace> = sig
-            .params
-            .iter()
-            .map(|p| match (p.loc, tail_sp) {
-                (ParamLoc::Reg(r), _) => Some(ArgPlace::Reg(r)),
-                (ParamLoc::Stack { offset }, crate::frame::Rel::Known(sp)) => {
-                    Some(ArgPlace::Frame { offset: sp.checked_add(offset)?, size: p.size })
-                }
-                (ParamLoc::Stack { .. }, _) => None,
-            })
-            .collect::<Option<_>>()?;
+        let mut places = tail_places(&sig, tail_sp)?;
         // A trailing hypothesis nothing puts in its register — or only a call's
         // leftover, as at a call ([`args::leftover_register`]) — is no argument.
         while let Some(&last) = places.last() {

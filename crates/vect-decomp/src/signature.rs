@@ -500,6 +500,8 @@ pub(crate) struct SiteCtx {
     /// x86: bytes of stack arguments a call's callee takes by its signature
     /// (`high::passing::stack_bytes`); calls of unknown callees are not here.
     pub(crate) takes: ImageHashMap<u64, i64>,
+    /// x86 High only: declared fixed one-word parameters, by call address.
+    pub(crate) variadic_words: ImageHashMap<u64, usize>,
     pub(crate) calls: ImageHashMap<u64, Vec<ValueId>>,
     entries: ImageHashMap<Varnode, ValueId>,
     /// Читает ли значение операция (сама или через φ) — для всех сразу,
@@ -575,6 +577,7 @@ impl SiteCtx {
             hi_read: std::cell::OnceCell::new(),
             slot_loads: std::cell::OnceCell::new(),
             takes: ImageHashMap::default(),
+            variadic_words: ImageHashMap::default(),
             demanded: std::cell::OnceCell::new(),
         }
     }

@@ -174,7 +174,7 @@ fn an_unknown_alias_write_blocks_an_older_store() {
 }
 
 #[test]
-fn a_loop_before_the_call_is_conservatively_unresolved() {
+fn an_untouched_pre_loop_store_remains_the_call_argument() {
     let ssa = build(64, |a| {
         let mut repeat = a.create_label();
         a.sub(rsp, 40)?;
@@ -186,9 +186,138 @@ fn a_loop_before_the_call_is_conservatively_unresolved() {
         a.add(rsp, 40)?;
         a.ret()
     });
+    assert_preceding_loop(&ssa);
     let high = argument(&ssa);
+    assert!(high.done, "{:?}", high.diagnostics);
+    assert_eq!(call_arg(&high.value), &ExprKind::Const { value: 7, size: 4 });
+}
+
+/// The loop, not a diamond immediately before the call, must supply the
+/// evidence. `stack_merge` handles a direct multi-predecessor call even
+/// without 7b; these witnesses exercise the cyclic backward walk instead.
+fn assert_preceding_loop(ssa: &vect_ir::SsaFunc) -> u64 {
+    let (call, addr) = ssa
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block.ops.iter().find_map(|op| {
+                (op.code == vect_ir::OpCode::Call
+                    && matches!(
+                        op.inputs.first(),
+                        Some(vect_ir::Operand::Const { value: CALLEE, .. })
+                    ))
+                .then_some((block, op.addr))
+            })
+        })
+        .expect("the test call survives SSA passes");
+    let &[head] = call.preds.as_slice() else {
+        panic!("the call must have exactly one predecessor, got {:?}", call.preds);
+    };
+    let mut pending = ssa.block(head).succs.clone();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(block) = pending.pop() {
+        if block == head {
+            return addr;
+        }
+        if block != call.id && seen.insert(block) {
+            pending.extend_from_slice(&ssa.block(block).succs);
+        }
+    }
+    panic!("the predecessor of the call must be on the loop");
+}
+
+fn assert_loop_argument_is_unresolved(ssa: &vect_ir::SsaFunc) {
+    let addr = assert_preceding_loop(ssa);
+    let high = argument(ssa);
     assert!(!high.done);
+    assert!(
+        high.diagnostics
+            .iter()
+            .any(|d| d.addr == addr && d.kind == vect_decomp::DiagnosticKind::UndefinedRead),
+        "no unresolved-argument diagnosis at {addr:#x}: {:?}",
+        high.diagnostics
+    );
+    let ExprKind::Var(unresolved) = call_arg(&high.value) else {
+        panic!("unresolved argument must not become a fabricated constant");
+    };
+    assert!(
+        !high
+            .value
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .any(|stmt| matches!(stmt, Stmt::Assign { dst, .. } if dst == unresolved))
+    );
+}
+
+#[test]
+fn a_path_bypassing_the_store_into_the_loop_keeps_the_argument_unresolved() {
+    let ssa = build(64, |a| {
+        let mut repeat = a.create_label();
+        a.sub(rsp, 40)?;
+        a.test(edx, edx)?;
+        a.jz(repeat)?; // Same frame, but this incoming path never writes the argument.
+        a.mov(dword_ptr(rsp + 32), 7)?;
+        a.set_label(&mut repeat)?;
+        a.dec(ecx)?;
+        a.jnz(repeat)?;
+        a.call(CALLEE)?;
+        a.add(rsp, 40)?;
+        a.ret()
+    });
+    assert_loop_argument_is_unresolved(&ssa);
+}
+
+fn loop_with_later_write(
+    write: impl FnOnce(&mut CodeAssembler) -> Result<(), iced_x86::IcedError>,
+) -> vect_ir::SsaFunc {
+    build(64, |a| {
+        let mut repeat = a.create_label();
+        let mut call = a.create_label();
+        a.sub(rsp, 40)?;
+        a.mov(dword_ptr(rsp + 32), 7)?;
+        a.set_label(&mut repeat)?;
+        a.dec(ecx)?;
+        a.jz(call)?; // The first iteration can reach the call before the loop write.
+        write(a)?;
+        a.jmp(repeat)?;
+        a.set_label(&mut call)?;
+        a.call(CALLEE)?;
+        a.add(rsp, 40)?;
+        a.ret()
+    })
+}
+
+#[test]
+fn a_conflicting_full_store_on_a_later_iteration_is_not_one_value() {
+    let ssa = loop_with_later_write(|a| a.mov(dword_ptr(rsp + 32), 9));
+    let at = assert_preceding_loop(&ssa);
+    let high = argument(&ssa);
+    assert!(high.done, "call at {at:#x}: {:?}", high.diagnostics);
     assert!(matches!(call_arg(&high.value), ExprKind::Var(_)));
+
+    // The full-store merge can supply either value, but never a single
+    // folded constant. Exercise both exits and a repeated back edge.
+    for (count, expected) in [(1, 7_u128), (2, 9), (3, 9)] {
+        let mut machine =
+            vect_analysis::oracle2::seed_machine(&vect_vir_interp::states::states()[0], 64, None);
+        machine.write(&vect_ir::Varnode::reg(8, 8), count).unwrap();
+        let (stop, trace) = vect_decomp::eval_high_traced(
+            &mut machine,
+            &high.value,
+            ssa.entry_addr,
+            ssa.end,
+            &|_| None,
+        );
+        assert!(stop.is_ok(), "{stop:?}");
+        assert_eq!(trace.calls, [(CALLEE, vec![expected])], "ecx={count}");
+    }
+}
+
+#[test]
+fn a_partial_overwrite_on_a_later_iteration_blocks_the_old_word() {
+    let ssa = loop_with_later_write(|a| a.mov(byte_ptr(rsp + 33), 9));
+    assert_loop_argument_is_unresolved(&ssa);
 }
 
 #[test]

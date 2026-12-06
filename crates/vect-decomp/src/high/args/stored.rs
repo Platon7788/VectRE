@@ -2,8 +2,109 @@
 
 use super::*;
 
+/// Optional x86 words are this call's own writes. Do not recover one by
+/// crossing an earlier call, or from a store outside the preparation block.
+pub(in super::super) fn locally_written_word(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    at: u64,
+    place: ArgPlace,
+    sites: &SiteCtx,
+    meter: &mut Meter,
+) -> bool {
+    let ArgPlace::Frame { offset, size: 4 } = place else { return false };
+    let Some((bi, oi)) = sites.call_op(at) else { return false };
+    let (slot, private) = frame_slot(ssa, frame, abi, sites, offset, 4);
+    matches!(
+        scan_block(ssa, frame, &ssa.blocks[bi], oi, slot, private, &|_| false, meter),
+        Scan::Found(_)
+    )
+}
+
+pub(in super::super) enum ReachingArg {
+    One(Operand),
+    Merged(Vec<(usize, Operand)>),
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(in super::super) fn operand_at_place(
+pub(in super::super) fn reaching_at(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    bi: usize,
+    oi: usize,
+    place: ArgPlace,
+    sites: &SiteCtx,
+    meter: &mut Meter,
+) -> Option<ReachingArg> {
+    operand_at_place(ssa, frame, abi, bi, oi, place, sites, meter).map(ReachingArg::One).or_else(
+        || merged_at_place(ssa, frame, abi, bi, oi, place, sites, meter).map(ReachingArg::Merged),
+    )
+}
+
+/// Reconstruct both words of an x86 eight-byte argument, high word first.
+/// For Win64, widen a lone dword only when the upper half has no in-frame
+/// store on any incoming path. Publish no reads for a partial pair.
+#[allow(clippy::too_many_arguments)]
+pub(in super::super) fn reaching_words(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    bi: usize,
+    oi: usize,
+    place: ArgPlace,
+    sites: &SiteCtx,
+    meter: &mut Meter,
+) -> Option<SmallVec<[(ArgPlace, ReachingArg); 2]>> {
+    let ArgPlace::Frame { offset, size: 8 } = place else { return None };
+    let offsets = if abi.bits == 32 { &[4, 0][..] } else { &[0] };
+    let words: SmallVec<[_; 2]> = offsets
+        .iter()
+        .map(|&at| {
+            let word = ArgPlace::Frame { offset: offset.checked_add(at)?, size: 4 };
+            reaching_at(ssa, frame, abi, bi, oi, word, sites, meter).map(|value| (word, value))
+        })
+        .collect::<Option<_>>()?;
+    if abi.bits == 64 {
+        // Incoming stack bytes can already have an upper half written by
+        // our caller. Entry only proves no in-frame write below the entry SP.
+        if offset.checked_add(8)? > 0 {
+            return None;
+        }
+        let is_dword = |v| operand_width(ssa, v) == Some(4);
+        let (_, word) = words.first()?;
+        let exact = match word {
+            ReachingArg::One(v) => is_dword(*v),
+            ReachingArg::Merged(values) => values.iter().all(|&(_, v)| is_dword(v)),
+        };
+        if !exact {
+            return None;
+        }
+        let (upper, private) = frame_slot(ssa, frame, abi, sites, offset.checked_add(4)?, 4);
+        let crossable =
+            |at: u64| private && passing::above_arguments(frame, abi, sites, at, offset);
+        // A newer low write does not clear an older upper write. Scan the
+        // upper half independently; an overlapping qword, ambiguous barrier
+        // or a path we cannot traverse also invalidates the compatibility case.
+        visit_stores(
+            ssa,
+            frame,
+            bi,
+            oi,
+            upper,
+            private,
+            &crossable,
+            meter,
+            Entry::MayBeEmpty,
+            |_, _| None,
+        )?;
+    }
+    Some(words)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn operand_at_place(
     ssa: &SsaFunc,
     frame: &Frame,
     abi: &Abi,
@@ -50,9 +151,9 @@ fn frame_slot(
 /// joining before the call at `oi` set it differently and no one operand
 /// reaches it ([`operand_at_place`]): a register ([`merged_versions`]) or an
 /// outgoing stack slot ([`stack_merge`]). High writes a variable at the end
-/// of each predecessor, as a φ's edge writes are (`Builder::merged_arg`).
+/// of each source block, like a φ's edge writes (`Builder::intern_reaching`).
 #[allow(clippy::too_many_arguments)]
-pub(in super::super) fn merged_at_place(
+fn merged_at_place(
     ssa: &SsaFunc,
     frame: &Frame,
     abi: &Abi,
@@ -76,12 +177,11 @@ pub(in super::super) fn merged_at_place(
     }
 }
 
-/// The store of an outgoing stack argument leaving each predecessor of
-/// block `bi`, when they differ: x86 `f(c ? 1 : 2)` compiled as a `push` on
-/// each branch before one `call`. The ops of `bi` before `oi` leave the slot
-/// alone, and every predecessor has its own unique store ([`stored_at`],
-/// with the same rules for aliases and crossed calls); at least two of them
-/// differ (one store on every path is [`operand_at_place`]'s answer).
+/// The last stores of an outgoing argument, one per source block, where the
+/// incoming paths disagree. Follow clear predecessors through nested joins
+/// and use the same all-path, width and barrier proof as the one-value walk.
+/// A producer must be at the exit of a distinct source block: it cannot be
+/// assigned at the exit of the call block itself, after the consumer.
 #[allow(clippy::too_many_arguments)]
 fn stack_merge(
     ssa: &SsaFunc,
@@ -94,27 +194,33 @@ fn stack_merge(
     sites: &SiteCtx,
     meter: &mut Meter,
 ) -> Option<Vec<(usize, Operand)>> {
-    let block = ssa.blocks.get(bi)?;
-    if size == 0 || block.id == ssa.entry || block.preds.len() < 2 {
-        return None;
-    }
     let (slot, private) = frame_slot(ssa, frame, abi, sites, offset, size);
     let crossable = |at: u64| private && passing::above_arguments(frame, abi, sites, at, offset);
-    if !matches!(scan_block(ssa, frame, block, oi, slot, private, &crossable, meter), Scan::Clear) {
+    let mut out: Vec<(usize, Operand)> = Vec::new();
+    visit_stores(
+        ssa,
+        frame,
+        bi,
+        oi,
+        slot,
+        private,
+        &crossable,
+        meter,
+        Entry::NeedsStore,
+        |p, value| {
+            if p == bi {
+                return None;
+            }
+            out.push((p, value));
+            Some(())
+        },
+    )?;
+    let first = out.first()?.1;
+    if out.iter().all(|&(_, v)| v == first) {
         return None;
     }
-    let mut out: Vec<(usize, Operand)> = Vec::new();
-    for &pred in &block.preds {
-        let p = pred.index();
-        if p == bi || out.iter().any(|&(q, _)| q == p) {
-            continue;
-        }
-        let end = ssa.blocks.get(p)?.ops.len();
-        let value = stored_at(ssa, frame, p, end, slot, private, &crossable, meter)?;
-        out.push((p, value));
-    }
-    let first = out.first()?.1;
-    out.iter().any(|&(_, v)| v != first).then_some(out)
+    out.sort_unstable_by_key(|&(p, _)| p);
+    Some(out)
 }
 
 /// Ниже какого смещения кадра запись по адресу, не связанному с SP
@@ -146,8 +252,9 @@ struct Slot {
 /// own width, or of the whole stack word starting at it — a narrow parameter
 /// passed in a word (`push 0` for a `char`), whose low bytes the callee reads
 /// on a little-endian stack; the argument is that word, as a register
-/// argument is ([`super::Builder::register_word`]). Unknown aliases
-/// and loops remain unresolved; the bounded walk never assumes a zero. A call
+/// argument is ([`super::Builder::register_word`]). A clear loop adds no
+/// store of its own: every path leaving it backwards still needs a proved
+/// store. Unknown aliases stay unresolved; the walk never assumes a zero. A call
 /// is crossed only when `crossable` proves it cannot reach the slot: no
 /// escaped frame address covers it and it lies above the call's arguments
 /// (x86: the early push of the next call's argument before a cleanup).
@@ -162,13 +269,51 @@ fn stored_at(
     crossable: &dyn Fn(u64) -> bool,
     meter: &mut Meter,
 ) -> Option<Operand> {
+    let mut result = None;
+    visit_stores(
+        ssa,
+        frame,
+        bi,
+        oi,
+        slot,
+        private,
+        crossable,
+        meter,
+        Entry::NeedsStore,
+        |_, value| {
+            if result.is_some_and(|old| old != value) {
+                return None;
+            }
+            result = Some(value);
+            Some(())
+        },
+    )?;
+    result
+}
+
+/// Visit each last-store frontier. The consumer may reject a frontier (e.g.
+/// a conflicting value); running out of proof on any path rejects the walk.
+/// An upper-half absence proof permits entry, but not an opaque call or
+/// memory barrier: a failed crossability check is not a storage boundary.
+#[allow(clippy::too_many_arguments)]
+fn visit_stores(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    bi: usize,
+    oi: usize,
+    slot: Slot,
+    private: bool,
+    crossable: &dyn Fn(u64) -> bool,
+    meter: &mut Meter,
+    entry: Entry,
+    mut on_store: impl FnMut(usize, Operand) -> Option<()>,
+) -> Option<()> {
     if slot.size == 0 {
         return None;
     }
     let mut pending = vec![(bi, oi, false)];
     let mut active = HashSet::new();
     let mut proven = HashSet::new();
-    let mut result = None;
     while let Some((bi, oi, finish)) = pending.pop() {
         meter.spend_ops(1).ok()?;
         if finish {
@@ -180,7 +325,10 @@ fn stored_at(
             continue;
         }
         if !active.insert((bi, oi)) {
-            return None;
+            // The first visit is already checking all predecessor paths.
+            // Closing a clear cycle contributes no value; its other paths
+            // must still find a store (and agree with every other store).
+            continue;
         }
         let block = ssa.blocks.get(bi)?;
         let found = match scan_block(ssa, frame, block, oi, slot, private, crossable, meter) {
@@ -189,14 +337,13 @@ fn stored_at(
             Scan::Blocked => return None,
         };
         if let Some(value) = found {
-            if result.is_some_and(|old| old != value) {
-                return None;
-            }
-            result = Some(value);
+            on_store(bi, value)?;
             active.remove(&(bi, oi));
             proven.insert((bi, oi));
         } else {
-            if block.id == ssa.entry || block.preds.is_empty() {
+            if block.id == ssa.entry && matches!(entry, Entry::NeedsStore)
+                || block.preds.is_empty() && block.id != ssa.entry
+            {
                 return None;
             }
             pending.push((bi, oi, true));
@@ -214,7 +361,20 @@ fn stored_at(
             }
         }
     }
-    result
+    Some(())
+}
+
+#[derive(Clone, Copy)]
+enum Entry {
+    NeedsStore,
+    MayBeEmpty,
+}
+
+fn operand_width(ssa: &SsaFunc, value: Operand) -> Option<u16> {
+    match value {
+        Operand::Value(v) => ssa.values.get(v.index()).map(|v| v.size),
+        Operand::Const { size, .. } => Some(size),
+    }
 }
 
 /// What the ops of `block` before `oi` say about `slot`, read backwards.
@@ -269,13 +429,7 @@ fn scan_block(
             _ => return Scan::Blocked,
         };
         let Some(&value) = op.inputs.get(1) else { return Scan::Blocked };
-        let width = match value {
-            Operand::Value(v) => match ssa.values.get(v.index()) {
-                Some(v) => v.size,
-                None => return Scan::Blocked,
-            },
-            Operand::Const { size, .. } => size,
-        };
+        let Some(width) = operand_width(ssa, value) else { return Scan::Blocked };
         let Some(stored_end) = address.checked_add(i64::from(width)) else {
             return Scan::Blocked;
         };

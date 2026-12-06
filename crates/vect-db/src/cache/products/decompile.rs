@@ -323,7 +323,8 @@ impl Product for Decompile {
     /// 129 — B1(b): full-width import pointers and disjoint call declaration keys.
     /// 130 — B4.1: exact byte demand removes false callers' register arguments.
     /// 131 — B4.2: print only observed bytes of materialized x86 GP writes.
-    const VERSION: u32 = 131;
+    /// 132 — B6: proved reaching stack writes and per-site x86 variadic words.
+    const VERSION: u32 = 132;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;
