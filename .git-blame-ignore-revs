@@ -127,3 +127,5 @@ b57ed40f85ecf84a4169162ccd2a223ba3190d02
 a8c1350aa9a686a2714b9c22f7b31c817be944b0
 # B6: high/args.rs -> high/args/stored.rs (pure move)
 8e7ae6594e4f5ca5dcd42d5c96c49f8c31f1c86a
+# FLAG-1: coverage catalogs and oracle flags moved by topic (pure move)
+ca96b4898027b6a858729752a30cde236d9c4f94

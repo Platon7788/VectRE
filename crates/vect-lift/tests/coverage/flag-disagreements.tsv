@@ -1,0 +1,33 @@
+# bitness	iced Code	count encoding	oracle undefined	iced undefined	reason
+# Reason definitions and source links are in flag-disagreements.md.
+32	Bt_rm32_r32	-	PF+AF+ZF+SF+OF	PF+AF+SF+OF	SDM-APM-BT-ZF
+32	Btc_rm16_imm8	-	PF+AF+ZF+SF+OF	PF+AF+SF+OF	SDM-APM-BT-ZF
+32	Btc_rm16_r16	-	PF+AF+ZF+SF+OF	PF+AF+SF+OF	SDM-APM-BT-ZF
+32	Btr_rm32_imm8	-	PF+AF+ZF+SF+OF	PF+AF+SF+OF	SDM-APM-BT-ZF
+32	Btr_rm32_r32	-	PF+AF+ZF+SF+OF	PF+AF+SF+OF	SDM-APM-BT-ZF
+32	Bts_rm32_imm8	-	PF+AF+ZF+SF+OF	PF+AF+SF+OF	SDM-APM-BT-ZF
+32	Bts_rm32_r32	-	PF+AF+ZF+SF+OF	PF+AF+SF+OF	SDM-APM-BT-ZF
+32	Rcl_rm16_imm8	imm:17	OF	-	SDM-RCL-FULL-RING
+32	Rcl_rm16_imm8	imm:18	OF	-	SDM-RCL-MASKED-COUNT
+32	Rcl_rm8_imm8	imm:9	OF	-	SDM-RCL-FULL-RING
+32	Rcl_rm8_imm8	imm:10	OF	-	SDM-RCL-MASKED-COUNT
+32	Rcr_rm16_imm8	imm:17	OF	-	SDM-RCL-FULL-RING
+32	Rcr_rm16_imm8	imm:18	OF	-	SDM-RCL-MASKED-COUNT
+32	Rcr_rm8_imm8	imm:9	OF	-	SDM-RCL-FULL-RING
+64	Bt_rm32_r32	-	PF+AF+ZF+SF+OF	PF+AF+SF+OF	SDM-APM-BT-ZF
+64	Bt_rm64_r64	-	PF+AF+ZF+SF+OF	PF+AF+SF+OF	SDM-APM-BT-ZF
+64	Btc_rm16_imm8	-	PF+AF+ZF+SF+OF	PF+AF+SF+OF	SDM-APM-BT-ZF
+64	Btc_rm16_r16	-	PF+AF+ZF+SF+OF	PF+AF+SF+OF	SDM-APM-BT-ZF
+64	Btr_rm32_imm8	-	PF+AF+ZF+SF+OF	PF+AF+SF+OF	SDM-APM-BT-ZF
+64	Btr_rm32_r32	-	PF+AF+ZF+SF+OF	PF+AF+SF+OF	SDM-APM-BT-ZF
+64	Bts_rm32_r32	-	PF+AF+ZF+SF+OF	PF+AF+SF+OF	SDM-APM-BT-ZF
+64	Bts_rm64_imm8	-	PF+AF+ZF+SF+OF	PF+AF+SF+OF	SDM-APM-BT-ZF
+32	Rcr_rm8_imm8	imm:10	OF	-	SDM-RCL-MASKED-COUNT
+64	Rcl_rm16_imm8	imm:17	OF	-	SDM-RCL-FULL-RING
+64	Rcl_rm16_imm8	imm:18	OF	-	SDM-RCL-MASKED-COUNT
+64	Rcl_rm8_imm8	imm:9	OF	-	SDM-RCL-FULL-RING
+64	Rcl_rm8_imm8	imm:10	OF	-	SDM-RCL-MASKED-COUNT
+64	Rcr_rm16_imm8	imm:17	OF	-	SDM-RCL-FULL-RING
+64	Rcr_rm16_imm8	imm:18	OF	-	SDM-RCL-MASKED-COUNT
+64	Rcr_rm8_imm8	imm:9	OF	-	SDM-RCL-FULL-RING
+64	Rcr_rm8_imm8	imm:10	OF	-	SDM-RCL-MASKED-COUNT

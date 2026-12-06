@@ -9,7 +9,9 @@ use vect_ir::{FuncIr, OpCode};
 use vect_lift::Lifter;
 use vect_lift::x86::X86Lifter;
 
+mod count_cases;
 mod covered;
+mod flag_census;
 mod hints;
 mod intrinsics;
 use covered::covered;

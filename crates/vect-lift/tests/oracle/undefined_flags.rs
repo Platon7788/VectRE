@@ -4,7 +4,8 @@ use iced_x86::{Instruction, OpKind};
 use remu64::Flags;
 
 /// Флаги, которые архитектура оставляет неопределёнными после `insn`
-/// (Intel SDM, том 2, раздел «Flags Affected» соответствующей инструкции).
+/// (Intel SDM / AMD APM, раздел о флагах соответствующей инструкции).
+/// Флаг, для которого руководства расходятся, для общего оракула неизвестен.
 ///
 /// Сравнивать их — тюнинг под внутренности эмулятора, не проверка
 /// семантики: процессор в этих битах отдаёт то, что удобно его схеме, и
@@ -23,14 +24,12 @@ pub(super) fn undefined_flags(insn: &Instruction) -> Flags {
         M::Imul | M::Mul => Flags::PF | Flags::AF | Flags::ZF | Flags::SF,
         // «The CF, OF, SF, ZF, AF, and PF flags are undefined.»
         M::Div | M::Idiv => Flags::CF | Flags::PF | Flags::AF | Flags::ZF | Flags::SF | Flags::OF,
-        // «The CF flag contains the value of the selected bit. The ZF flag
-        // is unaffected. The OF, SF, AF, and PF flags are undefined.» CF —
-        // тот бит, ради которого инструкция и существует; ZF не
-        // неопределён, а нетронут, и это определённость: он обязан остаться
-        // каким был, и сравнение с него это спросит. Первая редакция
-        // исключала и ZF — цитата из SDM была искажена, и финальное ревью
-        // это заметило; лифтер всё это время писал один CF.
-        M::Bt | M::Bts | M::Btr | M::Btc => Flags::PF | Flags::AF | Flags::SF | Flags::OF,
+        // Intel SDM сохраняет ZF, AMD APM 24594 rev. 3.37, стр. 127/129/131/133,
+        // помечает ZF неопределённым. Общий оракул не сравнивает ZF, но CF —
+        // определённый выбранный бит — обязательно остаётся в сравнении.
+        M::Bt | M::Bts | M::Btr | M::Btc => {
+            Flags::PF | Flags::AF | Flags::ZF | Flags::SF | Flags::OF
+        }
         // SDM: CF tests zero input; ZF tests zero count. Compare both.
         M::Tzcnt | M::Lzcnt => Flags::PF | Flags::AF | Flags::SF | Flags::OF,
         // «The OF flag is affected only for single-bit rotates; it is
