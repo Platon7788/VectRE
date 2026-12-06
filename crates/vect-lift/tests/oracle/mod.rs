@@ -306,6 +306,17 @@ impl Oracle {
         self.run(build, Sabotage::None)
     }
 
+    /// The same strict comparison on an explicitly pinned architectural input.
+    pub fn check_on_state(
+        &mut self,
+        st: &State,
+        build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+    ) -> Result<(), OracleError> {
+        let mut asm = CodeAssembler::new(self.bits).map_err(OracleError::Assemble)?;
+        build(&mut asm).map_err(OracleError::Assemble)?;
+        self.run_state(&asm.assemble(CODE).map_err(OracleError::Assemble)?, Sabotage::None, 0, st)
+    }
+
     /// То же, но подъём намеренно испорчен.
     ///
     /// Существует ради одного теста: ворота, неспособные упасть, — не ворота.

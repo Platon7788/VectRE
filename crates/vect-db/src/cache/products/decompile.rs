@@ -325,7 +325,8 @@ impl Product for Decompile {
     /// 131 — B4.2: print only observed bytes of materialized x86 GP writes.
     /// 132 — B6: proved reaching stack writes and per-site x86 variadic words.
     /// 133 — B6: no phantom ECX for an unobserved private stack reservation.
-    const VERSION: u32 = 133;
+    /// 134 — B6: model immediate packed signed shifts instead of opaque PSRA.
+    const VERSION: u32 = 134;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

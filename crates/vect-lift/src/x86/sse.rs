@@ -1,4 +1,7 @@
-//! SSE: то, что выражается пересылкой и побитовой операцией на xmm.
+//! SSE: пересылки, побитовые операции и знаковые сдвиги дорожек xmm.
+//!
+//! У `psrad` и `psraw` точно подняты только формы SSE2 `xmm, imm8`: каждая
+//! дорожка сдвигается отдельно, без переноса между дорожками и без флагов.
 //!
 //! Всё остальное SSE — арифметика с плавающей точкой, перестановки,
 //! сравнения — не отсюда. Граница проходит не по «вектор или нет», а по
@@ -19,6 +22,52 @@ use super::regfile;
 use crate::LiftError;
 
 impl super::X86Lifter {
+    pub(super) fn lift_xmm_psra<const LANE: u16>(
+        &self,
+        insn: &Instruction,
+        out: &mut vect_ir::FuncIr,
+    ) -> Result<(), LiftError> {
+        const { assert!(matches!(LANE, 2 | 4)) };
+        let dst = xmm_operand(insn, 0)?;
+        expect_width(insn, 0, dst, 16)?;
+        if self.bits_inner() == 32 && insn.op0_register().number() >= 8 {
+            return Err(unsupported_operand(insn, 0));
+        }
+        if insn.op_count() != 2 || insn.op1_kind() != OpKind::Immediate8 {
+            return Err(unsupported_operand(insn, 1));
+        }
+
+        // The count is unsigned and saturates to the sign bit. In
+        // particular a packed shift by the lane width is not a no-op.
+        let count = u16::from(insn.immediate8()).min(LANE * 8 - 1);
+        let count = Varnode::constant(u64::from(count), LANE);
+        let mut e = Emitter::new(out, insn.ip());
+        let mut n = usize::from(dst.size / LANE);
+        let mut lanes = [dst; 8];
+        for (i, slot) in lanes[..n].iter_mut().enumerate() {
+            let src = e.temp(LANE);
+            let offset = Varnode::constant(i as u64 * u64::from(LANE), 1);
+            e.binary(OpCode::SubPiece, src, dst, offset);
+            let shifted = e.temp(LANE);
+            e.binary(OpCode::IntSRight, shifted, src, count);
+            *slot = shifted;
+        }
+        // Assemble equal-width halves from low lane to high lane. This
+        // keeps all intermediates at 4/8/16 bytes and writes the old XMM
+        // slot only after every lane was extracted from it.
+        while n > 2 {
+            for i in 0..n / 2 {
+                let (lo, hi) = (lanes[2 * i], lanes[2 * i + 1]);
+                let pair = e.temp(lo.size + hi.size);
+                e.binary(OpCode::Piece, pair, hi, lo);
+                lanes[i] = pair;
+            }
+            n /= 2;
+        }
+        e.binary(OpCode::Piece, dst, lanes[1], lanes[0]);
+        Ok(())
+    }
+
     pub(super) fn lift_sse(
         &self,
         insn: &Instruction,

@@ -220,6 +220,13 @@ impl Lifter for X86Lifter {
         ) {
             return self.lift_intrinsic(insn, out);
         }
+        // The same names also cover MMX and XMM register/memory counts.
+        // Only these two legacy SSE2 immediate encodings are modeled here.
+        match insn.code() {
+            iced_x86::Code::Psrad_xmm_imm8 => return self.lift_xmm_psra::<4>(insn, out),
+            iced_x86::Code::Psraw_xmm_imm8 => return self.lift_xmm_psra::<2>(insn, out),
+            _ => {}
+        }
         match insn.mnemonic() {
             Mnemonic::Add
             | Mnemonic::Sub
