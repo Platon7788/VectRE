@@ -375,11 +375,11 @@ fn emit_c_impl(
     memory::declare_helpers(&mut p, sig);
     fp::declare(&mut p, high, sig);
     callees::declare(&mut p, high, st, sig);
-    let body = p.text.len();
+    let (body, body_line) = (p.text.len(), p.line);
     emit_header(&mut p, high, sig, addr);
     let locals = p.text.len();
     emit_locals(&mut p, high);
-    let locals = locals..p.text.len();
+    let mut locals = locals..p.text.len();
     emit_frame_slots(&mut p, high, sig);
     memory::initializers(&mut p, sig);
     for s in &lowered.prologue {
@@ -389,7 +389,7 @@ fn emit_c_impl(
     }
     emit_region(&mut p, high, st, root, 1);
     control::drop_last_return(&mut p);
-    p.write("}\n");
+    fp::close_function(&mut p, body, body_line, &mut locals);
     defined::check(&mut p, high);
     defined::check_parameter_writes(&mut p);
     unused::remove(&mut p, body, locals);
@@ -591,6 +591,8 @@ struct Printer<'a> {
     /// and those whose bits something sees.
     floats: HashMap<String, u16>,
     seen_bits: HashSet<String>,
+    /// Support used by the SSE square-root expressions actually printed.
+    sse_sqrt: fp::SqrtSupport,
     /// Reads and writes of each block, once a `switch` asks for them.
     uses: Option<dispatch::Uses>,
     /// Call results nobody reads: the call prints without `v = `.

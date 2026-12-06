@@ -578,7 +578,7 @@
 #   a later call clobbers the slot): whole functions that were partial or cut at a chunk boundary are now
 #   complete and printed whole (lua-x64-O2 High partial 563 -> 24 of 830), so more C and more gotos are
 #   counted, not worse C for the same code.
-lua-x64-O2.exe	*	274	8132	1439989
+lua-x64-O2.exe	*	274	8132	1440331
 lua-x64-O2.exe	addliteral	6	58	13771	BuilderLimit
 lua-x64-O2.exe	arith	6	0	3780	BuilderLimit
 lua-x64-O2.exe	basicgetobjname	0	159	9937
@@ -751,7 +751,7 @@ lua-x64-Od.exe	tmove	3	8	6966	BuilderLimit
 lua-x64-Od.exe	trymt	2	0	2258	BuilderLimit
 lua-x64-Od.exe	txtToken	3	0	2485	BuilderLimit
 lua-x64-Od.exe	utf8_decode	1	19	5710	BuilderLimit
-lua-x86-O2.exe	*	223	10512	1453842
+lua-x86-O2.exe	*	223	10512	1454184
 lua-x86-O2.exe	addliteral	3	71	21382	BuilderLimit
 lua-x86-O2.exe	adjust_assign	1	80	2217	BuilderLimit
 lua-x86-O2.exe	arith	4	34	3244	BuilderLimit

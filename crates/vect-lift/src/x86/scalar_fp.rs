@@ -224,6 +224,23 @@ impl FpOp {
     }
 }
 
+/// Byte width of the exact legacy scalar SSE square-root encodings.
+///
+/// The generic [`FpOp::Sqrt`] also describes x87 FSQRT, whose execution
+/// and precision must not be changed into an SSE operation by the printer.
+pub fn sse_sqrt_width(id: IntrinsicId) -> Option<u16> {
+    let code = Code::try_from(usize::try_from(id.0).ok()?).ok()?;
+    sse_sqrt_width_of(code)
+}
+
+fn sse_sqrt_width_of(code: Code) -> Option<u16> {
+    match code {
+        Code::Sqrtss_xmm_xmmm32 => Some(4),
+        Code::Sqrtsd_xmm_xmmm64 => Some(8),
+        _ => None,
+    }
+}
+
 /// The operation of an `INTRINSIC` node, if it is a scalar SSE or x87
 /// floating-point operation. All of them only give a value: exceptions are
 /// masked.
@@ -235,6 +252,9 @@ pub fn scalar_fp(id: IntrinsicId) -> Option<FpOp> {
         return Some(FpOp::Math { function, binary });
     }
     let code = Code::try_from(usize::try_from(id.0).ok()?).ok()?;
+    if let Some(width) = sse_sqrt_width_of(code) {
+        return Some(FpOp::Sqrt { width });
+    }
     use FpBin::*;
     Some(match code {
         Code::Addsd_xmm_xmmm64 => FpOp::Bin { op: Add, width: 8 },
@@ -249,8 +269,6 @@ pub fn scalar_fp(id: IntrinsicId) -> Option<FpOp> {
         Code::Divss_xmm_xmmm32 => FpOp::Bin { op: Div, width: 4 },
         Code::Minss_xmm_xmmm32 => FpOp::Bin { op: Min, width: 4 },
         Code::Maxss_xmm_xmmm32 => FpOp::Bin { op: Max, width: 4 },
-        Code::Sqrtsd_xmm_xmmm64 => FpOp::Sqrt { width: 8 },
-        Code::Sqrtss_xmm_xmmm32 => FpOp::Sqrt { width: 4 },
         Code::Cvtsi2sd_xmm_rm32 => FpOp::FromInt { int_width: 4, width: 8 },
         Code::Cvtsi2sd_xmm_rm64 => FpOp::FromInt { int_width: 8, width: 8 },
         Code::Cvtsi2ss_xmm_rm32 => FpOp::FromInt { int_width: 4, width: 4 },

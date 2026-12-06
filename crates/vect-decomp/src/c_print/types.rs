@@ -274,6 +274,48 @@ pub(super) struct Access {
 impl Access {
     pub const INTEGER_READ: Access = Access { read: true, float: false };
     pub const INTEGER_WRITE: Access = Access { read: false, float: false };
+    pub const FLOAT_READ: Access = Access { read: true, float: true };
+    pub const FLOAT_WRITE: Access = Access { read: false, float: true };
+}
+
+fn scalar_field(
+    store: &TypeStore,
+    sid: TypeId,
+    offset: u32,
+    size: u16,
+    float: bool,
+) -> Option<(usize, &Field)> {
+    store.get(sid).aggregate()?.fields.iter().enumerate().find(|(_, f)| {
+        f.offset == offset
+            && type_size_of(store, f.ty) == Some(size)
+            && match store.get(f.ty) {
+                Type::Int { .. } | Type::Ptr { .. } => !float,
+                Type::Float { .. } => float,
+                _ => false,
+            }
+    })
+}
+
+/// Whether the same field lookup the printer uses proves a usable scalar
+/// lvalue of the requested type, not a byte-offset fallback.
+pub(super) fn has_scalar_field(
+    p: &Printer,
+    high: &HighFunc,
+    addr: ExprId,
+    size: u16,
+    access: Access,
+) -> bool {
+    let Some((index, offset, _)) = crate::infer::typed_base(high, addr, &p.param_alias) else {
+        return false;
+    };
+    let Some(&sid) = p.param_ty.get(&index) else {
+        return false;
+    };
+    !p.invalid_types.contains(&sid)
+        && p.types.is_some_and(|store| {
+            scalar_field(store, sid, offset, size, access.float)
+                .is_some_and(|(_, f)| access.read || !matches!(store.get(f.ty), Type::Ptr { .. }))
+        })
 }
 
 pub(super) fn try_emit_typed_mem(
@@ -299,18 +341,7 @@ pub(super) fn try_emit_typed_mem(
         return false;
     };
     let base = format!("a{index}");
-    if fields
-        && let Some(aggregate) = store.get(sid).aggregate()
-        && let Some((field_index, f)) = aggregate.fields.iter().enumerate().find(|(_, f)| {
-            f.offset == offset
-                && type_size_of(store, f.ty) == Some(size)
-                && match store.get(f.ty) {
-                    Type::Int { .. } | Type::Ptr { .. } => !float,
-                    Type::Float { .. } => float,
-                    _ => false,
-                }
-        })
-    {
+    if fields && let Some((field_index, f)) = scalar_field(store, sid, offset, size, float) {
         if !read && matches!(store.get(f.ty), Type::Ptr { .. }) {
             return false;
         }

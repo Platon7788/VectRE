@@ -12,9 +12,11 @@ mod partial_registers;
 #[path = "../helpers/pe_fixture.rs"]
 mod pe_fixture;
 mod scalar_fp;
+mod scalar_sqrt;
 mod table_dispatch;
 mod wide_return;
 mod x87;
+mod x87_memory_width;
 mod zero_high_division;
 
 use iced_x86::code_asm::*;

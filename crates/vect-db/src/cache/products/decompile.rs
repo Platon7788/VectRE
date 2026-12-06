@@ -326,7 +326,8 @@ impl Product for Decompile {
     /// 132 — B6: proved reaching stack writes and per-site x86 variadic words.
     /// 133 — B6: no phantom ECX for an unobserved private stack reservation.
     /// 134 — B6: model immediate packed signed shifts instead of opaque PSRA.
-    const VERSION: u32 = 134;
+    /// 135 — B5: print an exact legacy scalar SSE square root with runtime rounding.
+    const VERSION: u32 = 135;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

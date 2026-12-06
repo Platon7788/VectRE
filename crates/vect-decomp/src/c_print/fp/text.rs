@@ -20,6 +20,25 @@ pub(in super::super) fn emit_moved(p: &mut Printer, high: &HighFunc, id: ExprId,
     emit(p, high, id, width, ANY);
 }
 
+/// Store into an actual float member without retyping the member or taking
+/// a float-returning helper's x87 ABI route on x86 for a raw-bit source.
+pub(in super::super) fn emit_declared_float_value(
+    p: &mut Printer,
+    high: &HighFunc,
+    id: ExprId,
+    width: u16,
+) {
+    if is_value(p, high, id, width) {
+        emit_moved(p, high, id, width);
+        return;
+    }
+    let bits = int_name(false, width);
+    let value = name(width);
+    p.write(&format!("((union {{ {bits} bits; {value} value; }}) {{ .bits = ("));
+    emit_top(p, high, id);
+    p.write(") }).value");
+}
+
 /// A floating value for something that computes with it.
 pub(in super::super) fn emit_arg(p: &mut Printer, high: &HighFunc, id: ExprId, width: u16) {
     emit(p, high, id, width, SUM);
@@ -94,7 +113,11 @@ fn known(p: &mut Printer, high: &HighFunc, id: ExprId, width: u16, around: Bindi
         _ => match operation(high, id) {
             Some((op, args)) if result(op) == Some(width) => {
                 let args: SmallVec<[ExprId; 2]> = args.into();
-                compute(p, high, op, &args, around);
+                if sse_sqrt::of_expr(high, id, op).is_some() {
+                    sse_sqrt::emit_typed(p, high, args[0], width);
+                } else {
+                    compute(p, high, op, &args, around);
+                }
                 true
             }
             Some(_) => false,
@@ -287,6 +310,10 @@ pub(in super::super) fn emit_bits(
     size: u16,
 ) -> bool {
     let Some(op) = op_of(high, code, args, size) else { return false };
+    if let Some(width) = sse_sqrt::width(code, op) {
+        sse_sqrt::emit_bits(p, high, args[0], width);
+        return true;
+    }
     match op {
         FpOp::Relation { .. } => relation(p, high, op, args, false),
         FpOp::ToIntTrunc { width, int_width } => {
@@ -385,7 +412,9 @@ pub(in super::super) fn declare(p: &mut Printer, high: &HighFunc, sig: &Signatur
     for e in (0..high.exprs.len()).map(|i| ExprId(i as u32)) {
         match operation(high, e) {
             Some((FpOp::Math { function, binary }, _)) => library.insert((function, binary)),
-            Some((FpOp::Sqrt { .. }, _)) => library.insert(("sqrt", false)),
+            Some((op @ FpOp::Sqrt { .. }, _)) if sse_sqrt::of_expr(high, e, op).is_none() => {
+                library.insert(("sqrt", false))
+            }
             Some(_) => false,
             None if matches!(sign(high, e), Some((false, _))) => library.insert(("fabs", false)),
             None => continue,

@@ -75,6 +75,7 @@ impl<'a> Printer<'a> {
             elided_vars: HashSet::new(),
             floats: HashMap::new(),
             seen_bits: HashSet::new(),
+            sse_sqrt: Default::default(),
             uses: None,
             unread_rets: HashSet::new(),
             param_ty: HashMap::new(),

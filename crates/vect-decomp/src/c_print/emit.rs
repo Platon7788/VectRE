@@ -306,10 +306,25 @@ pub(super) fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: 
                     continue;
                 }
                 let slot = frame_slot(high, *addr, *class, &p.abi);
-                let floats = match slot {
-                    Some(offset) => p.floats.contains_key(&slot_c_name(offset)),
-                    None => fp::is_value(p, high, *val, *size),
-                };
+                // A competing integer or pointer member means the declaration
+                // alone cannot choose the floating arm of an overlapping layout.
+                let declared_float = slot.is_none()
+                    && types::has_scalar_field(p, high, *addr, *size, Access::FLOAT_WRITE)
+                    && !types::has_scalar_field(p, high, *addr, *size, Access::INTEGER_READ);
+                let floats = declared_float
+                    || match slot {
+                        Some(offset) => p.floats.contains_key(&slot_c_name(offset)),
+                        None => {
+                            fp::is_value(p, high, *val, *size)
+                                && !types::has_scalar_field(
+                                    p,
+                                    high,
+                                    *addr,
+                                    *size,
+                                    Access::INTEGER_WRITE,
+                                )
+                        }
+                    };
                 if slot.is_none() && floats {
                     fp::memory(p, high, *addr, *size, false);
                 } else if !try_emit_typed_mem(p, high, *addr, *size, Access::INTEGER_WRITE) {
@@ -323,7 +338,9 @@ pub(super) fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: 
                     }
                 }
                 p.write(" = ");
-                if floats {
+                if declared_float {
+                    fp::emit_declared_float_value(p, high, *val, *size);
+                } else if floats {
                     fp::emit_moved(p, high, *val, *size);
                 } else {
                     emit_top(p, high, *val);

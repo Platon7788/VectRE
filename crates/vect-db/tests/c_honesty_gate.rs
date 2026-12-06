@@ -89,12 +89,85 @@ fn bad_symbol_spans(d: &Decompiled, imports: &BTreeMap<u64, String>) -> Vec<Stri
         .collect()
 }
 
+// These are the compiler declarations used by the scalar SSE printer.
+// The exact header must be visible above the function. Neither another
+// header nor an arbitrary _mm_ name is evidence of a declaration.
+const EMMINTRIN: &str = "#include <emmintrin.h>";
+const SSE2_SQRT_DECLARATIONS: &[&str] = &[
+    "_mm_castpd_si128",
+    "_mm_castps_si128",
+    "_mm_castsi128_pd",
+    "_mm_castsi128_ps",
+    "_mm_cvtsd_f64",
+    "_mm_cvtsi128_si32",
+    "_mm_cvtsi32_si128",
+    "_mm_cvtss_f32",
+    "_mm_set_sd",
+    "_mm_set_ss",
+    "_mm_setzero_pd",
+    "_mm_sqrt_sd",
+    "_mm_sqrt_ss",
+];
+
+/// Carry block-comment state across lines; a literal or line comment does
+/// not open a block comment. This is only used to recognize real directives.
+fn block_comment_after(line: &str, mut block: bool) -> bool {
+    let mut chars = line.bytes().peekable();
+    let mut quoted = None;
+    while let Some(c) = chars.next() {
+        if block {
+            if c == b'*' && chars.peek() == Some(&b'/') {
+                chars.next();
+                block = false;
+            }
+        } else if let Some(q) = quoted {
+            if c == b'\\' {
+                chars.next();
+            } else if c == q {
+                quoted = None;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quoted = Some(c);
+        } else if c == b'/' {
+            match chars.peek() {
+                Some(b'/') => break,
+                Some(b'*') => {
+                    chars.next();
+                    block = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    block
+}
+
 /// Names the function calls and nothing above it declares: C would take such
 /// a callee for `int f()`.
 fn undeclared_calls(text: &str) -> Vec<&str> {
     let mut declared = BTreeSet::from(["sizeof", "offsetof"]);
     let mut out = Vec::new();
+    let mut in_comment = false;
+    let mut depth = 0u32;
+    let mut in_function = false;
     for line in text.lines() {
+        if !in_comment && !in_function {
+            if depth == 0 && line == EMMINTRIN {
+                declared.extend(SSE2_SQRT_DECLARATIONS.iter().copied());
+            }
+            if let Some(directive) = line.strip_prefix('#') {
+                match directive.split_ascii_whitespace().next() {
+                    Some("if" | "ifdef" | "ifndef") => depth = depth.saturating_add(1),
+                    Some("endif") => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            in_function = !line.starts_with(' ')
+                && !line.starts_with("static ")
+                && line.ends_with(") {")
+                && line.contains('(');
+        }
+        in_comment = block_comment_after(line, in_comment);
         let names = line.match_indices('(').filter_map(|(at, _)| {
             let from = line[..at].rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_');
             let name = &line[from.map_or(0, |i| i + 1)..at];
@@ -107,6 +180,26 @@ fn undeclared_calls(text: &str) -> Vec<&str> {
         }
     }
     out
+}
+
+#[test]
+fn sse_intrinsic_declarations_follow_public_sdk_header() {
+    let body = "void f() {\n    _mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(2.0));\n}\n";
+    let unknown = format!("{body}    _mm_sqrt_future();\n");
+    let with_header = format!("#include <emmintrin.h>\n{unknown}");
+    assert_eq!(undeclared_calls(&with_header), ["_mm_sqrt_future"]);
+    let want = ["_mm_sqrt_sd", "_mm_setzero_pd", "_mm_set_sd"];
+    for preamble in [
+        "",
+        "#include <xmmintrin.h>\n",
+        "#include \"emmintrin.h\"\n",
+        "/* a comment\n#include <emmintrin.h>\n*/\n",
+        "#if 0\n#include <emmintrin.h>\n#endif\n",
+    ] {
+        assert_eq!(undeclared_calls(&format!("{preamble}{body}")), want, "{preamble:?}");
+    }
+    let body_include = body.replacen("void f() {\n", "void f() {\n#include <emmintrin.h>\n", 1);
+    assert_eq!(undeclared_calls(&body_include), want);
 }
 
 fn images() -> Vec<PathBuf> {

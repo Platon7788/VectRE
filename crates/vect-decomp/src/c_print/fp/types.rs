@@ -15,6 +15,8 @@ enum Use {
     Bits,
     /// Written to memory as it is.
     Memory,
+    /// Written into an exact declared integer field.
+    IntegerCell,
     /// Assigned to the name.
     Into(usize),
 }
@@ -31,6 +33,9 @@ struct Name {
     never: bool,
     /// Its bits are seen, by an integer operation or in memory.
     seen: bool,
+    /// A native SSE sqrt can compute the raw result without a float ABI hop.
+    sse_sqrt: bool,
+    integer_cell: bool,
 }
 
 #[derive(Default)]
@@ -97,6 +102,10 @@ fn walk(p: &Printer, high: &HighFunc, e: ExprId, how: Use, names: &mut Names) {
                     names.all[i].seen = true;
                 }
                 Use::Memory => names.all[i].seen = true,
+                Use::IntegerCell => {
+                    names.all[i].seen = true;
+                    names.all[i].integer_cell = true;
+                }
                 Use::Into(to) => names.join(i, to),
             }
             continue;
@@ -121,6 +130,7 @@ fn walk(p: &Printer, high: &HighFunc, e: ExprId, how: Use, names: &mut Names) {
                     Some(_) => names.all[to].float += 1,
                     None => names.all[to].never = true,
                 }
+                names.all[to].sse_sqrt |= sse_sqrt::of_expr(high, e, op).is_some();
             }
             let inner = match op {
                 _ if operand(op).is_some() => Use::Float,
@@ -223,10 +233,16 @@ pub(in super::super) fn find(
         group.float += name.float;
         group.bits += name.bits;
         group.seen |= name.seen;
+        group.sse_sqrt |= name.sse_sqrt;
+        group.integer_cell |= name.integer_cell;
     }
     for i in 0..names.all.len() {
         let group = &groups[&names.root(i)];
-        if !group.never && group.float > 0 && group.float >= group.bits {
+        if !group.never
+            && !(group.sse_sqrt && group.integer_cell)
+            && group.float > 0
+            && group.float >= group.bits
+        {
             p.floats.insert(names.all[i].text.clone(), group.size);
         }
         if group.seen {
@@ -260,6 +276,16 @@ fn statement(p: &Printer, high: &HighFunc, s: &Stmt, names: &mut Names) {
             }
             let how = match slot(p, high, *addr, *class) {
                 Some(name) => Use::Into(names.get(name, *size)),
+                None if super::super::types::has_scalar_field(
+                    p,
+                    high,
+                    *addr,
+                    *size,
+                    Access::INTEGER_WRITE,
+                ) =>
+                {
+                    Use::IntegerCell
+                }
                 None => Use::Memory,
             };
             walk(p, high, *val, how, names);

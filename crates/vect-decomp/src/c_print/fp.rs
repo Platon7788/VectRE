@@ -21,9 +21,13 @@ use super::*;
 use smallvec::SmallVec;
 use vect_lift::x86::scalar_fp::{FpOp, scalar_fp};
 
+mod sse_sqrt;
 mod text;
 pub(super) mod types;
-pub(super) use text::{declare, emit_arg, emit_bits, emit_moved, emit_truth, memory};
+pub(super) use sse_sqrt::{SqrtSupport, close_function};
+pub(super) use text::{
+    declare, emit_arg, emit_bits, emit_declared_float_value, emit_moved, emit_truth, memory,
+};
 
 /// Drop the destination-lane input of operations that ignore its value
 /// (`sqrtsd`, `cvtsi2sd`, `cvtss2sd`, `cvtsd2ss`: the decoder names the
