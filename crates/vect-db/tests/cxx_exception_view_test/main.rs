@@ -1,5 +1,6 @@
 //! E1–E3: link-map evidence and the real common C view of MSVC x86 PE.
 
+mod eh_flow;
 mod normal_run;
 #[path = "../oracle3/mod.rs"]
 mod oracle3;
@@ -23,15 +24,20 @@ impl Drop for Scratch {
 }
 
 fn fixture(stem: &str, eh: &str, runtime: &str) -> Option<(Vec<u8>, BTreeMap<String, u64>)> {
+    build(stem, 32, &["/O2", "/GS-", "/Oy-", eh, runtime])
+}
+
+/// Compile and link `tests/fixtures/<stem>.cpp` with MSVC for `bits` and
+/// `flags`; the linked image and its link map (symbol → VA).
+fn build(stem: &str, bits: u32, flags: &[&str]) -> Option<(Vec<u8>, BTreeMap<String, u64>)> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let Some(msvc) = oracle3::find_msvc(32) else {
-        vect_image::test_input::missing("x86 MSVC for the C++ exception view fixture");
+    let Some(msvc) = oracle3::find_msvc(bits) else {
+        vect_image::test_input::missing(format_args!("x{bits} MSVC for the C++ EH fixture"));
         return None;
     };
-    let mode = runtime.trim_start_matches('/');
     let serial = NEXT.fetch_add(1, Ordering::Relaxed);
     let path =
-        std::env::temp_dir().join(format!("vectre-{stem}-{mode}-{}-{serial}", std::process::id()));
+        std::env::temp_dir().join(format!("vectre-{stem}-{bits}-{}-{serial}", std::process::id()));
     fs::create_dir(&path).expect("create private compiler scratch directory");
     let dir = Scratch(path);
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{stem}.cpp"));
@@ -41,26 +47,16 @@ fn fixture(stem: &str, eh: &str, runtime: &str) -> Option<(Vec<u8>, BTreeMap<Str
         .env("TMP", &dir.0)
         .env("TEMP", &dir.0)
         .current_dir(&dir.0)
-        .args([
-            "/nologo",
-            "/W4",
-            "/WX",
-            "/TP",
-            "/O2",
-            "/GS-",
-            "/Oy-",
-            eh,
-            runtime,
-            "/Foeh.obj",
-            "/Feeh.exe",
-        ])
+        .args(["/nologo", "/W4", "/WX", "/TP"])
+        .args(flags)
+        .args(["/Foeh.obj", "/Feeh.exe"])
         .arg(source)
         .args(["/link", "/MAP:eh.map", "/INCREMENTAL:NO", "/OPT:NOICF"])
         .output()
         .expect("run x86 MSVC");
     assert!(
         compiled.status.success(),
-        "compile x86 C++ fixture:\n{}\n{}",
+        "compile x{bits} C++ fixture {stem} {flags:?}:\n{}\n{}",
         String::from_utf8_lossy(&compiled.stdout),
         String::from_utf8_lossy(&compiled.stderr),
     );
