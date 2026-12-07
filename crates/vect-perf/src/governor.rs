@@ -492,8 +492,7 @@ pub fn default_crumbs_dir() -> Option<PathBuf> {
 /// крошки — в [`default_crumbs_dir`]. Строки для журнала хоста: потолок,
 /// Job Object, прошлые запуски, кончившиеся посреди работы.
 pub fn install_for_host(ceiling_gib: Option<u64>) -> (&'static Governor, Vec<String>) {
-    let ceiling = ceiling_for(ceiling_gib.map(|g| g.saturating_mul(GIB)));
-    let (gov, job) = install(ceiling, default_crumbs_dir());
+    let (gov, job) = install(ceiling_for_gib(ceiling_gib), default_crumbs_dir());
     let gib = gov.ceiling().hard as f64 / GIB as f64;
     let mut lines = vec![match job {
         Ok(()) => format!("memory ceiling {gib:.1} GiB (governor + Job Object)"),
@@ -501,6 +500,12 @@ pub fn install_for_host(ceiling_gib: Option<u64>) -> (&'static Governor, Vec<Str
     }];
     lines.extend(gov.previous_runs().iter().map(ToString::to_string));
     (gov, lines)
+}
+
+/// Потолок из флага `--memory-ceiling` (ГиБ): [`ceiling_for`] в байтах.
+#[must_use]
+pub fn ceiling_for_gib(setting_gib: Option<u64>) -> Ceiling {
+    ceiling_for(setting_gib.map(|g| g.saturating_mul(GIB)))
 }
 
 /// Потолок хоста: явный (`setting`, байты) в допустимых пределах, иначе по

@@ -132,10 +132,7 @@ async fn serve() -> anyhow::Result<()> {
     // посреди вызова, — в журнал.
     let (governor, lines) = if cli.allow_emulate_file.is_some() {
         // The dedicated connection must not read or write ordinary app crumbs.
-        let (governor, _job) = vect_perf::governor::install(
-            vect_perf::governor::ceiling_for(cli.memory_ceiling),
-            None,
-        );
+        let (governor, _job) = vect_perf::governor::install(emulation_ceiling(&cli), None);
         (governor, Vec::new())
     } else {
         vect_perf::governor::install_for_host(cli.memory_ceiling)
@@ -405,9 +402,34 @@ fn install_panic_hook() {
     }));
 }
 
+/// The dedicated emulation connection's ceiling: `--memory-ceiling` in GiB,
+/// as on the ordinary host path (F4: it was read as bytes).
+fn emulation_ceiling(cli: &Cli) -> vect_perf::governor::Ceiling {
+    vect_perf::governor::ceiling_for_gib(cli.memory_ceiling)
+}
+
 #[cfg(test)]
 mod approval_flag_tests {
     use super::*;
+
+    #[test]
+    fn the_emulation_ceiling_flag_is_gib() {
+        use vect_perf::governor::{GIB, ceiling_for};
+        let cli = Cli::try_parse_from([
+            "vectre-mcp",
+            "--stdio",
+            "--headless",
+            "--allow-emulate-file",
+            "D:/authored.exe",
+            "--allow-emulate-va",
+            "0x401000",
+            "--memory-ceiling",
+            "3",
+        ])
+        .unwrap();
+        assert_eq!(emulation_ceiling(&cli), ceiling_for(Some(3 * GIB)));
+        assert_ne!(emulation_ceiling(&cli), ceiling_for(Some(3)));
+    }
 
     #[test]
     fn approval_flags_require_dedicated_stdio_and_both_operator_values() {
