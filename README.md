@@ -12,7 +12,7 @@ same queries, same names, same overlay — so an agent and an operator work
 against exactly the same project state.
 
 Status: **v0.1.0, active development.** The workspace compiles clean and its
-gate suites are green on Windows 11 with stable Rust (MSRV 1.99). See "Testing" for
+gate suites are green on Windows 11 with stable Rust (MSRV 1.100). See "Testing" for
 the invariants each stage protects.
 
 ## Highlights
@@ -48,15 +48,34 @@ the invariants each stage protects.
 - **Oracle-verified lifter.** Every mnemonic VectRE emits is
   differentially checked against a real emulator (`remu64`) on both x86-64
   and x86 in the oracle-mode suites; a mismatch fails the build.
+- **Honest C.** A native jump table gives exact CFG edges only with a
+  certificate — one rule on x86 (absolute DWORDs) and x64 (DWORD RVAs): an
+  unsigned guard, an immutable table, and nothing entering the guarded
+  sequence but the guard's fall-through. x87 is lifted as eight double
+  slots `ST0`..`ST7` (moves exact, arithmetic, compares and conversions as
+  named intrinsics, `fld`/`fstp m80` refused; ST0 is the x86 float return,
+  `st0`..`st7` in C). On x86 the C++ EH metadata of a function
+  (read by rdex) is printed as `/* C++ EH: … */` comments and an
+  `ExceptionFlow` diagnostic marks the answer partial — try/catch is not
+  reconstructed, the C follows normal flow.
+- **Neighbour names.** In a dump folder, a call into another module's export
+  (directly or through a stub) carries the export's name in the listing,
+  cross-references, graph and C, as in the CLI and MCP.
+- **Run one function.** `vectre emulate`, the GUI's «Run function…» in the
+  Functions list and MCP (`emulate_request` with the user's approval per
+  run, or the operator-enabled `emulate_once`) execute one PE function on
+  chosen arguments in a bounded guest — [docs/emulate.md](docs/emulate.md).
 
 ## Requirements
 
 - Windows 10 / 11 with a DirectX 12 compatible GPU for the GUI; the current
   shell selects the wgpu DX12 backend
-- Rust **1.99+** (stable channel, MSRV 1.99) with the 2024 edition (channel set in
+- Rust **1.100+** (stable channel, MSRV 1.100 — `rust-version` in `Cargo.toml`,
+  the same floor as `remu64`) with the 2024 edition (channel set in
   `rust-toolchain.toml`)
-- On Windows, MSVC toolchain (`link.exe`) — needed for the shell and for
-  running the `oracle3_gate` suite that uses `cl.exe` when available
+- On Windows, MSVC toolchain (`link.exe`) — needed for the shell; the
+  `oracle3_gate` suite compiles with `cl.exe`, and under `cargo xtask gates`
+  (strict mode, `VECTRE_GATES_STRICT`) a missing MSVC fails it
 - Sibling checkouts of `remu64` (path-dep at `../remu64`),
   `egui-custom-mods` (path-dep at `../egui-custom-mods`) and `useful-lib`
   (the profiler core, `../useful-lib/prof-*`; `prof-shm` also needs
@@ -75,6 +94,7 @@ cd VectRE
 # alongside VectRE, in the same parent directory:
 git clone https://github.com/Platon7788/r-emu.git remu64
 git clone https://github.com/Platon7788/egui-custom-mods.git
+# plus useful-lib and xshm (and the xipc sources) — see Requirements
 
 cargo build --release
 ```
@@ -143,30 +163,33 @@ Twenty crates, each single-responsibility:
 | `vect-print`       | Text printers used by both CLI and MCP so their outputs match        |
 | `vect-cli`         | `vectre` CLI subcommands                                             |
 | `vect-mcp`         | MCP tools for both hosts (`vectre-mcp`, GUI host), task manager      |
-| `vect-perf`        | Analysis timing report (LOG-1): phase meter, human + `perf v=2` line |
+| `vect-perf`        | Timing report (LOG-1, `perf v=5`), app dir, memory governor, path rules |
 | `vect-theme`       | Night Rider palette + font install (Noto + system CJK fallback)      |
 | `vect-ui`          | egui shell: listing, graph, hub, MCP host, single instance           |
 
-Plus `xtask/` — housekeeping tools (`functions-audit`, `ghidra` export).
+Plus `xtask/` — housekeeping tools: `check`, `gates`, `measure`, `shots`,
+`size`, `split-verify`, `outdated`, `fuzz`, `corpus`, `compare-ghidra`,
+`compare-ida`, `functions-audit`, … (`cargo xtask` with no step prints the list).
 
 ## Testing
 
-Six gate suites protect the invariants each stage cares about:
+There is no cloud CI; builds are local. Two commands run everything:
 
-- `cargo test -p vect-analysis --test oracle2_test` — lifter + emulator
-  agreement on individual mnemonics
-- `cargo test -p vect-lift --test oracle_mode64` /
-  `--test oracle_mode32` — mode-mode agreement
-- `cargo test -p vect-db --test corpus_gate` — discovery recall ≥ 99 %
-  against per-object PDB truth
-- `cargo test -p vect-db --test frame_gate` /
-  `--test structure_gate` — frame and structure snapshots
-- `cargo test -p vect-db --test high_gate` — high-IR shape snapshots
-- `cargo test -p vect-mcp` — MCP mirror tests (`mcp` output ≡ CLI output)
+- `cargo xtask check` — `fmt --check` (members only), clippy
+  (`--all-targets`, then the shipped `--lib --bins`), rustdoc with
+  `-D warnings` (public and private items), every fast test of the
+  workspace (with the file-size and hash guards), doctests and
+  `cargo deny` if installed.
+- `cargo xtask gates` — every heavy gate in release: `corpus_gate`
+  (discovery recall against per-object PDB truth), `oracle_mode64` /
+  `oracle_mode32` (lifter against `remu64`), `structure_gate`, `high_gate`,
+  `frame_gate`, `signature_gate`, `c_honesty_gate`, `c_reliability_gate`,
+  `oracle3_gate`, `cache_gate` / `cache_versions` (cache product versions
+  pinned in `xtask/cache_digests.txt`), `hostile_gate`, `mirror_test` /
+  `gui_mirror_test` (MCP output ≡ CLI output, GUI host ≡ standalone) and
+  more. A step name narrows a run: `cargo xtask gates corpus_gate`.
 
-Full workspace suite: `cargo test --workspace --exclude vect-db`
-(excluded because it duplicates the specialised gates above); add
-`vect-db --tests` for the specific gates.
+For one crate, `cargo test -p <crate>` is enough while working.
 
 Formatting check: `cargo fmt --check` (workspace only — **never**
 `cargo fmt --all`, which rewrites the sibling path-dep sources).
@@ -204,6 +227,11 @@ Honest edges, tracked in the change journals under
   directory (portable: next to the program; `VECTRE_APP_DIR`; else
   `%LOCALAPPDATA%\VectRE`), `locations.txt`, the artifacts dir and the
   per-sample stores of tabs without a project
+- [docs/emulate.md](docs/emulate.md) — running one PE function (CLI, GUI,
+  MCP)
+- [docs/perf-log.md](docs/perf-log.md) — analysis timing report
+  (`perf.log`, `vectre --perf`, MCP `perf`)
+- [docs/ida.md](docs/ida.md) — IDA as a witness (`cargo xtask compare-ida`)
 - [docs/profiling.md](docs/profiling.md) — profiling: F11 profiler window
   (zones, locks, memory / leaks), `vectre --prof`, external `prof-viewer`
 - [AGENTS.md](AGENTS.md) / [CLAUDE.md](CLAUDE.md) — how AI collaborators

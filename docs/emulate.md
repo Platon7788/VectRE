@@ -5,10 +5,20 @@
 In the GUI, open a PE file, right-click a row in **Functions**, and choose
 **Run function…**. The address belongs to that row even if a different function
 was selected before the click. Choose the calling convention and instruction
-limit and enter one argument per line. **Run** starts one bounded call of the
-loaded PE snapshot in the background. **Stop** requests cancellation; the
-dialog waits for the actual outcome. The file and the project are not changed.
-Dump and raw-region tabs cannot start this action.
+limit and enter one argument per line; **More limits** sets the wall time
+(ms), API calls and guest backing memory (bytes). **Run** starts one bounded
+call of the loaded PE snapshot in the background. **Stop** requests
+cancellation; the dialog waits for the actual outcome. The file and the
+project are not changed. Dump and raw-region tabs cannot start this action;
+the menu item is offered only in the Functions list, and only while no other
+run is in progress.
+
+When an agent proposes a run over MCP (`emulate_request`, GUI host), the
+window shows a banner «<agent> requests execution of function <address>»
+with **Review request…** and **Decline**. Review opens the same dialog and
+shows the agent's arguments, ABI and limits; nothing runs until you press
+**Run** there. Each proposal covers one run. A proposal whose tab was closed
+or reloaded expires.
 
 ## CLI
 

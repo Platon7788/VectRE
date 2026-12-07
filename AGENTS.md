@@ -2,7 +2,7 @@
 
 ## Stack
 Rust 2024 (edition 2024, toolchain: stable, MSRV 1.100 — the same as `../remu64`). Salsa 2026 for the
-incremental DB, egui 0.36.2 (`winit` + `egui-wgpu`) for the shell, redb
+incremental DB, egui 0.38 (`winit` + `egui-wgpu`) for the shell, redb
 for the `.vectre` project journal. Three binaries: `vect-ui` (GUI, one
 instance per installation and user, `--new-instance` for a second window;
 hosts MCP in the GUI — `vectre-gui` on 127.0.0.1:7392), `vectre` (CLI) and
@@ -55,11 +55,18 @@ local scratch and never required to build, test or pass a gate.
   `frame_refs`, `stack_purge`, censuses) never reads an L2 memo (`vir_*`,
   `frame`, `high`, …) — it builds Low/SSA/frame through
   `decomp_query::transient`.
+- Analysis cache products (CAS-1) carry a version
+  (`crates/vect-db/src/cache/products.rs`); the gate `cache_versions` pins
+  each product's digest over the corpus with its version in
+  `xtask/cache_digests.txt`. A change that alters a product's answer bumps
+  its version (a digest that moved without a version fails the gate), then
+  re-records the pin with `VECTRE_CACHE_DIGESTS_RECORD=1 cargo test -p
+  vect-db --release --test cache_versions`; the commit message says why.
 - There is no cloud CI; builds are local. `cargo xtask check` = fmt
   check (members only), clippy (`--all-targets`, then the shipped
   `--lib --bins` as `clippy-shipped`), docs (`doc`, `doc-private`), the
-  fast tests (with the file-size and hash guards) and `cargo deny` (if
-  installed); `cargo xtask gates` = every heavy gate in release, after a
+  fast tests (with the file-size and hash guards), the doctests and
+  `cargo deny` (if installed); `cargo xtask gates` = every heavy gate in release, after a
   warning if `../remu64` is behind or dirty (it never pulls). Both print
   a pass/fail table; step names narrow a run
   (`cargo xtask gates corpus_gate`). `cargo xtask measure` runs the
@@ -86,7 +93,7 @@ local scratch and never required to build, test or pass a gate.
   anything outside `target/`, never a profile another cargo is building),
   below `VECTRE_DISK_HARD_GB` (8) it stops the run. Whatever the free
   space, when this repo's `target/` is larger than `VECTRE_TARGET_CAP_GB`
-  (40; `0` = no cap) it sweeps superseded `deps` units down to the cap.
+  (75; `0` = no cap) it sweeps superseded `deps` units down to the cap.
   If the target is still above the cap, the guard removes the `incremental`
   dirs of the idle profiles. If it is still above after that, the guard
   refuses before the step and shows a per-profile breakdown (TGT-1; before,
@@ -125,11 +132,12 @@ local scratch and never required to build, test or pass a gate.
   before/after runs).
 
 ## Layout
-- `crates/` — 18 workspace members, one responsibility each
+- `crates/` — 20 workspace members, one responsibility each
   (see the crate table in `docs/VectRE-Concept-v2.4.md`)
-- `xtask/` — housekeeping tools (`check`, `gates`, `size`, `split-verify`,
-  `compare-ghidra`, `compare-ida` — IDA as a witness against PDB/byte truth,
-  [docs/ida.md](docs/ida.md), `functions-audit`, …)
+- `xtask/` — housekeeping tools (`check`, `gates`, `measure`, `shots`,
+  `size`, `split-verify`, `outdated`, `fuzz`, `corpus`, `traps`, `c-diff`,
+  `q0-source`, `compare-ghidra`, `compare-ida` — IDA as a witness against
+  PDB/byte truth, [docs/ida.md](docs/ida.md), `functions-audit`)
 - `docs/` — architecture, MCP reference, stage journals
 - `corpus/` — MSVC-built test binaries + PDB truth for `corpus_gate`
 
