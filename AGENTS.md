@@ -144,7 +144,69 @@ local scratch and never required to build, test or pass a gate.
   path-dep, feedback into `VECTRE-FEEDBACK.md`, no edits from VectRE.
 - `../xshm` (через `prof-shm`) с 1.1 собирает C-ядро xipc из
   `../../VsProjects/xhook/ipc` — `XIPC_SOURCE_DIR` в `.cargo/config.toml`
-  (CMake + MSVC, сборка в OUT_DIR под target на D:). Не редактировать.
+  (CMake + MSVC, сборка в OUT_DIR под target). Не редактировать.
+
+### Using remu64 / rdex (synced at remu64 `002cf276`, FACTS 42)
+- **Only the versioned facade.** VectRE reads rdex through `rdex::facts` and
+  pins `FACTS_VERSION` (`vect-image/src/lib.rs`); the test
+  `vect-image/tests/rdex_facade_only.rs` refuses a path into the crate root. A symbol that is
+  missing from the facade is a request to remu64
+  (`docs/handoff/2026-09-23-remu64-requests.md`), not a deep import.
+- **Guest function calls go through the `*_outcome` methods only**
+  (`execute_function_with_return_outcome`, `execute_win32_function_with_outcome`,
+  `execute_win64_variadic_function_with_outcome`, …).
+  `FunctionCallOutcome::ReachedReturnAddress(v)` — the function returned;
+  `StoppedEarly { rip }` — a clean stop before the return address: its
+  registers and memory are diagnostics, **never a result or a fact**;
+  `require_return()` when the caller needs the value or an error. Every
+  `match` on an outcome keeps a `_` arm (the enum is `#[non_exhaustive]`).
+- **A bare engine run** (`Engine::emu_start*`) proves a return only by
+  `emu_start_with_reason(.., until, ..) == Ok(RunStop::Until)` — not by the
+  final RIP. `InstructionLimit`, `Timeout`, a hook's `Stopped` and any future
+  `RunStop` variant are early stops (oracle3, summary_oracle, `ret_dyn`).
+- **EMU-2 (one function on chosen inputs)** runs only through
+  `vect_image::emulate` (`run_image_with_limits`, `run_file_bytes_with_limits`)
+  for the CLI, the GUI and MCP alike. All four limits of FACTS 42's
+  `rdex::facts::Budget` (instructions, wall time, API calls, host bytes) go in
+  with `EmulateOptions::with_budget` **before** `EmulationEnvironment::new`;
+  `BudgetExhausted` arrives typed (`ProbeRefusal`, `EnvironmentCause`,
+  `ProbeEnding`) and every `BudgetResource` has its own reason. The guest gets
+  no host path, file provider or world. The other runs (oracle3,
+  summary_oracle, `ret_dyn`, `sample_probe`) keep their own instruction limits.
+- **Neighbour exports** (FACTS 41): `mapped_data_directory`,
+  `MAX_EXPORT_ENTRIES`, `MAX_EXPORT_NAME_LENGTH` from `rdex::facts`
+  (`vect-image/src/snapshot/neighbour_names.rs`); a name that is not UTF-8
+  keeps its module readable, the bounds on count and length stay.
+- **x86 exception frames** (FACTS 38+): `rdex::facts::crt_helpers` /
+  `CrtHelpers` for the SEH and C++ EH prolog/epilog helpers, and
+  `x86_cxx_frame` for a function's C++ EH data. VectRE writes no second
+  parser of `FuncInfo` or scope tables.
+- **Opening a dump searches nothing on this machine.** `DiskImageOptions::new()`
+  looks nowhere, and a `MinidumpLoader`'s readers (call stacks,
+  `crash_summary`, `data_map_of_dump_module`, `census_of_dump`) follow
+  `with_disk_images`. The choice is the user's, one dump at a time:
+  `vect_image::allow_module_files` — by its contents, and never from an agent's
+  tool. Never call `memory_with_disk_images` or
+  `module_image_from_disk`: they search whatever the choice was.
+- **A refused data access** leaves RIP on the instruction, and CALL, PUSHF
+  and LEAVE leave RSP alone when their stack access is refused.
+- **An executor** whose error `requires_discard()` is thrown away, not
+  reused. Errors are read typed (`downcast_ref::<…>()`), never by their text.
+- **Available, not used yet** (adopt with their own change, no adapters):
+  `snapshot.call_source`, `Engine::with_saved_cpu_context`, `RunStop`
+  beyond the oracles, `emu_start_checked_mxcsr`, `trace.write_to`,
+  `visit_states`, published saved states, `win64_scalar_registers`,
+  `read_return_struct_into`, `execute_win64_function_with_registers`,
+  `RichEntry::kind` / `RichHeader::linker` (the toolset by the Rich header).
+- **Deprecated upstream:** `ExecutionController::execute_guest` and
+  `execute_with_hooks` — the `*_outcome` forms instead (VectRE calls neither).
+- **One PDB identity rule:** `rdex::facts::PdbInfo::matches_pdb_identity`
+  (`vect_db::validate_pdb`); `vect-symbols` only reads the fields.
+- **Do not rely on yet:** performance against Unicorn; delivery of unmasked
+  SIMD exceptions, AVX-512; the x86 search for clang-cl `/INCREMENTAL`. The
+  VectRE requests that remu64 has not closed keep our workarounds:
+  `sample_probe.rs`, `SizeOfImage` in `appendix.rs`, `exception_directory_at`,
+  `NORETURN_IMPORTS`, `virtual_slot`.
 
 
 ## Build storage and private working data
@@ -211,6 +273,32 @@ How to split (plan §1):
   relative to it) and module paths that tests or `xtask` filter by
   (`app::cpu_cost`, `app::frame_cost`).
 
+## Paths written in a file
+A path read from a project, a dump or a signature pack was chosen by whoever
+made the file. Even `exists`, `metadata` or `canonicalize` on it can contact
+their server, and Windows then offers the user's NTLM credentials. Before any
+such call: `vect_perf::recorded_path` — `recorded_path` for a path,
+`recorded_path_in` for a sample the user asked to open, `asked_path` for a path
+an MCP agent named, `plain_file_name` for a name inside a known folder. It
+allows what is known to be a plain local path and reads every name on the way
+without following links: a plain path can lead to a server through one. In a UI
+frame use `is_plain_text`, which touches no disk.
+A file VectRE keeps or looks for beside one the user chose (`x.pdb`, `x.part`, a
+wait marker, a database's manifest and segments) goes through `open_own` /
+`read_own` / `is_own_file` / `is_own_dir`, or `create_new` for a new one: a link
+there is refused, a local one too. Watch such a folder with
+`vect_mcp::folder_watch`: plain `notify` follows a link that appears in it. rdex
+refuses a dump folder with a link, or with a subfolder it cannot list (`PE0280`).
+A path the user chose (dialog, command line, drag and drop) is opened anywhere.
+That is a property of the path, kept for this user on this machine
+(`vect_perf::chosen_paths`), never of the list or project it lies in. Show a
+recorded path with `shown_path` and `destination`, after VectRE's own words.
+Tests use a `\??\`-prefixed local path: Windows reads it as a local file and
+the rule refuses it, so an access shows without a network.
+The current folder may hold an attacker's DLL: every program starts with
+`vect_perf::own_libraries_only()`, and its `build.rs` calls
+`link_own_libraries_only()` (xtask `library_guard`).
+
 ## Hash tables (HASH-1)
 Samples are hostile. A map or set keyed by data from the image or the
 user — addresses, RVAs, constants, stack offsets, `Varnode`, names,
@@ -232,9 +320,9 @@ accounting (leaks / churn), `vectre --prof run.prof <cmd>` profiles a CLI
 run. New hot code: `let _prof = prof_core::profile_scope!("area::what");`
 at query / job granularity; contended locks — `prof_core::sync`. Details and
 overhead numbers: [docs/profiling.md](docs/profiling.md). How long a whole
-analysis took (per image and phase, `perf v=1 key=value` with the build):
-`<exe>/logs/perf.log` in the GUI, `vectre --perf <cmd>`, MCP `_meta["vectre/perf"]`
-and the `perf` tool — [docs/perf-log.md](docs/perf-log.md).
+analysis took (per image and phase): `<exe>/logs/perf.log` in the GUI, the
+same as `perf v=5 key=value` lines in `perf-machine.log` beside it,
+`vectre --perf <cmd>`, MCP `_meta["vectre/perf"]` and the `perf` tool — [docs/perf-log.md](docs/perf-log.md).
 
 ## Conventions
 Learned in this workspace — these came from real corrections, not guesses.
