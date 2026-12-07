@@ -14,11 +14,26 @@ egui-native GUI. AI-интеграция — через встроенный **M
 (`vect-image`, `vect-project` / redb, `vect-ui` / egui-native). Планы,
 которые остаются, вынесены в §7 отдельно от того, что уже собрано.
 
+> **Текущее состояние (2026-12-07).** Документ писался 2026-09-22; §1, §2,
+> §5, §6 и §9 сверены с кодом на эту дату, §3, §4, §7 и §8 — история того
+> времени. С тех пор: 20 крейтов (добавились `vect-cas` — кэш производного
+> анализа — и `vect-sig` — база сигнатур `.vsig`); три бинарника (`vect-ui`,
+> `vectre`, `vectre-mcp`); MCP в двух хостах — отдельный `vectre-mcp` и
+> GUI-хост `vectre-gui` — с одним кодом инструментов
+> ([mcp.md](mcp.md)); окно — `egui-host` (winit + `egui-wgpu`, DX12 → WARP),
+> не `eframe`; файл-наблюдатель перечитывает overlay проекта сам
+> (`Ctrl+R` — принудительно); rdex читается только через фасад
+> `rdex::facts` (FACTS 42, `../remu64` `002cf276`); выполнение одной
+> функции PE (EMU-2) — в CLI, GUI и MCP ([emulate.md](emulate.md)).
+> Очередь стадий и их состояние —
+> [plans/2026-09-27-sequence.md](superpowers/plans/2026-09-27-sequence.md).
+
 ---
 
 ## 1. Стек и границы
 
-- **Rust 2024**, edition 2024, rust-toolchain pinned на 1.98+.
+- **Rust 2024**, edition 2024, канал `stable` (`rust-toolchain.toml`),
+  MSRV 1.100 (`rust-version`, тот же пол, что у `remu64`).
 - **Целевые бинарники:** PE32 / PE32+ и Windows minidump (`.dmp`). ELF /
   Mach-O не читаются в этой версии — работа над бэкендами для них
   вынесена за MVP.
@@ -29,22 +44,25 @@ egui-native GUI. AI-интеграция — через встроенный **M
     которому дифференциально прикладывается наш лифтер и на который
     ложится финальная валидация выполнения при MBA / opaque / VM
     (Stage G).
-  - `rdex` (внутри `remu64`) — PE-сиды, парсер `.pdata`, минидамп-копия.
-    Мы берём его как read-only слой для оракула и дискавери.
+  - `rdex` (внутри `remu64`) — PE и минидамп, `.pdata`, папки дампа,
+    карта функций, C++ EH, выполнение функции. Только через версионный
+    фасад `rdex::facts` (`FACTS_VERSION`, тест
+    `vect-image/tests/rdex_facade_only.rs`).
   - `egui-custom-mods` (path-dep `../egui-custom-mods`) — реюзабельные
     egui-виджеты (`egui-vtable`, `egui-vtree`, `egui-tabs`, `egui-window`,
     `egui-modal`, `egui-listing`, `egui-theme-kit` / `Night Rider`). Их
     интегрируем «как есть», обратная связь идёт через
     `../egui-custom-mods/docs/VECTRE-FEEDBACK.md`.
 
-Никакой Java / Electron / Python в рантайме нет. GUI и MCP-сервер — два
-бинарника из одного workspace (`vectre` и `vectre-mcp`).
+Никакой Java / Electron / Python в рантайме нет. Три бинарника из одного
+workspace: GUI `vect-ui` (с MCP-хостом `vectre-gui` внутри), CLI `vectre` и
+отдельный MCP-сервер `vectre-mcp`.
 
 ---
 
 ## 2. Крейты воркспейса
 
-Семнадцать крейтов, у каждого одна ответственность и явные тестовые
+Двадцать крейтов, у каждого одна ответственность и явные тестовые
 ворота. Заголовок таблицы (роль / ключевые входы) отражает, что и во
 что превращает крейт.
 
@@ -62,14 +80,18 @@ egui-native GUI. AI-интеграция — через встроенный **M
 | `vect-types` | Общие `Confidence`, `Rel`, `Diagnostic` | unit |
 | `vect-db` | Salsa 2026 БД, tracked-запросы (`functions`, `signature`, `frame`, `call_graph`, `strings`, `abi_of`) | `corpus_gate`, `frame_gate`, `structure_gate`, `high_gate`, `oracle3_gate` |
 | `vect-project` | `.vectre` на redb: образы, function index, журнал rename / comment | unit |
+| `vect-cas` | Кэш производного анализа по содержимому: неизменяемые сегменты VSEG (CAS-1) | unit, `cache_gate`, `cache_versions` |
+| `vect-sig` | База сигнатур функций `.vsig`: импорт sigpack, индексы, чтение (SIG-0) | unit, `sigdb_gate` |
 | `vect-print` | Текстовые принтеры (общий вывод CLI и MCP) | unit |
 | `vect-cli` | `vectre` CLI-подкоманды | unit |
-| `vect-mcp` | MCP-сервер, read / write инструменты, менеджер задач | `mirror_test`, `tools_test` |
-| `vect-perf` | Отчёт о времени анализа (LOG-1): фазы, замер (стена, пауза, CPU потоков, пик памяти), строка человеку RU/EN и машинная `perf v=2` | unit |
+| `vect-mcp` | Инструменты MCP обоих хостов (`vectre-mcp`, GUI-хост), менеджер задач | `mirror_test`, `tools_test`, `docs_test` |
+| `vect-perf` | Отчёт о времени анализа (LOG-1): фазы, замер (стена, пауза, CPU потоков, пик памяти), строка человеку RU/EN и машинная `perf v=5`; каталог приложения, сторож памяти, правила записанных путей | unit |
 | `vect-theme` | Палитра `Night Rider` + шрифты (Noto + system CJK fallback) | unit |
-| `vect-ui` | egui-native shell: nav, listing, graph, hex, xrefs, project hub | `view_state_test`, ~285 unit |
+| `vect-ui` | egui-native shell: nav, listing, graph, hex, xrefs, project hub, MCP-хост, один экземпляр | unit, `app/tests`, `gui_mirror_test` |
 
-Плюс `xtask/` — служебное (`functions-audit`, `ghidra`-экспорт).
+Плюс `xtask/` — служебное: `check`, `gates`, `measure`, `shots`, `size`,
+`split-verify`, `outdated`, `fuzz`, `corpus`, `compare-ghidra`,
+`compare-ida`, `functions-audit` и др.
 
 ---
 
@@ -129,7 +151,8 @@ watcher'ом файла или `Ctrl+R` / кнопкой «Reload from disk»: �
 
 ## 5. GUI (`vect-ui`)
 
-Оболочка — egui-native (0.36.2, wgpu-backend через `eframe`), окно
+Оболочка — egui-native (egui 0.38 на общем хосте `egui-host`: winit +
+`egui-wgpu`, DX12, без GPU — WARP; не `eframe`), окно
 собрано из своих виджетов и модулей `egui-custom-mods`. Основные точки:
 
 - **Проектный хаб** — коллекция открытых `.vectre`, «project ↔ working
@@ -161,6 +184,11 @@ watcher'ом файла или `Ctrl+R` / кнопкой «Reload from disk»: �
 ---
 
 ## 6. MCP-сервер (`vect-mcp`)
+
+*Ниже — состояние 2026-09-22. Сейчас инструментов около семидесяти, хостов
+два (отдельный `vectre-mcp`: HTTP на `127.0.0.1:7391` или `--stdio`; GUI-хост
+`vectre-gui` на `127.0.0.1:7392`); полный список и правила —
+[mcp.md](mcp.md), его таблицу с кодом сверяет `docs_test`.*
 
 Отдельный бинарник `vectre-mcp`. Транспорты: STDIO по умолчанию, есть
 HTTP-стенд (`vect-mcp::http`). Ключевое:
@@ -244,8 +272,8 @@ HTTP-стенд (`vect-mcp::http`). Ключевое:
 - Крейты `vectcore` / `vect-object` / `vect-storage` / `vect-gui` **не
   существуют** и не планируются. Функциональность разложена по
   `vect-image` / `vect-project` / `vect-ui` (см. §2).
-- GUI **не** на Dear ImGui-rs / wgpu 30. Это egui 0.36 + `eframe` +
-  `wgpu-glow` бэкенд, с виджетами из `egui-custom-mods`.
+- GUI **не** на Dear ImGui-rs / wgpu 30. Это egui 0.38 на `egui-host`
+  (winit + `egui-wgpu`, DX12), с виджетами из `egui-custom-mods`.
 - Storage-слой **не** sled и не абстрактный трейт. Это `redb` напрямую
   через `vect-project`; миграция «редь-фьолл-икс» не рассматривается.
 - CoW-снимки памяти под VMP-девиртуализацию — не реализованы. Они
