@@ -542,6 +542,11 @@ fn x64_a_local_in_a_call_window_below_a_signed_index_is_refused() {
         a.sub(rsp, 0x38)?;
         a.mov(dword_ptr(rsp + 0x20), 1)?;
         a.mov(dword_ptr(rsp + 0x24), 2)?;
+        // Every register position is written: Win64 positions are fixed (F1).
+        a.xor(ecx, ecx)?;
+        a.xor(edx, edx)?;
+        a.xor(r8d, r8d)?;
+        a.xor(r9d, r9d)?;
         a.call(0x40_2000)?;
         a.movsxd(rcx, ebx)?;
         a.mov(eax, dword_ptr(rsp + rcx * 4 + 0x28))?;

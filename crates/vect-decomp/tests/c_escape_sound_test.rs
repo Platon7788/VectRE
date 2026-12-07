@@ -267,6 +267,9 @@ fn x64_va_start_of_the_home_area_is_refused() {
         a.mov(qword_ptr(rsp + 32), r9)?;
         a.sub(rsp, 40)?;
         a.lea(rdx, qword_ptr(rsp + 56))?;
+        // The first position is written too: an untouched `rcx` before a
+        // placed `rdx` is a marked hole now, not a shift (F1).
+        a.xor(ecx, ecx)?;
         a.call(0x1_4000_2000)?;
         a.add(rsp, 40)?;
         a.ret()

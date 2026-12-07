@@ -26,6 +26,7 @@ fn x64_a_home_slot_read_only_after_the_escape_is_no_named_parameter() {
         a.mov(qword_ptr(rsp + 32), r9)?;
         a.sub(rsp, 40)?;
         a.lea(rdx, qword_ptr(rsp + 56))?;
+        a.xor(ecx, ecx)?; // the first position is written (F1)
         a.call(0x1_4000_2000)?;
         a.mov(eax, dword_ptr(rsp + 56))?;
         a.add(rsp, 40)?;
@@ -45,6 +46,7 @@ fn x64_a_home_slot_read_before_the_escape_is_a_named_parameter() {
         a.sub(rsp, 40)?;
         a.mov(r8d, dword_ptr(rsp + 56))?;
         a.lea(rdx, qword_ptr(rsp + 56))?;
+        a.xor(ecx, ecx)?; // the first position is written (F1)
         a.call(0x1_4000_2000)?;
         a.mov(eax, dword_ptr(rsp + 56))?;
         a.add(rsp, 40)?;
@@ -60,6 +62,7 @@ fn x64_va_start_after_four_named_parameters_is_refused() {
     let body = |a: &mut CodeAssembler| {
         a.sub(rsp, 40)?;
         a.lea(rdx, qword_ptr(rsp + 80))?;
+        a.xor(ecx, ecx)?; // the first position is written (F1)
         a.call(0x1_4000_2000)?;
         a.add(rsp, 40)?;
         a.ret()
@@ -131,6 +134,7 @@ fn x64_a_read_after_a_join_around_the_escape_is_no_named_parameter() {
         a.test(ecx, ecx)?;
         a.je(skip)?;
         a.lea(rdx, qword_ptr(rsp + 56))?;
+        a.xor(ecx, ecx)?; // the first position is written (F1)
         a.call(0x1_4000_2000)?;
         a.set_label(&mut skip)?;
         a.mov(eax, dword_ptr(rsp + 56))?;
@@ -156,6 +160,7 @@ fn x64_a_loop_header_read_again_after_the_escape_is_no_named_parameter() {
         a.test(eax, eax)?;
         a.je(done)?;
         a.lea(rdx, qword_ptr(rsp + 56))?;
+        a.xor(ecx, ecx)?; // the first position is written (F1)
         a.call(0x1_4000_2000)?;
         a.jmp(top)?;
         a.set_label(&mut done)?;
@@ -375,6 +380,7 @@ fn x64_a_home_slot_of_a_non_variadic_function_is_not_refused() {
     let c = printed(64, Some(&prototype(64, 1, false)), |a| {
         a.sub(rsp, 40)?;
         a.lea(rdx, qword_ptr(rsp + 64))?;
+        a.xor(ecx, ecx)?; // the first position is written (F1)
         a.call(0x1_4000_2000)?;
         a.add(rsp, 40)?;
         a.ret()

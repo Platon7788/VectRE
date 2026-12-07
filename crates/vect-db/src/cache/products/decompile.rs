@@ -328,7 +328,9 @@ impl Product for Decompile {
     /// 134 — B6: model immediate packed signed shifts instead of opaque PSRA.
     /// 135 — B5: print an exact legacy scalar SSE square root with runtime rounding.
     /// 136 — B3: forward PE32 stack double bits to verified CRT targets.
-    const VERSION: u32 = 136;
+    /// 137 — F1: a Win64 argument never moves to an earlier position; an
+    /// unwritten earlier position is the caller's own register or a marked hole.
+    const VERSION: u32 = 137;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

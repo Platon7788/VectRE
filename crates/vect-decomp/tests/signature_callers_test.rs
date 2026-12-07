@@ -184,6 +184,101 @@ fn assert_unknown_first_arg(
     high
 }
 
+/// The last call of a Win64 caller and its High arguments.
+fn last_call_args(ssa: &SsaFunc) -> (u64, vect_decomp::Partial<vect_decomp::high::HighFunc>) {
+    let abi = Abi::for_bits(64);
+    let at = ssa
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .filter(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
+        .map(|o| o.addr)
+        .max()
+        .unwrap();
+    let frame = analyze_frame(ssa, &abi, budget()).value;
+    let sig = infer_signature(ssa, &frame, &abi, &[], &[], budget()).value;
+    (at, vect_decomp::build_high(ssa, &frame, &abi, &sig, &[], budget()))
+}
+
+/// `5`, as written (`mov edx, 5` zero-extends into `rdx`).
+fn is_five(high: &vect_decomp::high::HighFunc, e: &ExprKind) -> bool {
+    match e {
+        ExprKind::Const { value: 5, .. } => true,
+        ExprKind::Op { code: OpCode::IntZExt, args, .. } => {
+            matches!(high.expr(args[0]), ExprKind::Const { value: 5, .. })
+        }
+        _ => false,
+    }
+}
+
+fn call_args(high: &vect_decomp::high::HighFunc, at: u64) -> Vec<&ExprKind> {
+    high.blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .find_map(|s| match s {
+            Stmt::Call { args, addr, .. } if *addr == at => Some(args),
+            _ => None,
+        })
+        .expect("the call under test")
+        .iter()
+        .map(|&a| high.expr(a))
+        .collect()
+}
+
+/// F1: `rcx` is the entry value on one path and `h()`'s leftover on the
+/// other; `rdx` is written. An undeclared callee gets `5` in the second
+/// position, never in the first: the first is a hole and the call is marked.
+#[test]
+fn a_win64_join_of_entry_and_leftover_rcx_does_not_move_rdx_first() {
+    let ssa = build(64, |a| {
+        let mut join = a.create_label();
+        a.sub(rsp, 0x28)?;
+        a.test(eax, eax)?;
+        a.je(join)?;
+        a.call(ORIGIN + 0x1000)?;
+        a.set_label(&mut join)?;
+        a.mov(edx, 5)?;
+        a.call(qword_ptr(rbx))?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    });
+    let (at, high) = last_call_args(&ssa);
+    let args = call_args(&high.value, at);
+    assert_eq!(args.len(), 2, "rdx stays the second argument: {args:?}");
+    assert!(!is_five(&high.value, args[0]), "{args:?}");
+    assert!(is_five(&high.value, args[1]), "{args:?}");
+    assert!(
+        high.diagnostics
+            .iter()
+            .any(|d| d.addr == at && d.kind == vect_decomp::DiagnosticKind::UndefinedRead),
+        "the unknown first position is marked: {:?}",
+        high.diagnostics
+    );
+}
+
+/// The same with `rcx` untouched on every path: the caller's own first
+/// parameter goes on in the first position, `5` in the second.
+#[test]
+fn a_win64_untouched_rcx_keeps_its_position_before_rdx() {
+    let ssa = build(64, |a| {
+        a.sub(rsp, 0x28)?;
+        a.mov(rax, qword_ptr(rcx))?;
+        a.mov(edx, 5)?;
+        a.call(qword_ptr(rax + 8))?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    });
+    let (at, high) = last_call_args(&ssa);
+    let args = call_args(&high.value, at);
+    assert_eq!(args.len(), 2, "{args:?}");
+    let first = match args[0] {
+        ExprKind::Var(v) => high.value.vars[v.index()].name.as_str(),
+        other => panic!("the first argument is the caller's rcx: {other:?}"),
+    };
+    assert_eq!(first, "a0", "{args:?}");
+    assert!(is_five(&high.value, args[1]), "{args:?}");
+}
+
 /// A caller computing `r8` for its own test and calling with it still there.
 fn leftover_r8_site(abi: &Abi) -> CallerSite {
     let caller = build(64, |a| {

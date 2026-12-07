@@ -36,14 +36,29 @@ pub(super) fn arg_places(
         return Vec::new();
     };
     if abi.bits == 64 {
-        // Only a proved discarded merge before a later observed position
-        // is a new hole. An undeclared callee has no promised arity: do not
-        // turn all other unobserved slots into undefined reads.
-        let mut holes = (0..abi.int_args.len()).filter(|&i| gaps & (1u8 << i) != 0).peekable();
+        // Win64 positions are fixed: the value in `rdx` is the second
+        // argument whatever `rcx` holds. Every earlier position the caller
+        // did not observably write stays in place: the register untouched
+        // on every path is read as itself (the caller's own parameter
+        // passed on, else an undefined read), anything else — an entry
+        // value joined with a call's leftover, a proved discarded merge —
+        // is a hole. An undeclared callee has no promised arity, so nothing
+        // is added after the last placed position.
+        let reg_untouched = |i: usize| {
+            abi.int_args.get(i).copied().filter(|&r| {
+                sites.call_op(op.addr).is_some_and(|(bi, oi)| {
+                    gaps & (1u8 << i) == 0
+                        && reaching_in(sites, ssa, ssa.blocks[bi].id, oi, r)
+                            .iter()
+                            .all(|v| ssa.values[v.index()].origin == Origin::Entry)
+                })
+            })
+        };
         let mut places = Vec::new();
         for &(i, kind) in &site.placed {
-            while holes.next_if(|&hole| hole < i).is_some() {
-                places.push(ArgPlace::Unknown(None));
+            while places.len() < i {
+                let hole = places.len();
+                places.push(reg_untouched(hole).map_or(ArgPlace::Unknown(None), ArgPlace::Reg));
             }
             places.push(place_from_placed(frame, abi, sites, op.addr, i, kind));
         }

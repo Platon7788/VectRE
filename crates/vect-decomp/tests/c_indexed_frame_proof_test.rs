@@ -318,6 +318,10 @@ fn x64_a_call_of_thirteen_arguments_takes_its_last_too() {
         a.movsxd(rcx, ecx)?;
         a.mov(eax, dword_ptr(rsp + rcx * 4 + 0x70))?;
         a.mov(ecx, eax)?;
+        // Every register position is written: Win64 positions are fixed (F1).
+        a.xor(edx, edx)?;
+        a.xor(r8d, r8d)?;
+        a.xor(r9d, r9d)?;
         a.call(0x40_2000)?;
         a.add(rsp, 0x78)?;
         a.ret()
@@ -370,6 +374,11 @@ fn x64_an_indexed_address_kept_in_a_variable_meets_its_object() {
         a.sub(rsp, 0x38)?;
         a.mov(dword_ptr(rsp + 0x20), 1)?;
         a.mov(dword_ptr(rsp + 0x24), 2)?;
+        // Every register position is written: Win64 positions are fixed (F1).
+        a.xor(ecx, ecx)?;
+        a.xor(edx, edx)?;
+        a.xor(r8d, r8d)?;
+        a.xor(r9d, r9d)?;
         a.call(0x40_2000)?;
         a.movsxd(rcx, ebx)?;
         a.lea(rax, qword_ptr(rsp + rcx * 4 + 0x28))?;
@@ -537,6 +546,11 @@ fn a_loop_pointer_into_a_local_meets_its_object() {
     refuses(64, |a| {
         a.sub(rsp, 0x48)?;
         a.mov(dword_ptr(rsp + 0x20), 1)?;
+        // Every register position is written: Win64 positions are fixed (F1).
+        a.xor(ecx, ecx)?;
+        a.xor(edx, edx)?;
+        a.xor(r8d, r8d)?;
+        a.xor(r9d, r9d)?;
         a.call(0x40_2000)?;
         a.mov(rsi, rbx)?;
         a.lea(rdi, qword_ptr(rsp + 0x28))?;

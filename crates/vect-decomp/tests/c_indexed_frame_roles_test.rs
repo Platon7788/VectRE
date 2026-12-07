@@ -396,6 +396,11 @@ fn x64_an_argument_slot_above_the_base_makes_the_object_doubtful() {
         a.mov(ecx, ecx)?;
         a.mov(eax, dword_ptr(rsp + rcx * 4 + 0x1C))?;
         a.mov(dword_ptr(rsp + 0x20), eax)?;
+        // Every register position is written: Win64 positions are fixed (F1).
+        a.xor(ecx, ecx)?;
+        a.xor(edx, edx)?;
+        a.xor(r8d, r8d)?;
+        a.xor(r9d, r9d)?;
         a.call(0x40_2000)?;
         a.add(rsp, 0x48)?;
         a.ret()
