@@ -75,7 +75,11 @@ pub enum Outcome {
 
 /// Run against an already parsed PE. Nothing reopens its original path.
 /// Callers with an analysis-side code overlay must refuse it or supply an
-/// owned image with those edits already applied.
+/// owned image with those edits already applied. Today no caller has one:
+/// the GUI host lists no `patch` tool (`vect_mcp::NOT_IN_GUI`), the
+/// headless MCP host that patches lists no emulation, the standalone
+/// emulation connection and `vectre emulate` open the file alone
+/// (`gui_backend_test::a_census_is_a_bulk_job_and_patches_are_not_listed`).
 pub fn run_image(
     image: &Image,
     request: Request,

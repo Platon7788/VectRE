@@ -294,6 +294,13 @@ async fn a_census_is_a_bulk_job_and_patches_are_not_listed() {
     let headless = common::start().await;
     let all = headless.client.list_all_tools().await.unwrap();
     assert_eq!(names.len() + vect_mcp::NOT_IN_GUI.len(), all.len() + vect_mcp::GUI_ONLY.len());
+    // EMU-2 runs the file's bytes (`vect_image::emulate::run_image`): no host
+    // offers both a patch and an emulation, so no patched state is ever run
+    // as the file. The GUI emulates and cannot patch; the headless host
+    // patches and cannot emulate.
+    let headless: Vec<&str> = all.iter().map(|t| t.name.as_ref()).collect();
+    assert!(names.contains(&"emulate_request") && !names.contains(&"patch"));
+    assert!(headless.contains(&"patch") && !headless.contains(&"emulate_request"));
 }
 
 /// Проект принадлежит GUI (спек MG §6.2): открыть и сохранить можно только
