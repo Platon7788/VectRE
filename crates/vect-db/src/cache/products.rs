@@ -102,7 +102,9 @@ macro_rules! plain {
 
 // F24: версия 2 — поздние затравки `hole_prologue` ([`HoleFunctions`]).
 // F30c: 3 — затравки `crt_helper` (тела помощников CRT rdex, `crt_query`).
-plain!(Functions, 0, "functions", "funcs", 3, Later, true, Vec<u64>);
+// F3: 4 — discovery walks the certified CFG; x64 tables are now certified
+// in functions with calls, and a taken address or untargeted jump refuses.
+plain!(Functions, 0, "functions", "funcs", 4, Later, true, Vec<u64>);
 // F30: голая проверка `/GS` больше не обработчик (rdex `frame_facts`) —
 // `noreturn` выводится и у таких функций, и CFG/сводки за ним меняются;
 // лифтер поднимает `clc`/`stc`/`cmc`.
@@ -120,7 +122,8 @@ plain!(Functions, 0, "functions", "funcs", 3, Later, true, Vec<u64>);
 // (проваливанием, условным переходом), — метка, не хвост: CFG получает дугу.
 // neighbours: 9 — a call or tail jump into a neighbour module's export that
 // never returns (`outside_noreturn`) ends its path.
-plain!(NoReturn, 2, "noreturn_functions", "noret", 9, Later, true, Vec<u64>);
+// F3: 10 (see `CfgOf` 12).
+plain!(NoReturn, 2, "noreturn_functions", "noret", 10, Later, true, Vec<u64>);
 // Задача purge-infer: 4 — `StackEffect` вместо `Option<u32>`: функция,
 // пишущая SP из памяти (`__EH_prolog3`), — не «ret 0», а `Reshapes`.
 // guard-between: 5 (см. `CfgOf`).
@@ -132,7 +135,8 @@ plain!(NoReturn, 2, "noreturn_functions", "noret", 9, Later, true, Vec<u64>);
 // neighbours: 12 — хвост в экспорт соседнего модуля снимает объявленное его
 // именем (N3).
 // S1: certified frame helpers are not ABI purges; modeled callers prove returns.
-plain!(StackPurge, 3, "stack_purge", "purge", 13, Now, false, vect_analysis::StackEffect);
+// F3: 14 (see `CfgOf` 12).
+plain!(StackPurge, 3, "stack_purge", "purge", 14, Now, false, vect_analysis::StackEffect);
 // CS-1: версия 2 — поле `summary` (локальная сводка); CS-2: 3 — зависимости
 // регистров и транзитивные входы сводки (`deps`, `passes`); F30: 4.
 // F30c: Local 5, Calls 3, Sig 3 — сдвиг x86-пробы alloca в Low, кадр видит
@@ -273,7 +277,8 @@ plain!(StackPurge, 3, "stack_purge", "purge", 13, Now, false, vect_analysis::Sta
 // B1(b): a complete register-carried IAT pointer supplies import return facts.
 // B4.1: only observed bytes of wide arithmetic contribute local inputs.
 // B6: signature payload carries x86 reservation and exact return-status facts.
-plain!(Local, 5, "local_facts", "local", 71, Now, false, LocalFacts);
+// F3: Local 72, Calls 57, Sig 79 (see `CfgOf` 12).
+plain!(Local, 5, "local_facts", "local", 72, Now, false, LocalFacts);
 // saved-not-args: Calls 17, Sig 20 — слот `Saved` (входное значение
 // сохраняемого регистра) не исходящий аргумент точки вызова, даже если его
 // не сняли (функция кончается невозвратным вызовом).
@@ -376,7 +381,7 @@ plain!(Local, 5, "local_facts", "local", 71, Now, false, LocalFacts);
 // B1(a): a join of call clobbers does not place a register argument.
 // B1(b): x64 import declarations also govern a register-carried call's XMM0 demand.
 // B4.1: the callee byte-demand proof changes which register inputs it reads.
-plain!(Calls, 6, "call_facts", "calls", 56, Now, false, CallFacts);
+plain!(Calls, 6, "call_facts", "calls", 57, Now, false, CallFacts);
 // exit-shapes: Sig 39 — не сильное своё целое: половина `mul`/`div`, чью
 // другую половину (`edx`) читают, значение инструкции, пишущей и в память
 // (`xchg`/`xadd`/`cmpxchg [m]`); `x ± c` теряет силу, только если флаги
@@ -563,7 +568,7 @@ plain!(Calls, 6, "call_facts", "calls", 56, Now, false, CallFacts);
 // B1(b): a verified register-carried import can supply the exit declaration.
 // B4.1: unused upper register bytes are not evidence of an input parameter.
 // B6: private x86 stack loans do not turn saved ECX into a formal argument.
-plain!(Sig, 7, "signature", "sig", 78, Later, false, Partial<Signature>);
+plain!(Sig, 7, "signature", "sig", 79, Later, false, Partial<Signature>);
 // STR-2: версия 2 — письменности вне прежней таблицы. F30c: 3 и у трёх
 // ниже — корпус ворот версий вырос (`frames-*`): дайджест по корпусу другой
 // при прежнем ответе на прежних образцах.
@@ -572,8 +577,9 @@ plain!(Strings, 9, "all_strings", "strings", 3, Later, true, Vec<FoundString>);
 // tail-stops: Fingerprints 4, RefStrings 3 — CFG без тела цели хвоста (см.
 // `NoReturn`).
 // tail-labels: Fingerprints 5, RefStrings 4 (см. `NoReturn`).
-plain!(Fingerprints, 10, "fingerprints", "fprints", 5, Later, true, Vec<FunctionFingerprint>);
-plain!(RefStrings, 11, "referenced_strings", "refstr", 4, Later, true, Vec<FoundString>);
+// F3: Fingerprints 6, RefStrings 5 (see `CfgOf` 12).
+plain!(Fingerprints, 10, "fingerprints", "fprints", 6, Later, true, Vec<FunctionFingerprint>);
+plain!(RefStrings, 11, "referenced_strings", "refstr", 5, Later, true, Vec<FoundString>);
 // CAS-1b: что открытие больше не считает само — карта функций rdex (имена),
 // штамп индекса функций и отказы читателей семян стоят секунды rdex на
 // большом образе (R39), а переоткрытие с кэшем их не ждёт.
@@ -590,7 +596,8 @@ plain!(SeedNotes, 14, "seed_diagnostics", "seednote", 3, Later, true, Vec<String
 // F24: функции, найденные только с затравок `hole_prologue` (подмножество
 // `functions`; провенанс без пересчёта обхода на тёплом открытии). F30c: 2 —
 // затравки `crt_helper` раньше поздних.
-plain!(HoleFunctions, 15, "hole_functions", "holes", 2, Later, true, Vec<u64>);
+// F3: 3 (see `Functions` 4).
+plain!(HoleFunctions, 15, "hole_functions", "holes", 3, Later, true, Vec<u64>);
 // F30c: факты помощников CRT rdex (`crt_query`) — сдвиги x86-проб alloca,
 // невозврат отчёта /GS, затравки; без продукта подъём x86-функции на
 // тёплом открытии строил бы карту функций rdex (как `rdex_names`).
@@ -615,7 +622,9 @@ impl Product for CfgOf {
     // neighbours: 9 (см. `NoReturn`).
     // 10: complete immutable x86 remap tables, persisted with the CFG.
     // 11: complete immutable MSVC x64 RVA tables, including byte remaps.
-    const VERSION: u32 = 11;
+    // F3: 12 — one certificate rule for x86 and x64: a call does not decide,
+    // an untargeted direct jump or an address taken inside the guard refuses.
+    const VERSION: u32 = 12;
     const CHECK: Check = Check::Now;
     type Value = Cfg;
     fn encode(v: &Cfg) -> Option<Vec<u8>> {
@@ -646,7 +655,8 @@ impl Product for CallPurges {
     // neighbours: 11 — снятие вызова экспорта соседнего модуля по его имени,
     // если точка вызова ему не противоречит (N3).
     // S1: observed frame effects are applied in Low, not as ABI purges.
-    const VERSION: u32 = 12;
+    // F3: 13 (see `CfgOf` 12).
+    const VERSION: u32 = 13;
     const CHECK: Check = Check::Now;
     type Value = ImageHashMap<u64, u32>;
     fn encode(v: &Self::Value) -> Option<Vec<u8>> {

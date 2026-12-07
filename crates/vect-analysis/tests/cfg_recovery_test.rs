@@ -849,3 +849,50 @@ fn guarded_compressed_jump_needs_its_code_and_both_tables_to_be_read_only() {
         );
     }
 }
+
+/// F3: a call in a case body does not decide the certificate, on x86 as on
+/// x64 (`x64_rva_table_test`): the CFG of every function already rests on a
+/// call returning to its next instruction or not at all.
+#[test]
+fn a_call_in_a_case_body_keeps_the_compressed_certificate() {
+    let mut f = CompressedSwitch::new(&[1, 0, 1]);
+    let start = (f.case0 - f.image.base) as usize;
+    // `mov eax, 10; ret` becomes `call eax; nop; nop; nop; ret`.
+    f.image.bytes[start..start + 6].copy_from_slice(&[0xff, 0xd0, 0x90, 0x90, 0x90, 0xc3]);
+    let cfg = f.recover(f.table);
+    assert_eq!(f.targets(&cfg), [f.case0, f.case1]);
+    assert!(cfg.indirect_targets_complete(f.jump));
+}
+
+/// F3: a direct jump with no known target (here to address 0) may land
+/// after the comparison: no certificate, the hints stay.
+#[test]
+fn an_untargeted_jump_keeps_the_compressed_hints() {
+    let mut f = CompressedSwitch::new(&[1, 0, 1]);
+    let start = (f.case0 - f.image.base) as usize;
+    let displacement = -((f.case0 + 5) as i64);
+    f.image.bytes[start] = 0xe9;
+    f.image.bytes[start + 1..start + 5].copy_from_slice(&(displacement as i32).to_le_bytes());
+    let dis = Disassembler::new(32).unwrap();
+    let jump = dis.decode_insn(&f.image.bytes[start..start + 5], f.case0);
+    assert_eq!((jump.flow, jump.target), (Flow::Jump, None));
+    let cfg = f.recover(f.table);
+    assert!(!cfg.indirect_targets_complete(f.jump));
+    assert_eq!(f.targets(&cfg), [f.case0, f.unselected, f.case1]);
+}
+
+/// F3: code that takes an address inside the guarded sequence as a value
+/// can enter it later (a function pointer, a pushed continuation): no
+/// certificate.
+#[test]
+fn an_address_taken_inside_the_guard_keeps_the_compressed_hints() {
+    let mut f = CompressedSwitch::new(&[1, 0, 1]);
+    let start = (f.case0 - f.image.base) as usize;
+    let inside = f.image.base + 3;
+    f.image.bytes[start + 1..start + 5].copy_from_slice(&le32(inside));
+    let dis = Disassembler::new(32).unwrap();
+    let mov = dis.decode_insn(&f.image.bytes[start..start + 5], f.case0);
+    assert_eq!(mov.value_ref, Some(inside));
+    let cfg = f.recover(f.table);
+    assert!(!cfg.indirect_targets_complete(f.jump));
+}

@@ -30,7 +30,6 @@ pub(super) struct ExactTable {
     jump: u64,
     end: u64,
     default: u64,
-    rva: bool,
 }
 
 pub(super) fn recognize(
@@ -159,7 +158,6 @@ impl Candidate {
             jump: self.jump,
             end,
             default,
-            rva: self.base.is_some(),
         })
     }
 
@@ -192,15 +190,11 @@ pub(super) fn certify<'a>(
     {
         return cfg;
     }
-    // CFG recovery follows branches, not callees. A call (even to a known
-    // local address) is no proof of an ordinary return only. Keep the old
-    // x86 scope unchanged and certify RVA tables only in leaf CFGs.
-    if proofs.iter().any(|p| p.rva)
-        && insns.values().any(|i| {
-            matches!(i.flow, Flow::Call | Flow::IndirectCall)
-                || (matches!(i.flow, Flow::Jump | Flow::CondJump) && i.target.is_none())
-        })
-    {
+    // One rule for x86 and x64 (F3). A call does not decide: every
+    // fall-through edge of this CFG already rests on a call returning to its
+    // next instruction or not at all, and a call's own target is a transfer
+    // below. A direct jump with no known target can land anywhere: refuse.
+    if insns.values().any(|i| matches!(i.flow, Flow::Jump | Flow::CondJump) && i.target.is_none()) {
         return cfg;
     }
     let starts: ImageHashMap<_, _> = cfg.blocks().map(|(id, b)| (b.start, id)).collect();
@@ -211,11 +205,16 @@ pub(super) fn certify<'a>(
         }
     }
     // Include raw direct transfers even if a target lies inside another
-    // decoded instruction and could not become a CFG leader.
+    // decoded instruction and could not become a CFG leader. An address
+    // taken as a value (`push offset`, `mov reg, imm`, `lea`) can be entered
+    // later through a pointer: it counts as a transfer too.
     let mut transfers: Vec<_> = insns
         .values()
-        .filter_map(|i| {
-            matches!(i.flow, Flow::Jump | Flow::CondJump | Flow::Call).then_some(i.target).flatten()
+        .flat_map(|i| {
+            let direct = matches!(i.flow, Flow::Jump | Flow::CondJump | Flow::Call)
+                .then_some(i.target)
+                .flatten();
+            direct.into_iter().chain(i.value_ref)
         })
         .chain(proofs.iter().flat_map(|p| p.targets.iter().copied()))
         .collect();

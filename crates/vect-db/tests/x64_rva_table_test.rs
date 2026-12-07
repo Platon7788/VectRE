@@ -200,7 +200,7 @@ fn x64_certifier_refuses_incomplete_storage_or_control_flow() {
 }
 
 #[test]
-fn x64_certifier_keeps_hints_with_an_unknown_indirect_call() {
+fn x64_certifier_keeps_the_certificate_with_an_unknown_indirect_call() {
     let (db, img) = vect_db::open(&fixture("O2")).unwrap();
     let image = img.parsed(&db);
     let base = image.base();
@@ -220,16 +220,18 @@ fn x64_certifier_keeps_hints_with_an_unknown_indirect_call() {
     let dispatch = flow.block_at(base + 0x1049).expect("the guarded jump is still decoded");
     let case = flow.block_at(base + 0x104b).expect("the patched case is still decoded");
     assert_eq!(flow.block(case).start, base + 0x104b);
-    assert!(flow.block(dispatch).succs.contains(&case), "the patched case must remain a hint");
+    assert!(flow.block(dispatch).succs.contains(&case), "the patched case is still a case");
     assert_eq!(dis.decode_at(&patch, base + 0x104b).flow, Flow::IndirectCall);
+    // F3: one rule with x86. The whole CFG rests on a call returning to its
+    // next instruction or not at all; a call adds no entry into the guard.
     assert!(
-        !flow.indirect_targets_complete(base + 0x1049),
-        "an unproved call can enter the guarded body"
+        flow.indirect_targets_complete(base + 0x1049),
+        "a call in a case body does not decide the certificate"
     );
 }
 
 #[test]
-fn x64_certifier_refuses_a_direct_call_to_an_untraversed_local_helper() {
+fn x64_certifier_keeps_the_certificate_with_a_call_to_an_untraversed_local_helper() {
     let (db, img) = open(&fixture("O2")).unwrap();
     let image = img.parsed(&db);
     let base = image.base();
@@ -265,8 +267,27 @@ fn x64_certifier_refuses_a_direct_call_to_an_untraversed_local_helper() {
     assert!(flow.block(dispatch).succs.contains(&case_block));
     assert!(flow.block_at(helper).is_none(), "native recovery did not traverse the local call");
     assert!(
+        flow.indirect_targets_complete(base + 0x1049),
+        "a call outside the guard does not decide the certificate"
+    );
+
+    // A call whose target lies inside the guarded sequence is an entry.
+    let rel = i32::try_from(i64::try_from(base + 0x1049).unwrap() - i64::try_from(case + 5).unwrap())
+        .unwrap();
+    bytes[1..5].copy_from_slice(&rel.to_le_bytes());
+    assert_eq!(dis.decode_at(&bytes, case).target, Some(base + 0x1049));
+    let view = Control {
+        image,
+        patch: Some((case, &bytes)),
+        unreadable: None,
+        writable: None,
+        module: true,
+        foreign_byte: None,
+    };
+    let flow = recover_cfg(&view, &dis, base + 0x1030, Some(end));
+    assert!(
         !flow.indirect_targets_complete(base + 0x1049),
-        "the leaf-only certificate cannot include an untraversed helper"
+        "a call into the guarded sequence enters it"
     );
 }
 

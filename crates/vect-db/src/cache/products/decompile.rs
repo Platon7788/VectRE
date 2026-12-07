@@ -330,7 +330,8 @@ impl Product for Decompile {
     /// 136 — B3: forward PE32 stack double bits to verified CRT targets.
     /// 137 — F1: a Win64 argument never moves to an earlier position; an
     /// unwritten earlier position is the caller's own register or a marked hole.
-    const VERSION: u32 = 137;
+    /// 138 — F3: one jump table certificate rule for x86 and x64 (`CfgOf` 12).
+    const VERSION: u32 = 138;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;
