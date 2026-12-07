@@ -5,8 +5,11 @@ use std::time::Instant;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, Register};
 use vect_analysis::SsaBuildError;
+use vect_db::PageSource;
 use vect_db::queries::{Function, cfg, functions, vir_low, vir_ssa};
-use vect_decomp::{DiagnosticKind, HighFunc, Partial, Region, Structured};
+use vect_decomp::{
+    Budget, DiagnosticKind, HighFunc, Partial, Profile, Region, Structured, build_structure,
+};
 use vect_image::Image;
 use vect_ir::Cfg;
 use vect_perf::{CpuSource, PhaseMeter, governor};
@@ -274,7 +277,49 @@ fn case(shape: Topology, n: u32) {
     );
 }
 
+fn structure_guard_witness() {
+    const N: u32 = 8;
+    let shape = Topology::ConditionalChain;
+    let name = "structure-only budget witness";
+    let file = shape.build(N);
+    let (db, img) = vect_db::open(&file).expect("owned H1 witness opens");
+    let image = img.parsed(&db);
+    let entry = image.entry_point().expect("witness entry");
+    assert!(functions(&db, img).contains(&entry));
+    let f = Function::new(&db, entry);
+    let graph = stage(name, "cfg", || cfg(&db, img, f));
+    let native = witness(image, graph, entry, shape, N as usize);
+    assert!(native.blocks > 1, "a single block would not exercise the witness");
+    let ssa = stage(name, "ssa", || vir_ssa(&db, img, f)).as_ref().expect("complete SSA");
+    let high = stage(name, "high", || vect_db::high(&db, img, f));
+    assert!(high.done && high.diagnostics.is_empty(), "{name}: {:?}", high.diagnostics);
+    let stock = stage(name, "default structure", || vect_db::structure(&db, img, f));
+    assert_eq!(structure_status(name, high, stock), "complete");
+    vect_decomp::stmt_coverage(&high.value, &stock.value).expect("stock statement coverage");
+    // Use the same input and kernel as the production query. Only lower the
+    // test call's region-operation budget, so no upstream cap can hide it.
+    let pages = PageSource::new(&db, img);
+    let limit = Budget { ops: 1, ..Budget::deterministic(Profile::Default) };
+    let limited = stage(name, "limited structure", || {
+        build_structure(&high.value, Some(ssa), Some(&pages), limit)
+    });
+    assert_eq!(structure_status(name, high, &limited), "partial:structure-budget");
+    let [diag] = limited.diagnostics.as_slice() else {
+        panic!("{name}: {:?}", limited.diagnostics)
+    };
+    assert_eq!(diag.kind, DiagnosticKind::BudgetExhausted);
+    assert_ne!(diag.addr, entry, "the cut must be after the entry");
+    assert!(graph.block_at(diag.addr).is_some_and(|id| graph.block(id).start == diag.addr));
+    eprintln!(
+        "KUNA H1 {name}: cfg={} high={} default=complete limited=partial:structure-budget cut-rva={:#x}",
+        native.blocks,
+        high.value.blocks.len(),
+        diag.addr - image.base()
+    );
+}
+
 pub(super) fn run() {
+    structure_guard_witness();
     for n in [1_000, 10_000] {
         for shape in Topology::ALL {
             case(shape, n);
