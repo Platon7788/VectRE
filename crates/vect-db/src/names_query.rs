@@ -232,8 +232,7 @@ impl<'a> FoldedNames<'a> {
             Some(_) => {}
             // N3: outside the image — a neighbour module's export name.
             None if self.found.binary_search(&addr).is_err() => {
-                return crate::outside(self.db, self.img, addr)
-                    .and_then(|o| o.name().map(str::to_owned));
+                return crate::neighbour_names(self.db, self.img).get(&addr).cloned();
             }
             None => {}
         }

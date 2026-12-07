@@ -239,7 +239,7 @@ pub use names_query::{
     FoldedNames, RdexNames, export_names, fold_names, folded_function_name, import_slot_names,
     pdb_names, plain_function_name, plain_function_names, rdex_names,
 };
-pub use outside_query::{Outside, outside, outside_noreturn};
+pub use outside_query::{Outside, neighbour_names, outside, outside_noreturn};
 pub use pages::{HALO, PAGE, Page, PageBytes, PageMap, PageSource, PatchError, patch};
 pub use pdb_query::{
     PdbStatus, open_path_with_sidecar, pdb_function_symbols, pdb_status, sidecar_pdb_for_image,

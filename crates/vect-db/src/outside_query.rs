@@ -20,6 +20,8 @@
 //! The answer is a pure function of the image's neighbour table, which the
 //! analysis cache keys by its digest (`cache::image_digest`).
 
+use std::collections::BTreeMap;
+
 use vect_decomp::Signature;
 
 use crate::{Db, ImageInput};
@@ -97,6 +99,31 @@ pub fn outside(db: &dyn Db, img: ImageInput, addr: u64) -> Option<Outside> {
     let purge = purge.or(export.freed.filter(|_| image.bits() == 32));
     let at_least = if export.code { fixed_words(&names, image.bits()) } else { None };
     Some(Outside { module: module.name.clone(), names, signature, purge, noreturn, stub, at_least })
+}
+
+/// Every named address outside image `img`: each neighbour export and each
+/// stub landing on one, with the export's first name — [`Outside::name`] at
+/// every address that has one. The one map of neighbour names each view
+/// takes (the GUI's listing, graph, cross-references and C, and
+/// [`crate::FoldedNames`]), so they all name a neighbour alike.
+#[salsa::tracked(returns(ref))]
+pub fn neighbour_names(db: &dyn Db, img: ImageInput) -> BTreeMap<u64, String> {
+    let nb = img.parsed(db).neighbours();
+    let name = |at: u64| nb.export_at(at).and_then(|(_, e)| e.names.first().cloned());
+    let mut out = BTreeMap::new();
+    for e in nb.modules().iter().flat_map(|m| m.exports()) {
+        if let Some(n) = name(e.addr) {
+            out.insert(e.addr, n);
+        }
+    }
+    for &(stub, to) in nb.stubs() {
+        if nb.module_at(stub).is_none()
+            && let Some(n) = name(to)
+        {
+            out.insert(stub, n);
+        }
+    }
+    out
 }
 
 /// The fixed stack words of a variadic declaration all `names` agree on.

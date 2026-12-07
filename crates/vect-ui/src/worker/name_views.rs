@@ -1,6 +1,9 @@
 //! Имена в режиме показа для заданий слота (LST-1): карта имён App (сырые
 //! имена) → показанные (листинг, перекрёстки) или для C (без параметров),
 //! с метками IAT-слотов или без. Раз на карту App и режим — кэш слота.
+//! Каждый вид называет и адреса соседних модулей дампа (экспорт и
+//! переходник на него) — картой `vect_db::neighbour_names`, той же, что у
+//! `FoldedNames` CLI и MCP; свои имена образа — первыми.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -45,7 +48,8 @@ pub(super) fn name_view(
     view: View,
     mode: NameDisplay,
 ) -> Arc<Names> {
-    if view == View::Shown && mode == NameDisplay::Mangled {
+    let neighbours = vect_db::neighbour_names(&slot.db, slot.img);
+    if view == View::Shown && mode == NameDisplay::Mangled && neighbours.is_empty() {
         return Arc::clone(names);
     }
     let cache = || slot.name_views.lock().unwrap_or_else(PoisonError::into_inner);
@@ -61,6 +65,9 @@ pub(super) fn name_view(
         View::Shown | View::Merged => vect_db::shown_name(raw, mode).into_owned(),
     };
     let mut out: Names = names.iter().map(|(&a, raw)| (a, name(raw))).collect();
+    for (&a, raw) in neighbours {
+        out.entry(a).or_insert_with(|| name(raw));
+    }
     if view != View::Shown {
         let c = view == View::MergedC;
         for (iat, token) in import_labels(slot) {

@@ -358,3 +358,32 @@ fn a_neighbour_export_that_never_returns_ends_its_callers() {
     });
     assert!(never.is_empty(), "{never:x?}");
 }
+
+/// One map names every neighbour address every view shows: an export and a
+/// stub landing on it, as [`vect_db::outside`] and `FoldedNames` name them;
+/// an image function keeps its own name.
+#[test]
+fn the_neighbour_name_map_agrees_with_outside_and_folded_names() {
+    let mut t = vec![0x6A, 0x07, 0xE8];
+    t.extend(rel(MAIN + 0x1007, STUBS + 0x20));
+    t.push(0xC3);
+    let dir = stub_folder("names", t, vec![pe_fixture::Export::code("caller", 0x1000)], "SetEvent");
+    let path = dir.join("app.exe");
+    on_stack(move || {
+        let (db, img) = vect_db::open_path(&path).unwrap();
+        let map = vect_db::neighbour_names(&db, img).clone();
+        let want: std::collections::BTreeMap<u64, String> =
+            [(F, "SetEvent".to_owned()), (STUBS + 0x20, "SetEvent".to_owned())].into();
+        assert_eq!(map, want);
+        let found = vect_db::queries::functions(&db, img).clone();
+        let overlay = std::collections::BTreeMap::new();
+        let folded = vect_db::FoldedNames::new(&db, img, &found, &overlay);
+        for (&at, name) in &map {
+            let outside = vect_db::outside(&db, img, at).and_then(|o| o.name().map(str::to_owned));
+            assert_eq!(outside.as_deref(), Some(name.as_str()), "{at:#x}");
+            assert_eq!(folded.name(at).as_deref(), Some(name.as_str()), "{at:#x}");
+        }
+        assert_eq!(folded.name(MAIN + 0x1000).as_deref(), Some("caller"));
+        assert_eq!(folded.name(DLL + 0x1002), None, "inside the module, at no export");
+    });
+}

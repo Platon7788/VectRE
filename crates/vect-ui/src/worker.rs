@@ -30,6 +30,8 @@ mod memory;
 mod name_views;
 #[cfg(test)]
 mod names_parity_test;
+#[cfg(test)]
+mod neighbour_names_test;
 mod opened;
 mod perf;
 mod project_delete;
