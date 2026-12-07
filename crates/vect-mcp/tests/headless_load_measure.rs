@@ -1,5 +1,6 @@
 //! Замер MEM-2 (дизайн 2026-10-05 §3.2, сценарий INV-2) на отдельном
-//! сервере `vectre-mcp`: AdenLand `Engine.dll` (или `VECTRE_LOAD_IMAGE`).
+//! сервере `vectre-mcp`: образ — ключ `VECTRE_LOAD_IMAGE`
+//! (`vect_image::test_input::local_input`), у владельца — AdenLand `Engine.dll`.
 //!
 //! - `decompiles` — 200 `decompile` разных функций: живая куча и частные
 //!   байты до, в пике и после (приёмка п. 5: ≤ 300 МБ; INV-2 — 2,85 ГБ
@@ -34,11 +35,10 @@ use serde_json::json;
 
 const MODE: &str = "VECTRE_LOAD_MODE";
 const TEST: &str = "headless_load";
-const DEFAULT_IMAGE: &str = r"D:\Dll_DUMP\AdenLand\L2.bin_dump_09-09-2026_12_42_44\Engine.dll";
 
-fn image() -> PathBuf {
-    std::env::var_os("VECTRE_LOAD_IMAGE")
-        .map_or_else(|| PathBuf::from(DEFAULT_IMAGE), PathBuf::from)
+fn image() -> Option<PathBuf> {
+    vect_image::test_input::local_input_or_missing("VECTRE_LOAD_IMAGE", "image to load")
+        .map(PathBuf::from)
 }
 
 fn mb(b: u64) -> f64 {
@@ -136,11 +136,14 @@ fn headless_load() {
         rt.block_on(child(&mode));
         return;
     }
-    if !image().is_file() {
-        vect_image::test_input::missing(format_args!("{}: not present", image().display()));
+    let Some(image) = image() else {
+        return;
+    };
+    if !image.is_file() {
+        vect_image::test_input::missing(format_args!("{}: not present", image.display()));
         return;
     }
-    println!("MEM-2 headless vectre-mcp, {}", image().display());
+    println!("MEM-2 headless vectre-mcp, {}", image.display());
     let only = std::env::var("VECTRE_LOAD_ONLY").ok();
     for mode in ["decompiles", "census", "names"] {
         if only.as_deref().is_some_and(|o| o != mode) {
@@ -162,7 +165,7 @@ fn headless_load() {
 }
 
 async fn child(mode: &str) {
-    let path = image();
+    let path = image().expect("the parent resolved the image");
     let shown = path.to_string_lossy().into_owned();
     match mode {
         "decompiles" => decompiles(&shown).await,

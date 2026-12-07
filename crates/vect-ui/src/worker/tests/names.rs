@@ -90,7 +90,8 @@ fn the_snapshot_prints_c_names_and_shows_xrefs_in_the_mode() {
 
 /// LST-1: цена режима имён на большом образе — строки Функций (демангл
 /// раз на имя, на потоке воркера), фильтр на нажатие и сортировка по имени.
-/// Образ — `VECTRE_LST_SAMPLE` (по умолчанию `Engine.dll` дампа владельца).
+/// Образ — ключ `VECTRE_LST_SAMPLE` (`vect_image::test_input::local_input`;
+/// у владельца — `Engine.dll` дампа AdenLand).
 #[test]
 #[ignore = "release measurement: VECTRE_LST_SAMPLE=<image> cargo test -p vect-ui --features test-harness --release --lib -- --ignored lst1_names_measure --nocapture"]
 fn lst1_names_measure() {
@@ -99,9 +100,12 @@ fn lst1_names_measure() {
     use crate::view::FunctionRow;
     use crate::vtable::{FunctionsCtx, function_columns};
 
-    let path = std::env::var_os("VECTRE_LST_SAMPLE").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(r"D:\Dll_DUMP\AdenLand\L2.bin_dump_09-09-2026_12_42_44\Engine.dll")
-    });
+    let Some(path) =
+        vect_image::test_input::local_input_or_missing("VECTRE_LST_SAMPLE", "large image")
+    else {
+        return;
+    };
+    let path = PathBuf::from(path);
     if !path.is_file() {
         eprintln!("skipping: {} not present", path.display());
         return;

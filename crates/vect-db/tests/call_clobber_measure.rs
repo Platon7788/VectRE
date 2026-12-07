@@ -1,6 +1,7 @@
 //! Замер CS-3 (`#[ignore]`, release): что вызов портит в декомпиляции.
-//! Каждая функция корпуса (и выборка образов `VECTRE_CLOBBER_IMAGES`, по
-//! умолчанию `Engine.dll` AdenLand и `L2.exe` L2Reborn) — путь MCP
+//! Каждая функция корпуса (и выборка образов вне корпуса — ключ
+//! `VECTRE_CLOBBER_IMAGES`, через `;`; у владельца `Engine.dll` AdenLand и
+//! `L2.exe` L2Reborn; без ключа — только корпус) — путь MCP
 //! `decompile` (`warm_closure`, затем `decompile`); счёт `done`, диагностик
 //! выхода из SSA по классам, чтений неопределённого и времени. Числа до/после
 //! CS-3 — этим же замером на master и на ветке. `VECTRE_CLOBBER_LIST=<файл>`
@@ -21,8 +22,6 @@ use std::time::Instant;
 use vect_db::queries::{Function, cfg, functions};
 use vect_db::{decompile, warm_closure};
 use vect_decomp::DiagnosticKind;
-
-const IMAGES: &str = r"D:\Dll_DUMP\AdenLand\L2.bin_dump_11-10-2026_19_41_25\Engine.dll;D:\Dll_DUMP\L2Reborn\L2.exe_dump_04-10-2026_12_13_08\L2.exe";
 
 /// Функций на образ вне корпуса: каждая `k`-я, чтобы их было не больше.
 const SAMPLE: usize = 1500;
@@ -133,7 +132,11 @@ fn inner() {
         }
     }
     print("корпус", &total);
-    let images = std::env::var("VECTRE_CLOBBER_IMAGES").unwrap_or_else(|_| IMAGES.to_owned());
+    let images = vect_image::test_input::local_input_or_missing(
+        "VECTRE_CLOBBER_IMAGES",
+        "images outside the corpus",
+    )
+    .unwrap_or_default();
     for path in images.split(';').filter(|s| !s.is_empty()).map(PathBuf::from) {
         if !path.exists() {
             eprintln!("нет образа {}", path.display());

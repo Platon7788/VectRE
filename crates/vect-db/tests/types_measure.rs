@@ -10,18 +10,17 @@
 //! VECTRE_TYPES_FOLDER=<папка дампа>   VECTRE_TYPES_FILES=<путь;путь…>
 //! ```
 //!
-//! По умолчанию — папка дампа владельца
-//! `D:\Dll_DUMP\AdenLand\L2.bin_dump_11-10-2026_19_41_25` (все модули) и
-//! из неё же как PE-файлы `Engine.dll` и `libcef.dll` (самый большой).
-//! Замер, не гейт: числа — в отчёте пачки. Всё только читается.
+//! Оба — ключи `vect_image::test_input::local_input`; у владельца — папка
+//! дампа AdenLand (все модули) и из неё же как PE-файлы `Engine.dll` и
+//! `libcef.dll` (самый большой). Замер, не гейт: числа — в отчёте пачки.
+//! Всё только читается.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use vect_db::{ModuleBase, ModuleTypes, module_types_answer};
+use vect_image::test_input;
 use vect_perf::{CpuSource, PhaseMeter};
-
-const OWNER_FOLDER: &str = r"D:\Dll_DUMP\AdenLand\L2.bin_dump_11-10-2026_19_41_25";
 
 #[derive(Default)]
 struct Tally {
@@ -92,24 +91,16 @@ fn measure(db: &vect_db::Database, img: vect_db::ImageInput, name: &str, base: u
 #[ignore = "measurement on the owner's dump folder: cargo xtask measure types_measure"]
 fn type_recovery_cost_and_answer() {
     let total = PhaseMeter::start(CpuSource::Process);
-    let folder = PathBuf::from(std::env::var("VECTRE_TYPES_FOLDER").unwrap_or(OWNER_FOLDER.into()));
-    if folder.join(vect_image::MANIFEST_NAME).is_file() {
-        let (db, img) = vect_db::open_path(&folder).expect("the folder opens");
-        let image = img.parsed(&db);
-        let mut tally = Tally::default();
-        for m in image.modules() {
-            let name = m.name.rsplit_once(['/', '\\']).map_or(m.name.as_str(), |(_, n)| n);
-            measure(&db, img, name, m.base, &mut tally);
-        }
-        tally.print("dump folder");
-    } else {
-        vect_image::test_input::missing(format_args!("dump folder {}", folder.display()));
+    let folder =
+        test_input::local_input_or_missing("VECTRE_TYPES_FOLDER", "dump folder").map(PathBuf::from);
+    if let Some(folder) = folder {
+        measure_folder(&folder);
     }
-    let files = std::env::var("VECTRE_TYPES_FILES")
-        .unwrap_or_else(|_| format!(r"{OWNER_FOLDER}\Engine.dll;{OWNER_FOLDER}\libcef.dll"));
+    let files = test_input::local_input_or_missing("VECTRE_TYPES_FILES", "module files")
+        .unwrap_or_default();
     let mut tally = Tally::default();
     for path in files.split(';').filter(|p| !p.is_empty()) {
-        if !vect_image::test_input::present(path) {
+        if !test_input::present(path) {
             continue;
         }
         let bytes = std::fs::read(path).expect("read");
@@ -128,4 +119,19 @@ fn type_recovery_cost_and_answer() {
         m.wall.as_secs_f64(),
         m.peak_private.unwrap_or(0) >> 20
     );
+}
+
+fn measure_folder(folder: &std::path::Path) {
+    if folder.join(vect_image::MANIFEST_NAME).is_file() {
+        let (db, img) = vect_db::open_path(folder).expect("the folder opens");
+        let image = img.parsed(&db);
+        let mut tally = Tally::default();
+        for m in image.modules() {
+            let name = m.name.rsplit_once(['/', '\\']).map_or(m.name.as_str(), |(_, n)| n);
+            measure(&db, img, name, m.base, &mut tally);
+        }
+        tally.print("dump folder");
+    } else {
+        test_input::missing(format_args!("dump folder {}", folder.display()));
+    }
 }

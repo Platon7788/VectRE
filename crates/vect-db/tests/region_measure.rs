@@ -2,22 +2,21 @@
 //! region_measure`): один файл сырого региона кода из папки дампа владельца
 //! — открытие, обнаружение функций от начала региона (семя — его первый
 //! байт; линейного прочёсывания нет), счёт функций и время, сколько байт
-//! прочитано окнами и частная память. Файл — `VECTRE_REGION_FILE`, иначе
-//! `region_0000000006CD0000_02DF2000_RX.bin` (48 МБ, начинается с
-//! `55 8B EC`) из `D:\Dll_DUMP\AdenLand\L2.bin_dump_11-10-2026_19_41_25`.
-//! Только чтение; нет файла — пропуск (`test_input::missing`).
+//! прочитано окнами и частная память. Файл — ключ `VECTRE_REGION_FILE`
+//! ([`test_input::local_input`]); у владельца — регион RX в 48 МБ из папки
+//! дампа AdenLand, начинается с `55 8B EC`. Только чтение; нет ключа или
+//! файла — пропуск (`test_input::missing`).
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use vect_image::test_input;
 
-const OWNER_REGION: &str =
-    r"D:\Dll_DUMP\AdenLand\L2.bin_dump_11-10-2026_19_41_25\region_0000000006CD0000_02DF2000_RX.bin";
-
 fn region() -> Option<PathBuf> {
-    let path = std::env::var_os("VECTRE_REGION_FILE")
-        .map_or_else(|| PathBuf::from(OWNER_REGION), PathBuf::from);
+    let path = PathBuf::from(test_input::local_input_or_missing(
+        "VECTRE_REGION_FILE",
+        "code region file",
+    )?);
     test_input::present(&path).then_some(path)
 }
 

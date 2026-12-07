@@ -1,19 +1,17 @@
 //! RGN-1, замер на настоящей папке дампа (без порогов, `cargo xtask
 //! measure snapshot_measure`): открытие, память, счёт модулей и регионов,
-//! ключ папки. Папка — `VECTRE_DUMP_FOLDER`, иначе папка владельца
-//! `D:\Dll_DUMP\AdenLand\L2.bin_dump_11-10-2026_19_41_25` (только чтение);
-//! нет папки — пропуск (`test_input::missing`).
+//! ключ папки. Папка — ключ `VECTRE_DUMP_FOLDER` ([`test_input::local_input`];
+//! у владельца — папка дампа AdenLand; только чтение); нет ключа или папки —
+//! пропуск (`test_input::missing`).
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use vect_image::{Cancel, Image, snapshot_identity, test_input};
 
-const OWNER_FOLDER: &str = r"D:\Dll_DUMP\AdenLand\L2.bin_dump_11-10-2026_19_41_25";
-
 fn folder() -> Option<PathBuf> {
-    let dir = std::env::var_os("VECTRE_DUMP_FOLDER")
-        .map_or_else(|| PathBuf::from(OWNER_FOLDER), PathBuf::from);
+    let dir =
+        PathBuf::from(test_input::local_input_or_missing("VECTRE_DUMP_FOLDER", "dump folder")?);
     if dir.join(vect_image::MANIFEST_NAME).is_file() {
         return Some(dir);
     }

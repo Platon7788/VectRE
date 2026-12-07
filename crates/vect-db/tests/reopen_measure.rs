@@ -10,8 +10,9 @@
 //! Без кэша первый экран их уже посчитал (≈ 0); с полным кэшем — это то,
 //! что первый экран пропустил. Плюс пик частной памяти процесса.
 //!
-//! Образы — `VECTRE_REOPEN_IMAGES` (через `;`), иначе mshtml, shell32,
-//! combase и `Engine.dll` (AdenLand).
+//! Образы — ключ `VECTRE_REOPEN_IMAGES` (через `;`,
+//! `vect_image::test_input::local_input`); у владельца — mshtml, shell32,
+//! combase и `Engine.dll` дампа AdenLand.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -22,7 +23,6 @@ use vect_db::{
 };
 use vect_perf::{CpuSource, PhaseMeter};
 
-const IMAGES: &str = r"C:\Windows\System32\mshtml.dll;C:\Windows\System32\shell32.dll;C:\Windows\System32\combase.dll;D:\Dll_DUMP\AdenLand\L2.bin_dump_11-10-2026_19_41_25\Engine.dll";
 const TEST: &str = "reopen_at_rdex_boundaries_and_to_the_first_screen";
 const CHILD: &str = "VECTRE_REOPEN_CHILD";
 const CHILD_IMAGE: &str = "VECTRE_REOPEN_IMAGE";
@@ -99,7 +99,11 @@ fn reopen_at_rdex_boundaries_and_to_the_first_screen() {
             .unwrap_or_else(|p| std::panic::resume_unwind(p));
         return;
     }
-    let list = std::env::var("VECTRE_REOPEN_IMAGES").unwrap_or_else(|_| IMAGES.into());
+    let Some(list) =
+        vect_image::test_input::local_input_or_missing("VECTRE_REOPEN_IMAGES", "images to reopen")
+    else {
+        return;
+    };
     for image in list.split(';').filter(|p| !p.is_empty()) {
         if !vect_image::test_input::present(image) {
             continue;

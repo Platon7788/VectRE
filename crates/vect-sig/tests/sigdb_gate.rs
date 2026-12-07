@@ -1,8 +1,9 @@
 //! Ворота SIG-0 — база сигнатур на всём корпусе `vectre-sigpack/2`.
 //!
 //! - **Импорт целиком:** все пакеты PE x86/x64 корпуса
-//!   (`VECTRE_SIGCORPUS`, по умолчанию `D:\vt\vectre-sigcorpus`) входят в
-//!   базу, ни один не отвергнут; число записей — как в манифестах.
+//!   (корпус сигнатур владельца, ключ `VECTRE_SIGCORPUS`,
+//!   `vect_image::test_input::local_input`) входят в базу, ни один не
+//!   отвергнут; число записей — как в манифестах.
 //! - **Без потерь:** каждая запись базы равна записи своего пакета (всё,
 //!   кроме `demangled`), по порядку, с провенансом пакета.
 //! - **Индексы ровно по записям:** `verify` — пары индексов имени и FID
@@ -16,11 +17,11 @@ use std::time::{Duration, Instant};
 
 use vect_sig::{Body, Hit, ImportOptions, Pack, Query, SigDb, default_target, pack_dirs};
 
-const CORPUS: &str = r"D:\vt\vectre-sigcorpus";
-
 fn corpus() -> Option<PathBuf> {
-    let c =
-        std::env::var_os("VECTRE_SIGCORPUS").map_or_else(|| PathBuf::from(CORPUS), PathBuf::from);
+    let c = PathBuf::from(vect_image::test_input::local_input_or_missing(
+        "VECTRE_SIGCORPUS",
+        "signature corpus",
+    )?);
     if c.join("packs").is_dir() {
         Some(c)
     } else {

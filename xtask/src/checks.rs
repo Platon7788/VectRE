@@ -294,7 +294,7 @@ const MEASURE: &[Step] = &[
         ],
     ),
     // 2a2 (O2 rdex): записанные векторы паритета каждой папки дампа под
-    // `D:\Dll_DUMP` — ключ, куски, счёт RGN; один TSV.
+    // корнем дампов (`VECTRE_DUMP_ROOT`) — ключ, куски, счёт RGN; один TSV.
     step(
         "dump_folder_recorded",
         &[

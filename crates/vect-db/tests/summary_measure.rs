@@ -1,7 +1,8 @@
 //! Замер цены сводок (CS-1, CS-2; `#[ignore]`, release): `local_facts` и
 //! полная `summary` всех функций одного образа без кэша, три прогона.
 //!
-//! Образ — `VECTRE_SUMMARY_IMAGE`, по умолчанию `Engine.dll` (AdenLand).
+//! Образ — ключ `VECTRE_SUMMARY_IMAGE` (`vect_image::test_input::local_input`);
+//! у владельца — `Engine.dll` дампа AdenLand.
 //!
 //! ```text
 //! cargo test -p vect-db --release --test summary_measure -- --ignored --nocapture
@@ -11,12 +12,14 @@ use std::time::Instant;
 
 use vect_db::queries::{Function, functions};
 
-const ENGINE: &str = r"D:\Dll_DUMP\AdenLand\L2.bin_dump_11-10-2026_19_41_25\Engine.dll";
-
 #[test]
 #[ignore = "замер: образ вне корпуса, release"]
 fn time_local_facts_and_summaries() {
-    let path = std::env::var("VECTRE_SUMMARY_IMAGE").unwrap_or_else(|_| ENGINE.to_owned());
+    let Some(path) =
+        vect_image::test_input::local_input_or_missing("VECTRE_SUMMARY_IMAGE", "image to measure")
+    else {
+        return;
+    };
     let Ok(file) = std::fs::read(&path) else {
         eprintln!("нет образа {path}");
         return;

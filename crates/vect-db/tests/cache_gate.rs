@@ -11,9 +11,9 @@
 //! - **Конкурентность:** два процесса пишут и читают одни эпохи, вытесняя
 //!   друг у друга (предел 4 МиБ), `VECTRE_CACHE_GATE_SECS` секунд (по
 //!   умолчанию 60; спек — 600) — 0 неверных ответов, 0 порченых сегментов.
-//! - **Переоткрытие:** `Engine.dll` (AdenLand) в отдельном процессе — до
-//!   «листинг + навигатор + имена» за ≤ 1 с с кэшем (`VECTRE_CACHE_REOPEN` —
-//!   другой образ).
+//! - **Переоткрытие:** `Engine.dll` дампа владельца AdenLand (ключ
+//!   `VECTRE_CACHE_REOPEN`, [`vect_image::test_input::local_input`]) в
+//!   отдельном процессе — до «листинг + навигатор + имена» за ≤ 1 с с кэшем.
 //!
 //! Кэш тестов — под `TMP` (у прогонов — `target\tmp` на D:).
 
@@ -288,8 +288,6 @@ fn concurrent_child(exe: &Path, root: &Path, role: &str, run: Duration) {
     assert_eq!(corrupt, 0, "process {role}: segments failed their sums without injected faults");
 }
 
-const REOPEN: &str = r"D:\Dll_DUMP\AdenLand\L2.bin_dump_11-10-2026_19_41_25\Engine.dll";
-
 /// До «листинг + навигатор + имена»: тождество образца, открытие, список
 /// функций, имена, факты образа (`noreturn_functions` — CFG у листинга),
 /// листинг у входа и заголовки первых 256 функций. Ответ — время и число
@@ -329,8 +327,13 @@ pub fn first_screen(path: &Path, root: Option<&Path>) -> (Duration, usize) {
 #[test]
 fn engine_dll_reopens_to_the_first_screen_within_a_second() {
     const TEST: &str = "engine_dll_reopens_to_the_first_screen_within_a_second";
-    let path = std::env::var_os("VECTRE_CACHE_REOPEN")
-        .map_or_else(|| PathBuf::from(REOPEN), PathBuf::from);
+    let Some(path) = vect_image::test_input::local_input_or_missing(
+        "VECTRE_CACHE_REOPEN",
+        "AdenLand Engine.dll to reopen",
+    ) else {
+        return;
+    };
+    let path = PathBuf::from(path);
     if !vect_image::test_input::present(&path) {
         return;
     }

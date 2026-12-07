@@ -269,14 +269,18 @@ fn ms(d: Duration) -> String {
 /// Замер UI-5 (без порогов): большой дамп через пул — открытие, обход куч
 /// (`Job::Heaps`), повтор из memo, перепись (`VECTRE_HEAPS_CENSUS=1`) — и
 /// кадр окна со всеми блоками самой большой кучи (покой и прокрутка).
-/// `VECTRE_HEAPS_DUMP` — путь (по умолчанию L2Reborn `L2.bin_2268_state.dmp`).
+/// Дамп — ключ `VECTRE_HEAPS_DUMP` (`vect_image::test_input::local_input`; у
+/// владельца — L2Reborn `L2.bin_2268_state.dmp`).
 /// `cargo test -p vect-ui --release --lib heaps_window_measure -- --ignored --nocapture`
 #[test]
 #[ignore = "measurement"]
 fn heaps_window_measure() {
     use crate::worker::{Job, Msg, Worker};
-    let dump = std::env::var("VECTRE_HEAPS_DUMP")
-        .unwrap_or_else(|_| r"D:\Dll_DUMP\L2Reborn\L2.bin_2268_state.dmp".to_owned());
+    let Some(dump) =
+        vect_image::test_input::local_input_or_missing("VECTRE_HEAPS_DUMP", "process dump")
+    else {
+        return;
+    };
     if !std::path::Path::new(&dump).is_file() {
         println!("no dump at {dump}");
         return;

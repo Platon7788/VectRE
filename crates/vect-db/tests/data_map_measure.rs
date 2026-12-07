@@ -9,8 +9,9 @@
 //! VECTRE_DATAMAP_DUMP=<путь .dmp> VECTRE_DATAMAP_MODULES=all|<имя,имя…>
 //! ```
 //!
-//! По умолчанию — `D:/Dll_DUMP/L2Reborn/L2.bin_2268_state.dmp` (1,5 ГиБ,
-//! дамп, на котором мерил rdex в HANDOFF) и модули `L2.bin`, `Engine.dll`,
+//! Дамп — ключ `VECTRE_DATAMAP_DUMP` (`vect_image::test_input::local_input`;
+//! у владельца — `L2.bin_2268_state.dmp` L2Reborn, 1,5 ГиБ, дамп, на котором
+//! мерил rdex в HANDOFF); модули по умолчанию — `L2.bin`, `Engine.dll`,
 //! `Core.dll` и самый большой модуль дампа. Замер, не гейт: числа — в
 //! отчёте пачки и чекпоинте. Дамп только читается.
 
@@ -20,8 +21,6 @@ use std::time::Instant;
 
 use vect_db::{ModuleBase, module_data_types};
 use vect_perf::{CpuSource, PhaseMeter};
-
-const DEFAULT_DUMP: &str = "D:/Dll_DUMP/L2Reborn/L2.bin_2268_state.dmp";
 
 /// Байт проекции: строки и их текст (оценка снизу: без хвостов ёмкости).
 fn projection_bytes(t: &vect_db::DataTypes) -> usize {
@@ -41,7 +40,12 @@ fn projection_bytes(t: &vect_db::DataTypes) -> usize {
 #[test]
 #[ignore = "measurement on the owner's dump: cargo xtask measure data_map_measure"]
 fn data_map_cost_on_a_large_dump() {
-    let path = PathBuf::from(std::env::var("VECTRE_DATAMAP_DUMP").unwrap_or(DEFAULT_DUMP.into()));
+    let Some(path) =
+        vect_image::test_input::local_input_or_missing("VECTRE_DATAMAP_DUMP", "process dump")
+    else {
+        return;
+    };
+    let path = PathBuf::from(path);
     if !vect_image::test_input::present(&path) {
         return;
     }

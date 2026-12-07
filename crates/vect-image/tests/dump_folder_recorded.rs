@@ -1,6 +1,7 @@
 //! Записанные векторы паритета папок дампа (rdex 2a2, `DumpFolder::load`;
 //! `cargo xtask measure dump_folder_recorded`). Без порогов: обходит каждый
-//! `dump_manifest.json` под `VECTRE_DUMP_ROOT` (иначе `D:\Dll_DUMP`), открывает
+//! `dump_manifest.json` под корнем дампов владельца (ключ `VECTRE_DUMP_ROOT`,
+//! [`test_input::local_input`]), открывает
 //! папку (дверь rdex, F24; только чтение) и пишет один TSV в
 //! `VECTRE_DFREC_OUT` (иначе `target/tmp/dump_folder_recorded.tsv`).
 //!
@@ -19,8 +20,6 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use vect_image::{Cancel, Image, MANIFEST_NAME, snapshot_identity, test_input};
-
-const OWNER_ROOT: &str = r"D:\Dll_DUMP";
 
 fn manifests(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -129,8 +128,10 @@ fn record(dir: &Path, out: &mut String) -> String {
 #[test]
 #[ignore = "measure: every real dump folder (cargo xtask measure dump_folder_recorded)"]
 fn record_every_dump_folder() {
-    let root = std::env::var_os("VECTRE_DUMP_ROOT")
-        .map_or_else(|| PathBuf::from(OWNER_ROOT), PathBuf::from);
+    let Some(root) = test_input::local_input_or_missing("VECTRE_DUMP_ROOT", "dump root") else {
+        return;
+    };
+    let root = PathBuf::from(root);
     if !root.is_dir() {
         test_input::missing(format_args!("dump root {}", root.display()));
         return;

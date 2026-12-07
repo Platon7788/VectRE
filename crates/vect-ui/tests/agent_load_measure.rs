@@ -1,6 +1,6 @@
 //! Замер MEM-2 (дизайн 2026-10-05 §3.2, сценарий INV-2) в GUI-хосте: App
-//! без окна (`GuiHarness`, не `vect-ui.exe`), AdenLand `Engine.dll` (или
-//! `VECTRE_LOAD_IMAGE`).
+//! без окна (`GuiHarness`, не `vect-ui.exe`); образ — ключ `VECTRE_LOAD_IMAGE`
+//! (`vect_image::test_input::local_input`), у владельца — AdenLand `Engine.dll`.
 //!
 //! - `agents` — 8 агентов MCP параллельно × 1000 вызовов (`decompile`,
 //!   `disasm`, `xrefs`, страница `functions` по кругу): живая куча и
@@ -32,7 +32,6 @@ use vect_ui::harness::GuiHarness;
 
 const MODE: &str = "VECTRE_LOAD_MODE";
 const TEST: &str = "agent_load";
-const DEFAULT_IMAGE: &str = r"D:\Dll_DUMP\AdenLand\L2.bin_dump_09-09-2026_12_42_44\Engine.dll";
 const AGENTS: usize = 8;
 const CALLS: usize = 1000;
 const GOTOS: usize = 1000;
@@ -40,9 +39,9 @@ const TOOLS: [&str; 4] = ["decompile", "disasm", "xrefs", "functions"];
 /// Имя агента, за которым следует пользователь в `goto`.
 const LOADER: &str = "loader";
 
-fn image() -> PathBuf {
-    std::env::var_os("VECTRE_LOAD_IMAGE")
-        .map_or_else(|| PathBuf::from(DEFAULT_IMAGE), PathBuf::from)
+fn image() -> Option<PathBuf> {
+    vect_image::test_input::local_input_or_missing("VECTRE_LOAD_IMAGE", "image to load")
+        .map(PathBuf::from)
 }
 
 fn mb(b: u64) -> f64 {
@@ -150,11 +149,14 @@ fn agent_load() {
         rt.block_on(child(&mode));
         return;
     }
-    if !image().is_file() {
-        vect_image::test_input::missing(format_args!("{}: not present", image().display()));
+    let Some(image) = image() else {
+        return;
+    };
+    if !image.is_file() {
+        vect_image::test_input::missing(format_args!("{}: not present", image.display()));
         return;
     }
-    println!("MEM-2 GUI host (App without a window), {}", image().display());
+    println!("MEM-2 GUI host (App without a window), {}", image.display());
     let only = std::env::var("VECTRE_LOAD_ONLY").ok();
     for mode in ["agents", "goto", "pressure"] {
         if only.as_deref().is_some_and(|o| o != mode) {
@@ -176,7 +178,7 @@ fn agent_load() {
 }
 
 async fn child(mode: &str) {
-    let path = image();
+    let path = image().expect("the parent resolved the image");
     let h = GuiHarness::start();
     let url = tokio::task::block_in_place(|| h.url()).expect("the host listens");
     let token = h.token();
