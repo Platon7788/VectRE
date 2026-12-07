@@ -455,3 +455,130 @@ fn an_open_continuation_does_not_prove_the_reservation_unread() {
         "the uncovered continuation might observe entry ECX"
     );
 }
+
+/// Second reading (G1 task 5): the caller reads the slot only on the status
+/// the callee leaves unwritten (2): entry ECX is observed.
+#[test]
+fn a_read_on_the_unwritten_status_keeps_entry_ecx() {
+    let caller = build(32, |a| {
+        let (mut read, mut done) = (a.create_label(), a.create_label());
+        a.push(ecx)?;
+        a.push(dword_ptr(esp + 8))?;
+        a.lea(eax, dword_ptr(esp + 4))?;
+        a.push(eax)?;
+        a.call(CALLEE)?;
+        a.add(esp, 8)?;
+        a.cmp(eax, 2)?;
+        a.je(read)?;
+        a.xor(eax, eax)?;
+        a.jmp(done)?;
+        a.set_label(&mut read)?;
+        a.mov(eax, dword_ptr(esp))?;
+        a.set_label(&mut done)?;
+        a.pop(ecx)?;
+        a.ret()
+    });
+    assert!(inferred_ecx_in(Effect::Complete, &caller), "status 2 leaves entry ECX in the slot");
+}
+
+/// Second reading: a byte read of the slot on the unwritten status is a read.
+#[test]
+fn a_byte_read_on_the_unwritten_status_keeps_entry_ecx() {
+    let caller = build(32, |a| {
+        let mut done = a.create_label();
+        a.push(ecx)?;
+        a.push(dword_ptr(esp + 8))?;
+        a.lea(eax, dword_ptr(esp + 4))?;
+        a.push(eax)?;
+        a.call(CALLEE)?;
+        a.add(esp, 8)?;
+        a.cmp(eax, 1)?;
+        a.jbe(done)?;
+        a.movzx(eax, byte_ptr(esp + 3))?;
+        a.set_label(&mut done)?;
+        a.pop(ecx)?;
+        a.ret()
+    });
+    assert!(inferred_ecx_in(Effect::Complete, &caller));
+}
+
+/// Second reading: after the loan, the slot's address goes to an unknown
+/// function, which may read it on every status.
+#[test]
+fn the_slot_address_passed_to_an_unknown_call_keeps_entry_ecx() {
+    let caller = build(32, |a| {
+        a.push(ecx)?;
+        a.push(dword_ptr(esp + 8))?;
+        a.lea(eax, dword_ptr(esp + 4))?;
+        a.push(eax)?;
+        a.call(CALLEE)?;
+        a.add(esp, 8)?;
+        a.lea(eax, dword_ptr(esp))?;
+        a.push(eax)?;
+        a.call(UNKNOWN)?;
+        a.add(esp, 4)?;
+        a.pop(ecx)?;
+        a.ret()
+    });
+    assert!(inferred_ecx_in(Effect::Complete, &caller));
+}
+
+/// Second reading: the slot's address kept in a callee-saved register
+/// across the call and read through it on the unwritten status.
+#[test]
+fn a_read_through_a_saved_copy_of_the_address_keeps_entry_ecx() {
+    let caller = build(32, |a| {
+        let mut done = a.create_label();
+        a.push(esi)?;
+        a.push(ecx)?;
+        a.lea(esi, dword_ptr(esp))?;
+        a.push(dword_ptr(esp + 12))?;
+        a.push(esi)?;
+        a.call(CALLEE)?;
+        a.add(esp, 8)?;
+        a.cmp(eax, 2)?;
+        a.jne(done)?;
+        a.mov(eax, dword_ptr(esi))?;
+        a.set_label(&mut done)?;
+        a.pop(ecx)?;
+        a.pop(esi)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(32);
+    let callee = callee(Effect::Complete);
+    let frame = analyze_frame(&callee, &abi, budget());
+    let callee_sig = infer_signature(&callee, &frame.value, &abi, &[], &[], budget());
+    let frame = analyze_frame(&caller, &abi, budget());
+    let at = frame.value.calls.iter().find(|c| c.target == Some(CALLEE)).expect("call").at;
+    let sig =
+        infer_signature(&caller, &frame.value, &abi, &[(at, &callee_sig.value)], &[], budget());
+    assert!(sig.done, "{:?}", sig.diagnostics);
+    assert!(
+        sig.value
+            .params
+            .iter()
+            .any(|p| matches!(p.loc, ParamLoc::Reg(r) if r.offset == RCX.offset))
+    );
+}
+
+/// Second reading: a status tested through arithmetic (`dec eax; jnz`)
+/// reads the slot on statuses 0 and 2; 2 leaves entry ECX there.
+#[test]
+fn a_status_tested_through_arithmetic_keeps_entry_ecx() {
+    let caller = build(32, |a| {
+        let mut done = a.create_label();
+        a.push(ecx)?;
+        a.push(dword_ptr(esp + 8))?;
+        a.lea(eax, dword_ptr(esp + 4))?;
+        a.push(eax)?;
+        a.call(CALLEE)?;
+        a.add(esp, 8)?;
+        a.dec(eax)?;
+        a.jz(done)?;
+        a.mov(eax, dword_ptr(esp))?;
+        a.set_label(&mut done)?;
+        a.pop(ecx)?;
+        a.ret()
+    });
+    assert!(inferred_ecx_in(Effect::Complete, &caller));
+}
