@@ -614,7 +614,8 @@ impl Product for CfgOf {
     // tail-stops: 7 (см. `NoReturn`). tail-labels: 8 (см. `NoReturn`).
     // neighbours: 9 (см. `NoReturn`).
     // 10: complete immutable x86 remap tables, persisted with the CFG.
-    const VERSION: u32 = 10;
+    // 11: complete immutable MSVC x64 RVA tables, including byte remaps.
+    const VERSION: u32 = 11;
     const CHECK: Check = Check::Now;
     type Value = Cfg;
     fn encode(v: &Cfg) -> Option<Vec<u8>> {

@@ -386,6 +386,7 @@ fn an_x64_rva_table_makes_case_bodies_block_successors() {
         cfg.blocks().map(|(_, b)| (b.start, b.end)).collect::<Vec<_>>()
     );
     assert!(starts.contains(&case1_addr), "case1 {case1_addr:#x} succs={starts:x?}");
+    assert!(cfg.complete_indirects().is_empty(), "the unbounded index supplies hints only");
 }
 
 #[test]

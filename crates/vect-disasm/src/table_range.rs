@@ -6,7 +6,9 @@ use iced_x86::{
 };
 
 mod remap;
+mod rva;
 pub use remap::GuardedRemap;
+pub use rva::GuardedRvaTable;
 
 /// Most instructions between the guard and the jump (`push ebx; push esi`
 /// MSVC schedules there).

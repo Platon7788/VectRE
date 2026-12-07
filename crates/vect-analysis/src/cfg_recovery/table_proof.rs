@@ -1,9 +1,9 @@
-//! Exhaustive CFG edges from an immutable, unsigned-guarded x86 table.
+//! Exhaustive CFG edges from an immutable, unsigned-guarded native table.
 //! An owned prefix or a heuristic successor vector is not a certificate.
 
 use super::{BTreeMap, Extent, Owner};
 use crate::{CodeSource, discovery::read_pointer};
-use vect_disasm::{Disassembler, Flow, Insn};
+use vect_disasm::{Disassembler, Flow, Insn, Op0};
 use vect_ir::{BlockId, Cfg, CfgBuilder, ImageHashMap};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13,9 +13,11 @@ pub(super) struct Candidate {
     fall: u64,
     jump: u64,
     // Both addresses are in image space; wrapping indexed operands do not
-    // qualify. The selector map supplies byte-size slot indexes.
+    // qualify. The optional selector map supplies byte-size slot indexes.
     table: u64,
-    remap: u64,
+    remap: Option<u64>,
+    // x86 uses absolute DWORDs; x64 uses zero-extended DWORD RVAs.
+    base: Option<u64>,
     selectors: usize,
 }
 
@@ -28,6 +30,7 @@ pub(super) struct ExactTable {
     jump: u64,
     end: u64,
     default: u64,
+    rva: bool,
 }
 
 pub(super) fn recognize(
@@ -36,9 +39,12 @@ pub(super) fn recognize(
     insns: &BTreeMap<u64, Insn>,
     jump: u64,
 ) -> Option<Candidate> {
-    if dis.bits() != 32 || insns.get(&jump)?.mem_ref.is_none() {
-        return None;
-    }
+    let tail_jump = insns.get(&jump)?;
+    let module = match dis.bits() {
+        32 if tail_jump.mem_ref.is_some() => None,
+        64 if matches!(tail_jump.op0, Some(Op0::Reg(_))) => Some(code.module_of(jump)?),
+        _ => return None,
+    };
     let tail: Vec<_> = insns
         .range(..=jump)
         .rev()
@@ -49,6 +55,22 @@ pub(super) fn recognize(
     (4..=packed.len()).find_map(|k| {
         let window = &packed[packed.len() - k..];
         let cmp = window.first()?.0;
+        if let Some(module) = module {
+            let p = dis.guarded_rva_jump_table(window)?;
+            if p.base != module {
+                return None;
+            }
+            return Some(Candidate {
+                cmp,
+                guard: p.guard,
+                fall: p.fall,
+                jump,
+                table: p.table,
+                remap: p.selector_table,
+                base: Some(module),
+                selectors: p.selectors,
+            });
+        }
         let p = dis.guarded_remapped_jump_table(window)?;
         Some(Candidate {
             cmp,
@@ -56,7 +78,8 @@ pub(super) fn recognize(
             fall: p.fall,
             jump,
             table: p.table,
-            remap: p.selector_table,
+            remap: Some(p.selector_table),
+            base: None,
             selectors: p.selectors,
         })
     })
@@ -72,43 +95,56 @@ impl Candidate {
         extent: Extent<'_>,
     ) -> Option<ExactTable> {
         let end = insns.get(&self.jump)?.next_addr();
-        if end > u64::from(u32::MAX) + 1 || !code.is_read_only(self.cmp, end.checked_sub(self.cmp)?)
-        {
+        if !self.immutable(code, self.cmp, end.checked_sub(self.cmp)?) {
             return None;
         }
         let default = insns.get(&self.guard)?.target?;
-        if extent.foreign(default, true) || !owner.owns_block(code, dis, default) {
-            return None;
-        }
-        if !readonly_x86(code, self.remap, self.selectors as u64) {
-            return None;
-        }
-        let mut selected = [false; 256];
-        if let Some(bytes) =
-            code.bytes_at(self.remap, self.selectors).filter(|b| b.len() == self.selectors)
+        if self.base.is_some_and(|base| code.module_of(default) != Some(base))
+            || extent.foreign(default, true)
+            || !owner.owns_block(code, dis, default)
         {
-            for &slot in bytes.as_ref() {
-                selected[usize::from(slot)] = true;
-            }
-        } else {
-            // Paged code sources need not serve a page-spanning window.
-            for i in 0..self.selectors as u64 {
-                let [slot] = *code.bytes_at(self.remap.checked_add(i)?, 1)? else { return None };
-                selected[usize::from(slot)] = true;
-            }
+            return None;
         }
+        const DIRECT: [bool; 256] = [true; 256];
+        let mut selected = [false; 256];
+        let selected = match self.remap {
+            Some(remap) => {
+                if !self.immutable(code, remap, self.selectors as u64) {
+                    return None;
+                }
+                if let Some(bytes) =
+                    code.bytes_at(remap, self.selectors).filter(|b| b.len() == self.selectors)
+                {
+                    for &slot in bytes.as_ref() {
+                        selected[usize::from(slot)] = true;
+                    }
+                } else {
+                    // Paged sources need not serve a page-spanning window.
+                    for i in 0..self.selectors as u64 {
+                        let [slot] = *code.bytes_at(remap.checked_add(i)?, 1)? else { return None };
+                        selected[usize::from(slot)] = true;
+                    }
+                }
+                &selected[..]
+            }
+            None => DIRECT.get(..self.selectors)?,
+        };
         let slots = selected.iter().rposition(|&selected| selected)? + 1;
         let span = slots as u64 * 4;
-        if !readonly_x86(code, self.table, span) {
+        if !self.immutable(code, self.table, span) {
             return None;
         }
         let mut targets = Vec::new();
-        for (i, chosen) in selected.into_iter().take(slots).enumerate() {
+        for (i, &chosen) in selected.iter().take(slots).enumerate() {
             if !chosen {
                 continue;
             }
-            let target = read_pointer(code, self.table.checked_add(i as u64 * 4)?, 4)?;
-            if extent.foreign(target, false) || !owner.owns_block(code, dis, target) {
+            let value = read_pointer(code, self.table.checked_add(i as u64 * 4)?, 4)?;
+            let target = if let Some(base) = self.base { base.checked_add(value)? } else { value };
+            if self.base.is_some_and(|base| code.module_of(target) != Some(base))
+                || extent.foreign(target, false)
+                || !owner.owns_block(code, dis, target)
+            {
                 return None;
             }
             targets.push(target);
@@ -123,14 +159,21 @@ impl Candidate {
             jump: self.jump,
             end,
             default,
+            rva: self.base.is_some(),
         })
     }
-}
 
-fn readonly_x86(code: &dyn CodeSource, start: u64, size: u64) -> bool {
-    size != 0
-        && start.checked_add(size).is_some_and(|end| end <= u64::from(u32::MAX) + 1)
-        && code.is_read_only(start, size)
+    fn immutable(self, code: &dyn CodeSource, start: u64, size: u64) -> bool {
+        if size == 0 || !code.is_read_only(start, size) {
+            return false;
+        }
+        start.checked_add(size).is_some_and(|end| match self.base {
+            // A dump may name a nested module. Equal endpoints alone do not
+            // assign its interior to this owner. The largest span is 256 DWORDs.
+            Some(base) => (start..end).all(|at| code.module_of(at) == Some(base)),
+            None => end <= u64::from(u32::MAX) + 1,
+        })
+    }
 }
 
 /// Keep every heuristic edge unless the exact reader and the *final* graph
@@ -146,6 +189,17 @@ pub(super) fn certify<'a>(
     let proofs: Vec<_> = tables.collect();
     if proofs.is_empty()
         || insns.values().filter(|i| i.flow == Flow::IndirectJump).count() != proofs.len()
+    {
+        return cfg;
+    }
+    // CFG recovery follows branches, not callees. A call (even to a known
+    // local address) is no proof of an ordinary return only. Keep the old
+    // x86 scope unchanged and certify RVA tables only in leaf CFGs.
+    if proofs.iter().any(|p| p.rva)
+        && insns.values().any(|i| {
+            matches!(i.flow, Flow::Call | Flow::IndirectCall)
+                || (matches!(i.flow, Flow::Jump | Flow::CondJump) && i.target.is_none())
+        })
     {
         return cfg;
     }
