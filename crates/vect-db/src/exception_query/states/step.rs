@@ -1,0 +1,215 @@
+//! One instruction of the state proof: its effect on the abstract machine
+//! and the checks that keep the record private.
+//!
+//! Order per instruction: `FS` operands are classified first (`fs`), then
+//! register reads (`uses`), then memory accesses (`memory`), then the
+//! register effect (`call` or `transfer`), then the `FS` effect, then the
+//! checks on the result (`after`). Nothing returns early: an `FS` operand
+//! does not exempt the rest of the instruction.
+
+mod call;
+mod fs;
+mod memory;
+mod transfer;
+
+use iced_x86::{Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, UsedMemory};
+
+use super::machine::{ESP, Machine, Phase, Val, gpr};
+use super::{Ctx, EhRefusal, Found, Proof, RegistrationFault, RegistrationForm};
+
+type R = EhRefusal;
+
+/// Run `i` on `m`.
+pub(super) fn step(
+    ctx: &Ctx<'_>,
+    found: &mut Found,
+    info: &mut InstructionInfoFactory,
+    m: &mut Machine,
+    i: &Instruction,
+) -> Proof<()> {
+    let pc = i.ip();
+    if i.mnemonic() == Mnemonic::Std && m.phase != Phase::Unregistered {
+        // String operations are checked for DF = 0 (the ABI's state).
+        return Err(R::DirectionFlag { pc });
+    }
+    let facts = info.info(i);
+    let used: Vec<UsedMemory> = facts
+        .used_memory()
+        .iter()
+        .filter(|u| u.access() != OpAccess::NoMemAccess)
+        .copied()
+        .collect();
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    for u in facts.used_registers() {
+        let Some(n) = gpr(u.register()) else { continue };
+        match u.access() {
+            OpAccess::Read | OpAccess::CondRead => reads.push(n),
+            OpAccess::Write | OpAccess::CondWrite => writes.push(n),
+            OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
+                reads.push(n);
+                writes.push(n);
+            }
+            _ => {}
+        }
+    }
+    let fs = fs::classify(m, i, &used)?;
+    let zero_idiom = matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Sub)
+        && i.op_count() == 2
+        && i.op0_kind() == OpKind::Register
+        && i.op1_kind() == OpKind::Register
+        && i.op0_register() == i.op1_register();
+    if !zero_idiom {
+        uses(found, m, i, &reads, fs.restore_source())?;
+    }
+    let accessed = memory::accesses(ctx, found, m, i, &used)?;
+    let before = m.clone();
+    if matches!(i.flow_control(), iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall)
+    {
+        call::call(ctx, found, m, i)?;
+    } else {
+        transfer::transfer(found, m, i, &reads, &writes, &accessed, zero_idiom)?;
+    }
+    fs::apply(ctx, found, m, &before, i, fs)?;
+    after(found, &before, m, i)
+}
+
+/// Whether `i` is a repeated string operation (the CFG gives it a
+/// self-edge; [`step`] covers all its repetitions at once).
+pub(super) fn repeated(i: &Instruction) -> bool {
+    memory::string_op(i) && memory::rep(i)
+}
+
+/// The record's start while it is registered on this path.
+fn record(found: &Found, m: &Machine) -> Option<i32> {
+    matches!(m.phase, Phase::Registered(_)).then_some(found.record).flatten()
+}
+
+fn inside(record: i32, at: i32) -> bool {
+    (record..record + super::FrameLayout::SIZE).contains(&at)
+}
+
+/// Whether `n` is read as a memory operand's base or index by `i`.
+fn address_reg(i: &Instruction, n: usize) -> bool {
+    let r = |reg: iced_x86::Register| gpr(reg) == Some(n);
+    (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory)
+        && (r(i.memory_base()) || r(i.memory_index()))
+}
+
+/// Whether `i` reads `ESP` as a value (`push esp`, `mov eax, esp`), not as
+/// the stack pointer of a push, a pop or an address.
+fn esp_as_value(i: &Instruction) -> bool {
+    let rmw_dst = |k: u32| k == 0 && i.mnemonic() != Mnemonic::Push;
+    (0..i.op_count()).any(|k| {
+        i.op_kind(k) == OpKind::Register
+            && i.op_register(k) == iced_x86::Register::ESP
+            && !rmw_dst(k)
+    })
+}
+
+/// Reads of registers: no chain value and no record address may reach
+/// ordinary code while the record is registered. `allowed` is the restore's
+/// source.
+fn uses(
+    found: &Found,
+    m: &Machine,
+    i: &Instruction,
+    reads: &[usize],
+    allowed: Option<usize>,
+) -> Proof<()> {
+    let pc = i.ip();
+    for &n in reads.iter().filter(|&&n| Some(n) != allowed) {
+        let v = m.get(n);
+        match m.phase {
+            Phase::Pre if v.chain() => {
+                // The old head may only go into a stack word of the record.
+                let store = i.mnemonic() == Mnemonic::Push
+                    || (i.mnemonic() == Mnemonic::Mov
+                        && i.op0_kind() == OpKind::Memory
+                        && i.op1_kind() == OpKind::Register);
+                if !store || address_reg(i, n) {
+                    return Err(R::ChainValueUse { pc });
+                }
+            }
+            Phase::Registered(_) if v.chain() => return Err(R::ChainValueUse { pc }),
+            Phase::Registered(_) if v == Val::RecordPtr => return Err(R::SlotEscape { pc }),
+            Phase::Registered(_) if n == ESP => {
+                if esp_as_value(i)
+                    && let (Some(rec), Some(at)) = (found.record, v.frame())
+                    && inside(rec, at)
+                {
+                    return Err(R::SlotEscape { pc });
+                }
+            }
+            Phase::Registered(_) if !address_reg(i, n) => {
+                if let (Some(rec), Some(at)) = (found.record, v.frame())
+                    && inside(rec, at)
+                {
+                    return Err(R::SlotEscape { pc });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Publish the record at `value` (inline form).
+fn register(ctx: &Ctx<'_>, found: &mut Found, m: &mut Machine, pc: u64, value: Val) -> Proof<()> {
+    let fault = |fault| R::BadRegistration { pc, fault };
+    let rec = value.frame().ok_or(fault(RegistrationFault::NotFrame))?;
+    let word = |off: i32| m.words.get(&(rec + off)).copied();
+    if word(0) != Some(Val::OldHead) {
+        return Err(fault(RegistrationFault::Next));
+    }
+    if word(ctx.layout.handler_in_record()) != Some(Val::Const(ctx.handler_va as u32)) {
+        return Err(fault(RegistrationFault::Handler));
+    }
+    if word(ctx.layout.state_in_record()) != Some(Val::Const(u32::MAX)) {
+        return Err(fault(RegistrationFault::InitialState));
+    }
+    registered(found, m, pc, rec, RegistrationForm::Inline)
+}
+
+fn registered(
+    found: &mut Found,
+    m: &mut Machine,
+    pc: u64,
+    rec: i32,
+    form: RegistrationForm,
+) -> Proof<()> {
+    if m.phase != Phase::Pre
+        || found.record.is_some_and(|r| r != rec)
+        || found.form.is_some_and(|f| f != form)
+    {
+        return Err(R::BadRegistration { pc, fault: RegistrationFault::Again });
+    }
+    found.record = Some(rec);
+    found.form = Some(form);
+    found.registrations.insert(pc);
+    m.phase = Phase::Registered(-1);
+    m.words.clear();
+    // An address of the record still in a register is poison from now on.
+    m.retag(|v| v.frame().filter(|&at| inside(rec, at)).map(|_| Val::RecordPtr));
+    Ok(())
+}
+
+/// After the step: no register received a record address, and the stack
+/// stays below a registered record (above it, the path has left the frame
+/// without restoring the head).
+fn after(found: &Found, before: &Machine, m: &Machine, i: &Instruction) -> Proof<()> {
+    let pc = i.ip();
+    let Some(rec) = record(found, m) else { return Ok(()) };
+    for n in (0..8).filter(|&n| n != ESP) {
+        if m.get(n) != before.get(n)
+            && let Some(at) = m.get(n).frame()
+            && inside(rec, at)
+        {
+            return Err(R::SlotEscape { pc });
+        }
+    }
+    if m.esp().is_some_and(|sp| sp > rec) {
+        return Err(R::MissingRestore { pc });
+    }
+    Ok(())
+}

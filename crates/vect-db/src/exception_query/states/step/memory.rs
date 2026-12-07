@@ -1,0 +1,255 @@
+//! Memory accesses: the record's words while registered, stack words before.
+//!
+//! An address resolves to an exact frame offset, a frame offset plus an
+//! unknown index, some stack address, the TEB, a chain value, the record
+//! pointer, or memory that is not the stack. String operations
+//! (`stos`/`movs`/`lods`/`scas`/`cmps`) on the stack cover `count × element`
+//! bytes from their pointer (DF = 0): a `rep` form needs a constant `ECX`.
+
+use iced_x86::{Instruction, Mnemonic, OpAccess, Register, UsedMemory};
+
+use super::super::machine::{ECX, ESP, Machine, Phase, Val, gpr};
+use super::super::{FrameLayout, Slot};
+use super::{Ctx, Found, Proof, R};
+
+/// Where a memory operand points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Addr {
+    /// Frame offset from `ESP` at entry.
+    Exact(i32),
+    /// A frame offset (the constant part) plus an unknown index.
+    Indexed(i32),
+    /// Some stack address.
+    AnyStack,
+    Teb,
+    Chain,
+    Record,
+    /// Not the stack (an object pointer, a global).
+    Foreign,
+}
+
+/// The address `base + index * scale + disp` given the register values.
+pub(super) fn resolve(m: &Machine, base: Register, index: Register, scale: u32, disp: i32) -> Addr {
+    let val = |r: Register| gpr(r).map(|n| m.get(n));
+    let (b, x) = (val(base), val(index));
+    let any = |f: &dyn Fn(Val) -> bool| b.is_some_and(f) || x.is_some_and(f);
+    if any(&|v| v == Val::Teb) {
+        return Addr::Teb;
+    }
+    if any(&Val::chain) {
+        return Addr::Chain;
+    }
+    if any(&|v| v == Val::RecordPtr) {
+        return Addr::Record;
+    }
+    let offset = |o: i32| o.wrapping_add(disp);
+    match (b, x) {
+        (Some(Val::Frame(o)), None) => Addr::Exact(offset(o)),
+        (Some(Val::Frame(o)), Some(Val::Const(c))) => {
+            Addr::Exact(offset(o).wrapping_add((c as i32).wrapping_mul(scale as i32)))
+        }
+        (Some(Val::Frame(o) | Val::FrameIndexed(o)), x) if !x.is_some_and(Val::stack) => {
+            Addr::Indexed(offset(o))
+        }
+        (b, Some(Val::Frame(o) | Val::FrameIndexed(o)))
+            if scale == 1 && !b.is_some_and(Val::stack) =>
+        {
+            Addr::Indexed(offset(o))
+        }
+        _ if any(&Val::stack) => Addr::AnyStack,
+        _ => Addr::Foreign,
+    }
+}
+
+/// What the accesses of one instruction found.
+#[derive(Debug, Default)]
+pub(super) struct Accessed {
+    /// `i` is the one allowed load of `next`.
+    pub next_load: bool,
+    /// Elements a string operation processed (its pointer registers move by
+    /// that many elements); `None` when it is not one, or not on the stack.
+    pub elements: Option<u64>,
+}
+
+pub(super) fn string_op(i: &Instruction) -> bool {
+    use Mnemonic as M;
+    matches!(
+        i.mnemonic(),
+        M::Stosb
+            | M::Stosw
+            | M::Stosd
+            | M::Movsb
+            | M::Movsw
+            | M::Movsd
+            | M::Lodsb
+            | M::Lodsw
+            | M::Lodsd
+            | M::Scasb
+            | M::Scasw
+            | M::Scasd
+            | M::Cmpsb
+            | M::Cmpsw
+            | M::Cmpsd
+            | M::Insb
+            | M::Insw
+            | M::Insd
+            | M::Outsb
+            | M::Outsw
+            | M::Outsd
+    ) && i.op_count() > 0
+        && (0..i.op_count()).any(|k| i.op_kind(k) != iced_x86::OpKind::Register)
+}
+
+/// The element size of a string operation (iced reports a `rep` form's
+/// memory size as unknown).
+pub(super) fn element(i: &Instruction) -> i64 {
+    use Mnemonic as M;
+    match i.mnemonic() {
+        M::Stosb | M::Movsb | M::Lodsb | M::Scasb | M::Cmpsb | M::Insb | M::Outsb => 1,
+        M::Stosw | M::Movsw | M::Lodsw | M::Scasw | M::Cmpsw | M::Insw | M::Outsw => 2,
+        _ => 4,
+    }
+}
+
+pub(super) fn rep(i: &Instruction) -> bool {
+    i.has_rep_prefix() || i.has_repe_prefix() || i.has_repne_prefix()
+}
+
+/// A stack access while registered: the record's words, the stack beyond.
+pub(super) fn accesses(
+    ctx: &Ctx<'_>,
+    found: &Found,
+    m: &mut Machine,
+    i: &Instruction,
+    used: &[UsedMemory],
+) -> Proof<Accessed> {
+    let pc = i.ip();
+    let mut out = Accessed::default();
+    let string = string_op(i);
+    for u in used.iter().filter(|u| u.segment() != Register::FS) {
+        let scale = u.scale().max(1);
+        let addr = resolve(m, u.base(), u.index(), scale, u.displacement() as u32 as i32);
+        let write = !matches!(u.access(), OpAccess::Read | OpAccess::CondRead);
+        let mut size = i64::try_from(u.memory_size().size()).unwrap_or(i64::MAX).max(1);
+        if string && addr != Addr::Foreign && m.phase != Phase::Unregistered {
+            let element = element(i);
+            let count = if rep(i) {
+                match m.get(ECX) {
+                    Val::Const(n) => u64::from(n),
+                    _ => return Err(R::UnboundedStringOp { pc }),
+                }
+            } else {
+                1
+            };
+            out.elements = Some(count);
+            size = element.saturating_mul(i64::try_from(count).unwrap_or(i64::MAX));
+        }
+        let implicit = implicit(i, u);
+        match addr {
+            Addr::Teb => return Err(R::HeadAccess { pc }),
+            Addr::Chain if m.phase != Phase::Unregistered => {
+                return Err(R::ChainValueUse { pc });
+            }
+            Addr::Record if m.phase != Phase::Unregistered => return Err(R::SlotEscape { pc }),
+            _ => {}
+        }
+        match m.phase {
+            Phase::Pre => match addr {
+                Addr::Exact(at) if write => {
+                    // A later push or mov re-adds the word it writes (transfer).
+                    let end = i64::from(at).saturating_add(size);
+                    m.words
+                        .retain(|&k, _| i64::from(k) + 4 <= i64::from(at) || end <= i64::from(k));
+                }
+                Addr::Indexed(_) | Addr::AnyStack if write => m.words.clear(),
+                _ => {}
+            },
+            Phase::Registered(state) => {
+                let Some(rec) = found.record else { continue };
+                match addr {
+                    Addr::Exact(at) => {
+                        if let Some(new) = record_word(ctx, m, rec, at, size, write, state, i)? {
+                            m.phase = Phase::Registered(new);
+                        }
+                        if !write && touches(rec, at, size) {
+                            out.next_load = true;
+                        }
+                    }
+                    // Under C++ object bounds an index stays in the object
+                    // its constant part names: never one of the record, the
+                    // saved registers or the return address.
+                    Addr::Indexed(c) if (rec..4).contains(&c) => {
+                        return Err(R::UnresolvedStackAccess { pc });
+                    }
+                    Addr::AnyStack if write && !implicit => {
+                        return Err(R::UnresolvedStackAccess { pc });
+                    }
+                    Addr::AnyStack if u.base() == Register::ESP && !implicit => {
+                        return Err(R::UnresolvedStackAccess { pc });
+                    }
+                    _ => {}
+                }
+            }
+            Phase::Unregistered => {}
+        }
+    }
+    Ok(out)
+}
+
+fn touches(rec: i32, at: i32, size: i64) -> bool {
+    i64::from(at) < i64::from(rec) + i64::from(FrameLayout::SIZE)
+        && i64::from(at) + size > i64::from(rec)
+}
+
+/// `push`/`pop`/`call` stack traffic, not an operand of the instruction.
+fn implicit(i: &Instruction, u: &UsedMemory) -> bool {
+    let explicit = (0..i.op_count()).any(|k| i.op_kind(k) == iced_x86::OpKind::Memory)
+        && u.base() == i.memory_base()
+        && u.index() == i.memory_index()
+        && u.displacement() as u32 == i.memory_displacement32();
+    !explicit && u.base() == Register::ESP && gpr(u.base()) == Some(ESP)
+}
+
+/// An exact access at `at` of `size` bytes against the record at `rec`:
+/// the new state when it is a proven state write, an error when it touches
+/// the record otherwise, `None` when it misses the record or is the `next`
+/// load (checked by the caller).
+#[allow(clippy::too_many_arguments)]
+fn record_word(
+    ctx: &Ctx<'_>,
+    m: &Machine,
+    rec: i32,
+    at: i32,
+    size: i64,
+    write: bool,
+    state: i32,
+    i: &Instruction,
+) -> Proof<Option<i32>> {
+    let pc = i.ip();
+    if !touches(rec, at, size) {
+        return Ok(None);
+    }
+    let rel = at - rec;
+    let slot = ctx.layout.slot(rel.max(0)).unwrap_or(Slot::Next);
+    let size = i32::try_from(size).unwrap_or(i32::MAX);
+    let whole = |s: Slot| {
+        rel >= 0
+            && ctx.layout.slot(rel) == Some(s)
+            && ctx.layout.slot(rel.saturating_add(size - 1)) == Some(s)
+    };
+    let string = string_op(i);
+    if !write {
+        let load = !string
+            && i.mnemonic() == Mnemonic::Mov
+            && i.op0_kind() == iced_x86::OpKind::Register
+            && i.op0_register().size() == 4
+            && rel == 0
+            && size == 4;
+        return if load { Ok(None) } else { Err(R::SlotRead { pc, slot }) };
+    }
+    if string || !whole(Slot::State) {
+        return Err(R::SlotWrite { pc, slot });
+    }
+    super::transfer::state_write(ctx, m, i, state, rel - ctx.layout.state_in_record(), size)
+        .map(Some)
+}

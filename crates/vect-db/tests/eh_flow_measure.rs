@@ -12,11 +12,15 @@
 //!   diagnostics too, and a histogram of those other kinds (functions per
 //!   kind);
 //! - for `Cleanup`, how far the inline-cleanup certificate
-//!   (`exception_query/inline_cleanup.rs`) got. Its refusal reason is not
-//!   exposed (`prove` answers `Option`), so only two public signs are counted:
-//!   a one-block CFG (the certificate's first gate; it refuses every other
-//!   CFG) and C with no `__vect_fs_base` left in it (the bookkeeping was hidden,
-//!   or the function never touched FS itself, as with `__EH_prolog3`).
+//!   (`exception_query/inline_cleanup.rs`) got: two public signs (a one-block
+//!   CFG, its first gate; C with no `__vect_fs_base` left in it) and, since
+//!   E2, its typed reason (`vect_db::cleanup_certificate`), each split by the
+//!   outcome of the state proof;
+//! - EH-FLOW E2: the outcome of the state proof (`vect_db::eh_states`):
+//!   `Proven` or the refusal reason, per kind (`Cleanup`, `Try`), for
+//!   functions whose only diagnostic is `ExceptionFlow` and for the others,
+//!   with up to three examples (address and refusal) per reason. This is the E2 ceiling;
+//!   E2 itself changes no C, so `done` stays as it was.
 //!
 //! Inputs, `vect_image::test_input::local_input` keys:
 //!
@@ -75,7 +79,13 @@ struct Kind {
     other: BTreeMap<String, usize>,
     one_block: usize,
     fs_hidden: usize,
+    /// State proof outcome -> [EH-only, with other diagnostics].
+    proof: BTreeMap<&'static str, [usize; 2]>,
+    /// Cleanup certificate outcome -> [state proven, state refused].
+    certificate: BTreeMap<&'static str, [usize; 2]>,
 }
+
+const EXAMPLES: usize = 3;
 
 /// One TSV row: (done, eh kind, diagnostic kinds).
 type Row = (bool, String, String);
@@ -97,6 +107,7 @@ fn run() {
     let (mut total, mut with_c, mut done, mut lies) = (0usize, 0usize, 0usize, 0usize);
     let mut kinds: BTreeMap<&'static str, Kind> = BTreeMap::new();
     let mut rows: BTreeMap<u64, Row> = BTreeMap::new();
+    let mut examples: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     for (i, &addr) in all.iter().enumerate() {
         {
             let f = Function::new(&db, addr);
@@ -135,6 +146,31 @@ fn run() {
                 k.done += usize::from(p.done);
                 k.one_block += usize::from(blocks == 1);
                 k.fs_hidden += usize::from(!text.contains("__vect_fs_base"));
+                let states = vect_db::eh_states(&db, img, f);
+                let proof = match &states {
+                    Some(Ok(_)) => "Proven",
+                    Some(Err(r)) => r.reason(),
+                    None => "NoFrame",
+                };
+                let with_other = usize::from(
+                    !p.diagnostics.iter().all(|d| d.kind == DiagnosticKind::ExceptionFlow),
+                );
+                k.proof.entry(proof).or_default()[with_other] += 1;
+                if proof != "Proven" {
+                    let seen = examples.entry(proof).or_default();
+                    if seen.len() < EXAMPLES {
+                        let why = states.and_then(Result::err);
+                        seen.push(format!("{addr:#x} {why:?}"));
+                    }
+                }
+                if kind == "Cleanup" {
+                    let cert = match vect_db::cleanup_certificate(&db, img, f) {
+                        Some(Ok(())) => "Certified",
+                        Some(Err(r)) => r.reason(),
+                        None => "NoFrame",
+                    };
+                    k.certificate.entry(cert).or_default()[usize::from(proof != "Proven")] += 1;
+                }
             }
             rows.insert(addr, (p.done, kind.to_owned(), diags.join(",")));
         }
@@ -157,10 +193,30 @@ fn run() {
         println!("  other kinds (functions): {}", hist.join(", "));
         if *name == "Cleanup" {
             println!(
-                "  certificate (reason not exposed): one-block CFG {}, no __vect_fs_base in C {}",
+                "  certificate: one-block CFG {}, no __vect_fs_base in C {}",
                 k.one_block, k.fs_hidden
             );
+            println!("  certificate reason: state proven / refused");
+            for (reason, [proven, refused]) in &k.certificate {
+                println!("    {reason:<24} {proven:>7} {refused:>7}");
+            }
         }
+    }
+    println!("E2 state proof (functions): Cleanup EH-only / other, Try EH-only / other");
+    let mut outcomes: Vec<&'static str> =
+        kinds.values().flat_map(|k| k.proof.keys().copied()).collect();
+    outcomes.sort_unstable();
+    outcomes.dedup();
+    let cell = |kind: &str, outcome: &str| {
+        kinds.get(kind).and_then(|k| k.proof.get(outcome)).copied().unwrap_or_default()
+    };
+    for outcome in &outcomes {
+        let [c0, c1] = cell("Cleanup", outcome);
+        let [t0, t1] = cell("Try", outcome);
+        println!("  {outcome:<24} {c0:>7} {c1:>7} {t0:>7} {t1:>7}");
+    }
+    for (reason, seen) in &examples {
+        println!("  e.g. {reason}: {}", seen.join("; "));
     }
 
     if let Some(out) = vect_image::test_input::local_input("VECTRE_EH_LIST") {

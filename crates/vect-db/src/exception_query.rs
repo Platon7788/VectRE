@@ -1,15 +1,131 @@
 //! C++ EH facts for the common C view. No independent metadata decoder.
 
+use rdex::facts::{FrameEffect, X86CxxFrame};
 use vect_decomp::c_print::{CCatch, CExceptionNotes, CTryBlock};
 
 use crate::queries::{Function, cfg};
 use crate::{Db, ImageInput};
 
 mod inline_cleanup;
+mod layout;
+mod states;
+
+pub use inline_cleanup::CleanupRefusal;
+pub use states::{
+    EhRefusal, EhStates, FrameLayout, RegistrationFault, RegistrationForm, Slot, ThrowPoints,
+};
 
 const SHOW_TRY: usize = 8;
 const SHOW_CATCH: usize = 8;
 const SHOW_CONTINUATION: usize = 4;
+
+/// rdex's x86 C++ EH frame of `f`. `None` when there is none to show: x64,
+/// a patched or reconstructed image, no frame. `Some(Err(()))` when its
+/// metadata is unreadable.
+fn frame_of(db: &dyn Db, img: ImageInput, f: Function<'_>) -> Option<Result<X86CxxFrame, ()>> {
+    let image = img.parsed(db);
+    let pe = image.pe()?;
+    // Dump reconstruction and code-page edits do not describe the same PE
+    // that rdex would scan here. Do not retain facts from an old observation.
+    if pe.is_64_bit() || img.code_patched(db) {
+        return None;
+    }
+    let rva = u32::try_from(f.entry(db).checked_sub(image.base())?).ok()?;
+    if !pe.is_code_rva(rva) {
+        return None;
+    }
+    let frame = rdex::facts::x86_cxx_frame(pe, rva);
+    let _ = crate::cancel::poll(db);
+    match frame {
+        Ok(Some(frame)) => Some(Ok(frame)),
+        Ok(None) => None,
+        Err(_) => Some(Err(())),
+    }
+}
+
+/// EH-FLOW E2: the proven EH state at every throw point of the x86 C++ EH
+/// function `f` ([`EhStates`]), or the reason it is not proven
+/// ([`EhRefusal`]). `None` when `f` has no x86 C++ EH frame (as for the
+/// C view's notes). Does not change the C view.
+pub fn eh_states(
+    db: &dyn Db,
+    img: ImageInput,
+    f: Function<'_>,
+) -> Option<Result<EhStates, EhRefusal>> {
+    let frame = match frame_of(db, img, f)? {
+        Ok(frame) => frame,
+        Err(()) => return Some(Err(EhRefusal::Unreadable)),
+    };
+    let image = img.parsed(db);
+    let g = cfg(db, img, f);
+    let base = image.base();
+    let helpers = std::cell::OnceCell::new();
+    let helper = |va: u64| -> Option<FrameEffect> {
+        let all = helpers.get_or_init(|| crate::crt_query::crt_helpers(db, img).clone());
+        let rva = u32::try_from(va.checked_sub(base)?).ok()?;
+        all.as_ref()?.frames.iter().find(|h| h.rva == rva).map(|h| h.effect.clone())
+    };
+    let probe = |va: u64| crate::crt_query::is_sp_shift_target(db, img, va);
+    let stops = crate::queries::noreturn_calls(db, img, f);
+    let noreturn = |pc: u64| stops.binary_search(&pc).is_ok();
+    let clobbers = |target: Option<u64>| callee_clobbers(db, img, target);
+    let unknown = |_: u64| None;
+    let env = states::Env {
+        helper: &helper,
+        purge: &unknown,
+        probe: &probe,
+        noreturn: &noreturn,
+        clobbers: &clobbers,
+    };
+    let first = states::prove(image, g, &frame, &env);
+    if !matches!(
+        first,
+        Err(EhRefusal::UnresolvedStackAccess { .. } | EhRefusal::StackMismatch { .. })
+    ) {
+        return Some(first);
+    }
+    // Only stack offsets after a call need the callees' purges: Low of `f`
+    // is built for that alone (transient, MEM-1a). A purge known only from
+    // a neighbour module's export name is not used.
+    let low = crate::queries::lift_of(db, img, f);
+    let sites = crate::queries::purge_sites(db, img, &low);
+    let purge = |pc: u64| sites.by_body.get(&pc).or_else(|| sites.by_name.get(&pc)).copied();
+    let env = states::Env { purge: &purge, ..env };
+    Some(states::prove(image, g, &frame, &env))
+}
+
+/// The non-volatile registers (`EBX`, `EBP`, `ESI`, `EDI`; bit = encoding
+/// number) a direct in-image callee may change: those its complete summary
+/// writes, all but `EBP` when its summary is not complete (`__aulldvrm`
+/// returns in `EBX:ECX`). Imports and indirect callees follow the ABI.
+fn callee_clobbers(db: &dyn Db, img: ImageInput, target: Option<u64>) -> u8 {
+    const NONVOLATILE: [u8; 4] = [3, 5, 6, 7];
+    let Some(t) = target else { return 0 };
+    if crate::queries::functions(db, img).binary_search(&t).is_err() {
+        return 0;
+    }
+    let s = crate::summary(db, img, Function::new(db, t));
+    if !s.done {
+        return (1 << 3) | (1 << 6) | (1 << 7);
+    }
+    NONVOLATILE
+        .into_iter()
+        .filter(|&n| s.value.writes(vect_ir::Varnode::reg(u64::from(n) * 8, 8)))
+        .fold(0, |set, n| set | (1 << n))
+}
+
+/// The inline cleanup certificate of `f` (the one that hides the frame's
+/// bookkeeping in C): `None` without an x86 cleanup-only frame, else its
+/// answer.
+pub fn cleanup_certificate(
+    db: &dyn Db,
+    img: ImageInput,
+    f: Function<'_>,
+) -> Option<Result<(), CleanupRefusal>> {
+    let frame = frame_of(db, img, f)?.ok()?;
+    frame.try_blocks.is_empty().then_some(())?;
+    Some(inline_cleanup::prove(img.parsed(db), cfg(db, img, f), &frame).map(|_| ()))
+}
 
 pub(crate) fn c_exception_notes(
     db: &dyn Db,
@@ -18,22 +134,10 @@ pub(crate) fn c_exception_notes(
 ) -> Option<CExceptionNotes> {
     let image = img.parsed(db);
     let pe = image.pe()?;
-    // Dump reconstruction and code-page edits do not describe the same PE
-    // that rdex would scan here. Do not retain facts from an old observation.
-    if pe.is_64_bit() || img.code_patched(db) {
-        return None;
-    }
     let base = image.base();
-    let rva = u32::try_from(f.entry(db).checked_sub(base)?).ok()?;
-    if !pe.is_code_rva(rva) {
-        return None;
-    }
-    let frame = rdex::facts::x86_cxx_frame(pe, rva);
-    let _ = crate::cancel::poll(db);
-    let frame = match frame {
-        Ok(Some(frame)) => frame,
-        Ok(None) => return None,
-        Err(_) => return Some(CExceptionNotes::Unreadable),
+    let frame = match frame_of(db, img, f)? {
+        Ok(frame) => frame,
+        Err(()) => return Some(CExceptionNotes::Unreadable),
     };
     if frame.try_blocks.is_empty() {
         const SHOW_CLEANUP: usize = 16;

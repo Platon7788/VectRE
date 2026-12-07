@@ -1,0 +1,269 @@
+//! EH-FLOW E2: the proven EH state at every potential throw point of an x86
+//! C++ EH function.
+//!
+//! **Level.** Decoded machine instructions over the function's CFG, the
+//! level of the inline cleanup certificate. The facts proved are about
+//! machine words that the EH runtime reads (the state word, the record, the
+//! `FS:[0]` head), and the lifted IRs do not keep them: Low/SSA see the
+//! state store as a dead store (no normal path reads it), and High prints
+//! the head as `__vect_fs_base`. Every refusal names one instruction.
+//!
+//! **What is proved.** A forward dataflow over the CFG, in reverse
+//! postorder, with an abstract machine ([`machine`]): each 32-bit register
+//! is a constant, an exact frame address (relative to `ESP` at entry), a
+//! frame address plus an unknown index, some stack address, the old head,
+//! the saved `next`, the TEB, the record's address or unknown. On every path
+//! from the entry:
+//!
+//! - the record is registered (`FS:[0]` = its address) before the first call
+//!   (an alloca probe apart), by the inline prologue or by a frame helper
+//!   (`__EH_prolog`, `__EH_prolog3`, `__EH_prolog3_catch`; rdex
+//!   `FrameHelper` effects), with `next` = old head, `handler` = the frame's
+//!   handler, `state` = -1;
+//! - while registered, the state word is written only with immediates (`mov`
+//!   of an immediate or of a register proven to hold one constant, or
+//!   `and`/`or` whose result follows from the proven state), never read;
+//!   `next` and `handler` are neither read nor written, except one load of
+//!   `next` that only restores `FS:[0]`; no address inside the record is
+//!   computed or passed on (`push esp` at the record included); string
+//!   operations on the stack have a constant count and are checked over
+//!   their whole range; no write goes through a stack address of unknown
+//!   offset, and explicit `ESP` accesses resolve to known offsets;
+//! - `FS` is written only by the registration and the restore, the head is
+//!   not read while registered, and nothing is accessed through the TEB's
+//!   own address (`fs:[18h]`);
+//! - states agree at every join (no widening);
+//! - every exit restores `FS:[0]` from the saved `next` (inline, or by a
+//!   frame helper's leave effect with `EBP` at this record's frame) or is a
+//!   call the noreturn model proves noreturn. A direct branch whose target is
+//!   not a CFG successor is an exit; every `ret` after the restore sees `ESP`
+//!   exactly at its entry value.
+//!
+//! **Scope.** [`EhStates::state_at`] covers the code reachable from the
+//! function's entry. Catch funclets and catch continuations that only the EH
+//! runtime enters are not in the CFG and are not covered: a function with
+//! try blocks is not complete on this proof alone (E3/E4).
+//!
+//! **Assumptions, said here once.** A memory access through a pointer that
+//! is not a stack address, and an indexed stack access whose constant part
+//! lies below the record or among the arguments, stay inside the object
+//! their address came from (C++ object bounds). Reads through a stack
+//! address of unknown offset are allowed. `push`/`pop`/`call` with an
+//! unknown `ESP` touch only the stack below the record. A callee keeps
+//! `EBX`, `ESI`, `EDI` and `EBP` unless it is in the image and its summary
+//! writes them or is not complete; imports and indirect callees follow the
+//! ABI. Callee purges come from the callee's own `ret N` or its import's
+//! declared name, never from a neighbour module's export name. A frame
+//! helper's enter effect starts at state -1, and its leave effect restores
+//! the head from `next`: rdex reports the effect, not those two words.
+//!
+//! The EH flags are not known yet (rdex E.1), so every instruction is a
+//! throw point, as under `/EHa`.
+
+mod flow;
+mod machine;
+mod step;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rdex::facts::{FrameEffect, X86CxxFrame};
+use vect_image::Image;
+
+pub use super::layout::{FrameLayout, Slot};
+pub(super) use flow::prove;
+
+/// How a frame is set up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RegistrationForm {
+    /// `push -1; push handler; push fs:[0]; mov fs:[0], esp` and its orders.
+    Inline,
+    /// A call of a frame helper with an enter effect (`__EH_prolog`,
+    /// `__EH_prolog3`, `__EH_prolog3_catch`).
+    Helper {
+        /// The helper's entry.
+        helper: u64,
+    },
+}
+
+/// Which instructions can throw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ThrowPoints {
+    /// Every instruction (`/EHa`, or flags not known).
+    EveryInstruction,
+}
+
+/// The proven EH state of an x86 C++ EH function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EhStates {
+    /// Where the record lies relative to the funclets' frame pointer.
+    pub layout: FrameLayout,
+    /// The record's address relative to `ESP` at entry.
+    pub record: i32,
+    /// How the frame is set up.
+    pub form: RegistrationForm,
+    /// Which instructions [`Self::state_at`] covers.
+    pub throw_points: ThrowPoints,
+    /// The state before each instruction executed while the record is
+    /// registered, for the code reachable from the entry only: catch
+    /// funclets and continuations entered by the EH runtime are not here.
+    /// Every call site is among them.
+    pub state_at: BTreeMap<u64, i32>,
+    /// The calls made while registered, with their state.
+    pub calls: BTreeMap<u64, i32>,
+    /// The instructions that register the record (`mov fs:[0], …` or the
+    /// helper call).
+    pub registrations: BTreeSet<u64>,
+    /// The instructions that restore the head (`mov fs:[0], …` or the
+    /// helper call).
+    pub unregistrations: BTreeSet<u64>,
+    /// Calls the noreturn model proves noreturn that end a path while
+    /// registered.
+    pub noreturn_exits: BTreeSet<u64>,
+}
+
+/// What a registration lacked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RegistrationFault {
+    /// The published address is not a known frame address.
+    NotFrame,
+    /// The record's `next` is not the old head.
+    Next,
+    /// The record's handler is not the frame's.
+    Handler,
+    /// The record's initial state is not -1.
+    InitialState,
+    /// `ESP` before the helper call is not known.
+    StackUnknown,
+    /// A second registration at another place, or after a restore.
+    Again,
+}
+
+/// Why the state proof refused a function. Each names the instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EhRefusal {
+    /// rdex could not read the frame's metadata.
+    Unreadable,
+    /// An instruction of the CFG cannot be decoded, or lies outside code.
+    Undecodable { pc: u64 },
+    /// More than the instruction budget.
+    TooLarge,
+    /// No path registers the record.
+    NeverRegistered,
+    /// A call before the record is registered.
+    CallBeforeRegistration { pc: u64 },
+    /// The registration does not publish the expected record.
+    BadRegistration { pc: u64, fault: RegistrationFault },
+    /// A frame helper's record is not at [`FrameLayout`]'s place.
+    LayoutMismatch { pc: u64 },
+    /// A frame helper where its effect does not fit (leave before enter).
+    HelperOutOfPlace { pc: u64 },
+    /// An access to `FS` other than the registration and the restore.
+    HeadAccess { pc: u64 },
+    /// The state word is written from a register not proven to hold one
+    /// constant.
+    StateFromRegister { pc: u64 },
+    /// The state word is written with a value that is not a known constant.
+    StateNotConstant { pc: u64 },
+    /// A state store names a state outside the unwind map.
+    StateOutOfRange { pc: u64, state: i32 },
+    /// A word of the record is read.
+    SlotRead { pc: u64, slot: Slot },
+    /// `next` or `handler` is written.
+    SlotWrite { pc: u64, slot: Slot },
+    /// An address inside the record is computed.
+    SlotEscape { pc: u64 },
+    /// The old head or the saved `next` reaches ordinary code.
+    ChainValueUse { pc: u64 },
+    /// A stack access whose address is not a known frame offset.
+    UnresolvedStackAccess { pc: u64 },
+    /// Two paths join with different states (`pc` is the join's first
+    /// instruction).
+    StateConflict { pc: u64, a: i32, b: i32 },
+    /// A registered path joins one that is not.
+    PhaseConflict { pc: u64 },
+    /// A path leaves the function (a return, a branch to a target outside the
+    /// CFG, a call that may return to code outside it), releases the frame
+    /// (`ESP` above the record) or calls the leave helper with another
+    /// frame, while the record is registered.
+    MissingRestore { pc: u64 },
+    /// A `rep` string operation on the stack without a constant `ECX`.
+    UnboundedStringOp { pc: u64 },
+    /// `std`: string operations would run downwards.
+    DirectionFlag { pc: u64 },
+    /// A `ret` after the restore where `ESP` is not exactly its entry value.
+    StackMismatch { pc: u64 },
+    /// A path ends in something other than a return, a jump out or a
+    /// noreturn call while registered (unresolved jump, trap).
+    UnknownExit { pc: u64 },
+}
+
+impl EhRefusal {
+    /// The reason's name, without its address.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Unreadable => "Unreadable",
+            Self::Undecodable { .. } => "Undecodable",
+            Self::TooLarge => "TooLarge",
+            Self::NeverRegistered => "NeverRegistered",
+            Self::CallBeforeRegistration { .. } => "CallBeforeRegistration",
+            Self::BadRegistration { .. } => "BadRegistration",
+            Self::LayoutMismatch { .. } => "LayoutMismatch",
+            Self::HelperOutOfPlace { .. } => "HelperOutOfPlace",
+            Self::HeadAccess { .. } => "HeadAccess",
+            Self::StateFromRegister { .. } => "StateFromRegister",
+            Self::StateNotConstant { .. } => "StateNotConstant",
+            Self::StateOutOfRange { .. } => "StateOutOfRange",
+            Self::SlotRead { .. } => "SlotRead",
+            Self::SlotWrite { .. } => "SlotWrite",
+            Self::SlotEscape { .. } => "SlotEscape",
+            Self::ChainValueUse { .. } => "ChainValueUse",
+            Self::UnresolvedStackAccess { .. } => "UnresolvedStackAccess",
+            Self::StateConflict { .. } => "StateConflict",
+            Self::PhaseConflict { .. } => "PhaseConflict",
+            Self::MissingRestore { .. } => "MissingRestore",
+            Self::UnboundedStringOp { .. } => "UnboundedStringOp",
+            Self::DirectionFlag { .. } => "DirectionFlag",
+            Self::StackMismatch { .. } => "StackMismatch",
+            Self::UnknownExit { .. } => "UnknownExit",
+        }
+    }
+}
+
+/// What the proof asks of the rest of the image.
+pub(super) struct Env<'a> {
+    /// The frame helper effect of a call target, if it is one.
+    pub helper: &'a dyn Fn(u64) -> Option<FrameEffect>,
+    /// The bytes a call's callee takes off the stack, when known.
+    pub purge: &'a dyn Fn(u64) -> Option<u32>,
+    /// Whether a call target shifts `ESP` by `EAX` (an alloca probe).
+    pub probe: &'a dyn Fn(u64) -> bool,
+    /// Whether the call at this address is proven noreturn.
+    pub noreturn: &'a dyn Fn(u64) -> bool,
+    /// The non-volatile registers (bit = encoding number) a callee may
+    /// change against the ABI; the argument is the direct target, if any.
+    pub clobbers: &'a dyn Fn(Option<u64>) -> u8,
+}
+
+/// Facts of the function every step reads.
+pub(super) struct Ctx<'a> {
+    pub image: &'a Image,
+    pub frame: &'a X86CxxFrame,
+    pub env: &'a Env<'a>,
+    pub layout: FrameLayout,
+    pub handler_va: u64,
+}
+
+/// What the steps found out about the function as a whole.
+#[derive(Default)]
+pub(super) struct Found {
+    pub record: Option<i32>,
+    pub form: Option<RegistrationForm>,
+    pub registrations: BTreeSet<u64>,
+    pub unregistrations: BTreeSet<u64>,
+}
+
+pub(super) type Proof<T> = Result<T, EhRefusal>;

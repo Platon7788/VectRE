@@ -1,6 +1,8 @@
 //! E1–E3: link-map evidence and the real common C view of MSVC x86 PE.
 
 mod eh_flow;
+mod eh_states;
+mod eh_states_neg;
 mod normal_run;
 #[path = "../oracle3/mod.rs"]
 mod oracle3;
@@ -257,7 +259,7 @@ mod negative {
             .expect("authored C++ EH registration")
     }
 
-    fn file_range(bytes: &[u8], image: &Image, va: u64, len: usize) -> Range<usize> {
+    pub(super) fn file_range(bytes: &[u8], image: &Image, va: u64, len: usize) -> Range<usize> {
         let pe = object::File::parse(bytes).expect("compiler fixture PE");
         let range = pe
             .sections()
@@ -280,7 +282,12 @@ mod negative {
 
     // Edit copies of the immutable image before open(). A VectRE code overlay
     // would suppress EH facts by itself and make these tests vacuous.
-    fn replace_instruction(bytes: &[u8], image: &Image, i: Instruction, prefix: &[u8]) -> Vec<u8> {
+    pub(super) fn replace_instruction(
+        bytes: &[u8],
+        image: &Image,
+        i: Instruction,
+        prefix: &[u8],
+    ) -> Vec<u8> {
         let range = file_range(bytes, image, i.ip(), i.len());
         assert!(prefix.len() <= range.len());
         let mut variant = bytes.to_vec();

@@ -208,6 +208,10 @@ pub use diag_groups::{
     DiagCounts, DiagGroup, DiagLevel, diagnostic_counts, diagnostic_level, group_diagnostics,
     image_diagnostic_groups,
 };
+pub use exception_query::{
+    CleanupRefusal, EhRefusal, EhStates, FrameLayout, RegistrationFault, RegistrationForm, Slot,
+    ThrowPoints, cleanup_certificate, eh_states,
+};
 pub use facts_query::{discovery_facts, function_map, map_seeds};
 pub use find::{FindScan, MAX_FIND_HITS, Pattern, PatternError, find_bytes, find_bytes_scan};
 pub use fingerprint_query::{FunctionFingerprint, fingerprints};
