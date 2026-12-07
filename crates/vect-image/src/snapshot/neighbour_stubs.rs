@@ -65,11 +65,16 @@ fn stub_rows(
         }
     }
     if skipped > 0 {
-        notes.push(format!(
-            "neighbours: {skipped} executable runs outside the modules not read for stubs              (over {MAX_STUB_BYTES} bytes in all)"
-        ));
+        notes.push(skipped_note(skipped));
     }
     out
+}
+
+/// The note for `skipped` executable runs past [`MAX_STUB_BYTES`].
+fn skipped_note(skipped: usize) -> String {
+    format!(
+        "neighbours: {skipped} executable runs outside the modules not read for stubs (over {MAX_STUB_BYTES} bytes in all)"
+    )
 }
 
 /// Where the stub at `at` lands: an address `is_export` accepts, after at
@@ -250,5 +255,15 @@ pub(super) fn freed(
     match vect_analysis::inherit_effect(entry, &exits) {
         vect_analysis::StackEffect::Purge(p) => Some(p),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod note_tests {
+    #[test]
+    fn the_skipped_note_reads_as_one_sentence() {
+        let note = super::skipped_note(2);
+        assert!(!note.contains("  "), "{note:?}");
+        assert!(note.contains("not read for stubs (over 268435456 bytes in all)"), "{note:?}");
     }
 }
