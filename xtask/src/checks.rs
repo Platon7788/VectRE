@@ -34,10 +34,20 @@ struct Step {
     env: &'static [(&'static str, &'static str)],
     /// Дописать `--test <имя>` каждого таргета из [`check_targets`].
     every_test: bool,
+    /// Запустить команду отдельно на каждый член воркспейса (`-p <крейт>`).
+    per_package: bool,
 }
 
 const fn step(name: &'static str, args: &'static [&'static str]) -> Step {
-    Step { name, args, advisory: false, needs: None, env: &[], every_test: false }
+    Step {
+        name,
+        args,
+        advisory: false,
+        needs: None,
+        env: &[],
+        every_test: false,
+        per_package: false,
+    }
 }
 
 /// Предупреждения rustdoc — ошибки (битая или неоднозначная ссылка в доках).
@@ -49,8 +59,18 @@ const CHECK: &[Step] = &[
     // Без `--all`: `--all` форматирует и path-зависимости (`../remu64`,
     // `../egui-custom-mods`), они не rustfmt-чистые под своим конфигом.
     // `cargo fmt --check` в корне виртуального воркспейса смотрит только
-    // его члены.
-    step("fmt", &["fmt", "--check"]),
+    // его члены. По пакету: один `cargo fmt` на весь воркспейс зовёт один
+    // rustfmt со всеми корнями таргетов (пути `\\?\`, >400 файлов), и
+    // командная строка Windows (32 767 символов) не вмещает её (os error 206).
+    Step {
+        name: "fmt",
+        args: &["fmt", "--check"],
+        advisory: false,
+        needs: None,
+        env: &[],
+        every_test: false,
+        per_package: true,
+    },
     step("clippy", &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
     // Сборка пользователя — без фич dev-зависимостей. `--all-targets` тянет
     // тест-таргеты, и их dev-зависимости включают фичи крейтов воркспейса
@@ -68,6 +88,7 @@ const CHECK: &[Step] = &[
         needs: None,
         env: DOC_WARNINGS,
         every_test: false,
+        per_package: false,
     },
     Step {
         name: "doc-private",
@@ -76,6 +97,7 @@ const CHECK: &[Step] = &[
         needs: None,
         env: DOC_WARNINGS,
         every_test: false,
+        per_package: false,
     },
     // TGT-1: один `cargo test --workspace` вместо `tests` + `tests-db` +
     // `tests-lift` + `tests-mcp` + `tests-cli`. Набор тот же: `--lib --bins`
@@ -91,6 +113,7 @@ const CHECK: &[Step] = &[
         needs: None,
         env: &[],
         every_test: true,
+        per_package: false,
     },
     // Доктесты — отдельной командой (`--doc` не сочетается с выбором
     // таргетов), тем же выбором пакетов.
@@ -102,6 +125,7 @@ const CHECK: &[Step] = &[
         needs: Some("deny"),
         env: &[],
         every_test: false,
+        per_package: false,
     },
 ];
 
@@ -699,20 +723,33 @@ fn run(what: &str, steps: &[Step], filter: &[String]) -> anyhow::Result<()> {
             shown += &format!(" --test <{} targets: all but gates and measures>", targets.len());
             args.extend(targets.into_iter().flat_map(|t| ["--test".to_owned(), t]));
         }
+        let packages: Vec<Option<String>> = if s.per_package {
+            crate::test_targets::by_crate(&root)?.into_keys().map(Some).collect()
+        } else {
+            vec![None]
+        };
+        if s.per_package {
+            shown += &format!(" -p <each of {} members>", packages.len());
+        }
         println!("\n=== {}: cargo {shown}", s.name);
         let started = Instant::now();
-        let ok = Command::new(&cargo)
-            .current_dir(&root)
-            .env(STRICT_ENV, &strict)
-            .env(crate::app_dir::ENV, app_dir.path())
-            .envs(s.env.iter().copied())
-            .args(&args)
-            .status()
-            .map(|st| st.success())
-            .unwrap_or_else(|e| {
+        let mut ok = true;
+        for package in &packages {
+            let mut cmd = Command::new(&cargo);
+            cmd.current_dir(&root)
+                .env(STRICT_ENV, &strict)
+                .env(crate::app_dir::ENV, app_dir.path())
+                .envs(s.env.iter().copied())
+                .args(&args);
+            if let Some(p) = package {
+                cmd.args(["-p", p]);
+            }
+            // Все пакеты, а не до первого провала: отчёт называет каждый.
+            ok &= cmd.status().map(|st| st.success()).unwrap_or_else(|e| {
                 eprintln!("cannot run cargo: {e}");
                 false
             });
+        }
         let outcome = match (ok, s.advisory) {
             (true, _) => Outcome::Pass,
             (false, true) => Outcome::Warn,
