@@ -151,10 +151,11 @@ fn overlapping_pdata_entries_go_to_rdex_whole_and_come_back_as_pe0068() {
 /// 6–10 мс, до R13 — 2,6–3,9 с в release), а перекрытие названо `PE0068`
 /// с итогом rdex. Предел — с запасом на debug и занятую машину; регрессия
 /// R13 в debug — десятки секунд.
-/// Это локальный повтор входов из игнорируемого каталога fuzz; обязательный
-/// тест `.pdata` выше создаёт собственную фикстуру и не читает этот каталог.
+/// Входы — локальный каталог fuzz вне git, не корпус: тест идёт всегда,
+/// когда они есть, а без них пропускается с причиной (и в строгом режиме
+/// ворот — это не обязательный вход). Тест `.pdata` выше создаёт свою
+/// фикстуру и этот каталог не читает.
 #[test]
-#[ignore = "requires the locally collected fuzz inputs; run pdata_test -- --ignored explicitly"]
 fn the_fuzz_slow_units_open_fast_and_name_the_overlap() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/artifacts/image_open");
     let mut inputs: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
@@ -162,7 +163,7 @@ fn the_fuzz_slow_units_open_fast_and_name_the_overlap() {
         .unwrap_or_default();
     inputs.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("slow-unit-")));
     if inputs.is_empty() {
-        vect_image::test_input::missing(format_args!("{}: no slow-unit inputs", dir.display()));
+        eprintln!("skipping: {}: no slow-unit inputs (local fuzz artifacts)", dir.display());
         return;
     }
     for p in inputs {
