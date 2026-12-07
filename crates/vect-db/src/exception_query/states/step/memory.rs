@@ -9,7 +9,7 @@
 use iced_x86::{Instruction, Mnemonic, OpAccess, Register, UsedMemory};
 
 use super::super::machine::{ECX, ESP, Machine, Phase, Val, gpr};
-use super::super::{FrameLayout, Slot};
+use super::super::{RECORD_SIZE, Slot, in_record, slot};
 use super::{Ctx, Found, Proof, R};
 
 /// Where a memory operand points.
@@ -197,8 +197,7 @@ pub(super) fn accesses(
 }
 
 fn touches(rec: i32, at: i32, size: i64) -> bool {
-    i64::from(at) < i64::from(rec) + i64::from(FrameLayout::SIZE)
-        && i64::from(at) + size > i64::from(rec)
+    i64::from(at) < i64::from(rec) + i64::from(RECORD_SIZE) && i64::from(at) + size > i64::from(rec)
 }
 
 /// `push`/`pop`/`call` stack traffic, not an operand of the instruction.
@@ -230,12 +229,12 @@ fn record_word(
         return Ok(None);
     }
     let rel = at - rec;
-    let slot = ctx.layout.slot(rel.max(0)).unwrap_or(Slot::Next);
+    let word = slot(&ctx.place, rel.max(0)).unwrap_or(Slot::Next);
     let size = i32::try_from(size).unwrap_or(i32::MAX);
     let whole = |s: Slot| {
         rel >= 0
-            && ctx.layout.slot(rel) == Some(s)
-            && ctx.layout.slot(rel.saturating_add(size - 1)) == Some(s)
+            && slot(&ctx.place, rel) == Some(s)
+            && slot(&ctx.place, rel.saturating_add(size - 1)) == Some(s)
     };
     let string = string_op(i);
     if !write {
@@ -245,11 +244,11 @@ fn record_word(
             && i.op0_register().size() == 4
             && rel == 0
             && size == 4;
-        return if load { Ok(None) } else { Err(R::SlotRead { pc, slot }) };
+        return if load { Ok(None) } else { Err(R::SlotRead { pc, slot: word }) };
     }
     if string || !whole(Slot::State) {
-        return Err(R::SlotWrite { pc, slot });
+        return Err(R::SlotWrite { pc, slot: word });
     }
-    super::transfer::state_write(ctx, m, i, state, rel - ctx.layout.state_in_record(), size)
-        .map(Some)
+    let state_at = in_record(&ctx.place, ctx.place.state_disp);
+    super::transfer::state_write(ctx, m, i, state, rel - state_at, size).map(Some)
 }

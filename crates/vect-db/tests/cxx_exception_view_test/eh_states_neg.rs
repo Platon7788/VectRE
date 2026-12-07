@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 
 use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, Register};
+use rdex::facts::RecordGap;
 use vect_db::queries::{Function, cfg};
 use vect_db::{EhRefusal, EhStates, RegistrationFault, Slot};
 use vect_image::Image;
@@ -92,7 +93,7 @@ fn eh_states_mutations_of_the_inline_form() {
     let va = entry(&symbols, "eh_multi_cleanup");
     let states = proof(&bytes, va).expect("positive control");
     let code = code(&bytes, va);
-    let layout = states.layout;
+    let place = states.place;
     let at = |pc: u64| *code.iter().find(|i| i.ip() == pc).expect("instruction");
 
     // Sites.
@@ -104,7 +105,7 @@ fn eh_states_mutations_of_the_inline_form() {
                 && i.mnemonic() == Mnemonic::Mov
                 && i.op1_kind() == OpKind::Immediate32
                 && i.memory_base() == Register::EBP
-                && (i.memory_displacement32() as i32) < layout.next
+                && (i.memory_displacement32() as i32) < place.next_disp
         })
         .expect("a plain local store in the registered body")
         .ip();
@@ -120,7 +121,7 @@ fn eh_states_mutations_of_the_inline_form() {
         i.op0_kind() == OpKind::Register && {
             i.op1_kind() == OpKind::Memory
                 && i.memory_base() == Register::EBP
-                && i.memory_displacement32() as i32 == layout.next
+                && i.memory_displacement32() as i32 == place.next_disp
         }
     });
     let load = load.expect("the load of next").ip();
@@ -161,7 +162,7 @@ fn eh_states_mutations_of_the_inline_form() {
     let other = entry(&symbols, "eh_may_throw");
 
     let b = |x: i32| x.to_le_bytes()[0];
-    let disp_next = b(layout.next);
+    let disp_next = b(place.next_disp);
     let w0_bytes = image.bytes_at(w0.ip(), w0.len()).unwrap().to_vec();
     let restore_bytes = image.bytes_at(restore.ip(), restore.len()).unwrap().to_vec();
     let byte_state = image.bytes_at(byte_write.ip(), 4).unwrap().to_vec();
@@ -169,6 +170,17 @@ fn eh_states_mutations_of_the_inline_form() {
     let old_state = states.state_at[&byte_write.ip()];
     let new_state = (old_state & !0xff) | out_of_range;
     let jmp = rel32(local + 5, other);
+    // rdex's prolog fact ends at the push of the saved head: the publishing
+    // `mov fs:[0], esp` and what follows it are the proof's alone. These
+    // mutations keep the canonical pushes intact.
+    let publish = at(registration);
+    let sub = at(publish.next_ip());
+    let third = at(sub.next_ip());
+    assert_eq!((publish.len(), sub.len(), third.len()), (7, 3, 5), "{publish}; {sub}; {third}");
+    let call_first = rel32(registration + 5, other);
+    let mut early_store = vec![0xc6, 0x45, b(place.state_disp), 0x00];
+    early_store.extend_from_slice(&image.bytes_at(registration, 7).unwrap());
+    early_store.extend_from_slice(&image.bytes_at(sub.ip(), 3).unwrap());
     let after_call = at(first_call).next_ip();
     let after_call_end = span(&code, &states, after_call, 10);
     let loop_back = (local + 3).wrapping_sub(local + 16) as u8;
@@ -178,7 +190,7 @@ fn eh_states_mutations_of_the_inline_form() {
         // 1: string operations over their whole range.
         (
             "stosd's element straddles next",
-            patch(&bytes, image, local, local + 7, &[0x8d, 0x7d, b(layout.next - 2), 0xab]),
+            patch(&bytes, image, local, local + 7, &[0x8d, 0x7d, b(place.next_disp - 2), 0xab]),
             EhRefusal::SlotWrite { pc: local + 3, slot: Slot::Next },
         ),
         (
@@ -210,7 +222,35 @@ fn eh_states_mutations_of_the_inline_form() {
             patch(&bytes, image, after_call, after_call_end, &[0; 10]),
             EhRefusal::MissingRestore { pc: after_call },
         ),
-        // 4: FS beyond the two recognised forms.
+        // Past the prolog fact: a call before the publish, a state stored
+        // before it, the head read while registered.
+        (
+            "a call in place of the publish",
+            patch(
+                &bytes,
+                image,
+                registration,
+                publish.next_ip(),
+                &[0xe8, call_first[0], call_first[1], call_first[2], call_first[3]],
+            ),
+            EhRefusal::CallBeforeRegistration { pc: registration },
+        ),
+        (
+            "the state word changed before the publish",
+            patch(&bytes, image, registration, third.next_ip(), &early_store),
+            EhRefusal::BadRegistration {
+                pc: registration + 4,
+                fault: RegistrationFault::InitialState,
+            },
+        ),
+        (
+            "the head read while registered",
+            patch(&bytes, image, local, local + 7, &[0x64, 0xa1, 0, 0, 0, 0]),
+            EhRefusal::HeadAccess { pc: local },
+        ),
+        // 4: FS beyond the two recognised forms. A mutation of the prologue
+        // itself is refused first by rdex's prologue fact (E.3): the record
+        // is not where a known prologue puts it.
         (
             "call fs:[0C0h] before registration",
             patch(
@@ -220,12 +260,12 @@ fn eh_states_mutations_of_the_inline_form() {
                 push_head.next_ip(),
                 &[0x64, 0xff, 0x15, 0xc0, 0, 0, 0],
             ),
-            EhRefusal::CallBeforeRegistration { pc: head_read.ip() },
+            EhRefusal::RecordPlaceUnknown { reason: RecordGap::Unrecognized },
         ),
         (
             "FS write before registration",
             patch(&bytes, image, head_read.ip(), head_read.next_ip(), &[0x64, 0xa3, 4, 0, 0, 0]),
-            EhRefusal::HeadAccess { pc: head_read.ip() },
+            EhRefusal::RecordPlaceUnknown { reason: RecordGap::Unrecognized },
         ),
         (
             "a write through the TEB's own address",
@@ -283,7 +323,7 @@ fn eh_states_mutations_of_the_inline_form() {
                 image,
                 w0.ip(),
                 w0.next_ip(),
-                &[w0_bytes[0], w0_bytes[1], b(layout.handler), 0, 0, 0, 0],
+                &[w0_bytes[0], w0_bytes[1], b(place.handler_disp), 0, 0, 0, 0],
             ),
             EhRefusal::SlotWrite { pc: w0.ip(), slot: Slot::Handler },
         ),
@@ -304,9 +344,9 @@ fn eh_states_mutations_of_the_inline_form() {
             EhRefusal::UnknownExit { pc: first_call },
         ),
         (
-            "initial state 0",
+            "initial state 0 (not a prologue rdex knows)",
             patch(&bytes, image, push_minus_one, push_minus_one + 2, &[0x6a, 0x00]),
-            EhRefusal::BadRegistration { pc: registration, fault: RegistrationFault::InitialState },
+            EhRefusal::RecordPlaceUnknown { reason: RecordGap::Unrecognized },
         ),
         (
             "a branch over the restore",

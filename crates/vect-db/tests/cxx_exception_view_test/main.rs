@@ -214,14 +214,19 @@ fn x86_cleanup_hides_only_certified_bookkeeping_in_c() {
     normal_run::check(&bytes, image, func, symbols["_eh_sink"], &printed.value.text);
 }
 
+/// E.4: the static runtime's `__CxxFrameHandler3` is rdex's forwarder body,
+/// so the thunk is known to go to the C++ frame handler and the cleanup is
+/// certified as with the import (before E.4 this frame kept its FS accesses).
 #[test]
-fn x86_cleanup_keeps_registration_for_an_unresolved_static_runtime() {
+fn x86_cleanup_hides_registration_for_a_static_runtime_forwarder() {
     let Some((bytes, symbols)) = fixture("cxx_cleanup_view", "/EHa", "/MT") else { return };
     let (db, img) = vect_db::open(&bytes).expect("open linked fixture");
     let virt = entry(&symbols, "eh_test_cleanup");
-    let printed = vect_db::decompile(&db, img, Function::new(&db, virt));
+    let f = Function::new(&db, virt);
+    assert_eq!(vect_db::cleanup_certificate(&db, img, f), Some(Ok(())));
+    let printed = vect_db::decompile(&db, img, f);
     assert!(printed.value.text.contains("C++ EH: on exception, cleanup"));
-    assert!(printed.value.text.contains("__vect_fs_base"), "static CRT binder was not established");
+    assert!(!printed.value.text.contains("__vect_fs_base"), "{}", printed.value.text);
 }
 
 fn disassemble(image: &vect_image::Image, mut addr: u64) -> Vec<String> {

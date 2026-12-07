@@ -14,7 +14,9 @@ mod transfer;
 
 use iced_x86::{Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, UsedMemory};
 
-use super::machine::{ESP, Machine, Phase, Val, gpr};
+use rdex::facts::PrologForm;
+
+use super::machine::{EBP, ESP, Machine, Phase, Val, gpr};
 use super::{Ctx, EhRefusal, Found, Proof, RegistrationFault, RegistrationForm};
 
 type R = EhRefusal;
@@ -86,7 +88,7 @@ fn record(found: &Found, m: &Machine) -> Option<i32> {
 }
 
 fn inside(record: i32, at: i32) -> bool {
-    (record..record + super::FrameLayout::SIZE).contains(&at)
+    (record..record + super::RECORD_SIZE).contains(&at)
 }
 
 /// Whether `n` is read as a memory operand's base or index by `i`.
@@ -162,22 +164,42 @@ fn register(ctx: &Ctx<'_>, found: &mut Found, m: &mut Machine, pc: u64, value: V
     if word(0) != Some(Val::OldHead) {
         return Err(fault(RegistrationFault::Next));
     }
-    if word(ctx.layout.handler_in_record()) != Some(Val::Const(ctx.handler_va as u32)) {
+    if word(super::in_record(&ctx.place, ctx.place.handler_disp))
+        != Some(Val::Const(ctx.handler_va as u32))
+    {
         return Err(fault(RegistrationFault::Handler));
     }
-    if word(ctx.layout.state_in_record()) != Some(Val::Const(u32::MAX)) {
+    if word(super::in_record(&ctx.place, ctx.place.state_disp)) != Some(Val::Const(u32::MAX)) {
         return Err(fault(RegistrationFault::InitialState));
     }
-    registered(found, m, pc, rec, RegistrationForm::Inline)
+    // The fact's place is relative to `EBP`: the frame pointer must be set.
+    if m.get(EBP) != Val::Frame(rec - ctx.place.next_disp) {
+        return Err(R::LayoutMismatch { pc });
+    }
+    registered(ctx, found, m, pc, rec, RegistrationForm::Inline)
 }
 
+/// The record at `rec` is published by `form`, which must be the prologue
+/// form rdex reports.
 fn registered(
+    ctx: &Ctx<'_>,
     found: &mut Found,
     m: &mut Machine,
     pc: u64,
     rec: i32,
     form: RegistrationForm,
 ) -> Proof<()> {
+    let base = ctx.image.base();
+    let fact = match (form, ctx.form) {
+        (RegistrationForm::Inline, PrologForm::Inline) => true,
+        (RegistrationForm::Helper { helper }, PrologForm::Helper { rva, .. }) => {
+            base.checked_add(u64::from(rva)) == Some(helper)
+        }
+        _ => false,
+    };
+    if !fact {
+        return Err(R::LayoutMismatch { pc });
+    }
     if m.phase != Phase::Pre
         || found.record.is_some_and(|r| r != rec)
         || found.form.is_some_and(|f| f != form)

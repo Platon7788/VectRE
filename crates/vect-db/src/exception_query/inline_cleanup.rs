@@ -9,20 +9,14 @@ use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
     OpKind, Register,
 };
-use rdex::facts::{UnwindAction, X86CxxFrame};
+use rdex::facts::{PrologForm, RecordAt, RecordGap, UnwindAction, X86CxxFrame};
 use vect_decomp::c_print::{CBookkeeping, CBookkeepingAccess as Access};
 use vect_image::Image;
 use vect_ir::Cfg;
 
-use super::layout::FrameLayout;
-
 const MAX_INSTRUCTIONS: usize = 96;
 const MAX_ACTIONS: usize = 16;
 const OLD_FP: i32 = -4; // EBP relative to entry ESP, after push EBP.
-const LAYOUT: FrameLayout = FrameLayout::MSVC_X86;
-const HEAD: i32 = LAYOUT.next; // saved FS:[0], relative to the new EBP.
-const HANDLER: i32 = LAYOUT.handler;
-const STATE: i32 = LAYOUT.state;
 const RET_ADDR: i32 = 4;
 
 /// Why the inline cleanup certificate refused a function.
@@ -35,8 +29,14 @@ pub enum CleanupRefusal {
     BlockShape,
     /// Fewer instructions than the prologue and epilogue need.
     TooShort,
-    /// The prologue is not `push ebp; mov ebp, esp; …; mov fs:[0], esp`.
+    /// The prologue is not `push ebp; mov ebp, esp; …; mov fs:[0], esp`,
+    /// or rdex does not report the inline form.
     Prologue,
+    /// rdex did not measure where the record is (`RecordAt::Unknown`).
+    RecordPlaceUnknown {
+        /// Why.
+        reason: RecordGap,
+    },
     /// The epilogue is not `mov ecx, [ebp-12]; mov fs:[0], ecx; mov esp,
     /// ebp; pop ebp; ret`.
     Epilogue,
@@ -44,8 +44,8 @@ pub enum CleanupRefusal {
     SetupWords,
     /// The pushed handler is not the frame's.
     Handler,
-    /// The handler is not `mov eax, FuncInfo; jmp __CxxFrameHandler3` of
-    /// `vcruntime140.dll`.
+    /// rdex does not report the handler's thunk going to the C++ frame
+    /// handler, or the `FuncInfo` magic is unknown (E.4).
     HandlerThunk,
     /// The `FuncInfo` header or unwind map is writable or too large.
     WritableMetadata,
@@ -81,6 +81,7 @@ impl CleanupRefusal {
             Self::BlockShape => "BlockShape",
             Self::TooShort => "TooShort",
             Self::Prologue => "Prologue",
+            Self::RecordPlaceUnknown { .. } => "RecordPlaceUnknown",
             Self::Epilogue => "Epilogue",
             Self::SetupWords => "SetupWords",
             Self::Handler => "Handler",
@@ -104,6 +105,15 @@ fn need(ok: bool, refusal: CleanupRefusal) -> Proof<()> {
 
 pub(super) fn prove(image: &Image, cfg: &Cfg, frame: &X86CxxFrame) -> Proof<Vec<CBookkeeping>> {
     use CleanupRefusal as R;
+    // Where the record's words are, by displacement from the new EBP: the
+    // rdex fact of the inline prologue (E.3).
+    need(frame.prolog.form == PrologForm::Inline, R::Prologue)?;
+    let place = match &frame.prolog.record {
+        RecordAt::Known(place) => *place,
+        RecordAt::Unknown { reason, .. } => return Err(R::RecordPlaceUnknown { reason: *reason }),
+        _ => return Err(R::Prologue),
+    };
+    let (head, handler_disp, state) = (place.next_disp, place.handler_disp, place.state_disp);
     let codes = normal_block(image, cfg)?;
     let (setup, body, end) = split(&codes).ok_or(R::TooShort)?;
     let [save_bp, set_bp, a, b, c, save_head, publish]: &[Instruction; 7] =
@@ -121,7 +131,7 @@ pub(super) fn prove(image: &Image, cfg: &Cfg, frame: &X86CxxFrame) -> Proof<Vec<
             && matches!(restore_bp.mnemonic(), Mnemonic::Pop)
             && reg_op(restore_bp, 0, Register::EBP)
             && near_return(ret)
-            && head_to_register_from_frame(load_head)
+            && head_to_register_from_frame(load_head, head)
             && register_to_head(unpublish, Register::ECX),
         R::Epilogue,
     )?;
@@ -144,7 +154,8 @@ pub(super) fn prove(image: &Image, cfg: &Cfg, frame: &X86CxxFrame) -> Proof<Vec<
         R::SetupWords,
     )?;
     need(push_imm(handler).map(u64::from) == Some(handler_at), R::Handler)?;
-    need(known_handler(image, frame, handler_at), R::HandlerThunk)?;
+    // E.4: the thunk goes to the C++ frame handler and the magic is known.
+    need(super::cxx_handler(frame).is_ok(), R::HandlerThunk)?;
     need(readonly_metadata(image, frame), R::WritableMetadata)?;
     need(frame.try_blocks.is_empty(), R::HasTry)?;
     need(valid_unwind(image, frame), R::Unwind)?;
@@ -153,19 +164,19 @@ pub(super) fn prove(image: &Image, cfg: &Cfg, frame: &X86CxxFrame) -> Proof<Vec<
     let frame_off = |offset| i64::from(OLD_FP + offset);
     let mut keys = vec![
         tag(old, Access::HeadLoad),
-        tag(initial, Access::FrameStore(frame_off(STATE))),
-        tag(handler, Access::FrameStore(frame_off(HANDLER))),
-        tag(save_head, Access::FrameStore(frame_off(HEAD))),
+        tag(initial, Access::FrameStore(frame_off(state))),
+        tag(handler, Access::FrameStore(frame_off(handler_disp))),
+        tag(save_head, Access::FrameStore(frame_off(head))),
         tag(publish, Access::HeadStore),
-        tag(load_head, Access::FrameLoad(frame_off(HEAD))),
+        tag(load_head, Access::FrameLoad(frame_off(head))),
         tag(unpublish, Access::HeadStore),
     ];
     let mut initial_head_live = true;
     let mut info = InstructionInfoFactory::new();
     for inst in body {
-        if let Some(state) = state_write(inst) {
-            need(valid_state(state, frame.unwind_map.len()), R::StateOutOfRange { pc: inst.ip() })?;
-            keys.push(tag(inst, Access::FrameStore(frame_off(STATE))));
+        if let Some(value) = state_write(inst, state) {
+            need(valid_state(value, frame.unwind_map.len()), R::StateOutOfRange { pc: inst.ip() })?;
+            keys.push(tag(inst, Access::FrameStore(frame_off(state))));
         } else {
             need(plain_op(image, inst), R::BodyInstruction { pc: inst.ip() })?;
         }
@@ -294,14 +305,14 @@ fn register_to_head(i: &Instruction, r: Register) -> bool {
     i.mnemonic() == Mnemonic::Mov && head(i, 0) && reg_op(i, 1, r)
 }
 
-fn head_to_register_from_frame(i: &Instruction) -> bool {
+fn head_to_register_from_frame(i: &Instruction, head: i32) -> bool {
     i.mnemonic() == Mnemonic::Mov
         && reg_op(i, 0, Register::ECX)
-        && base_offset(i, 1, Register::EBP) == Some(HEAD)
+        && base_offset(i, 1, Register::EBP) == Some(head)
 }
 
-fn state_write(i: &Instruction) -> Option<i32> {
-    if i.mnemonic() != Mnemonic::Mov || base_offset(i, 0, Register::EBP) != Some(STATE) {
+fn state_write(i: &Instruction, state: i32) -> Option<i32> {
+    if i.mnemonic() != Mnemonic::Mov || base_offset(i, 0, Register::EBP) != Some(state) {
         return None;
     }
     imm(i, 1).map(|state| state as i32)
@@ -379,46 +390,6 @@ fn readonly_metadata(image: &Image, frame: &X86CxxFrame) -> bool {
     let Ok(ptr) = ptr.as_ref().try_into() else { return false };
     let unwind = u64::from(u32::from_le_bytes(ptr));
     image.is_read_only(unwind, frame.unwind_map.len() as u64 * 8)
-}
-
-fn known_handler(image: &Image, frame: &X86CxxFrame, addr: u64) -> bool {
-    // Finding FuncInfo does not identify the thunk's destination. Require
-    // this actual entry to route to the ordinary VCRuntime import.
-    let Some(mut load) = decode(image, addr) else { return false };
-    for _ in 0..8 {
-        if load.mnemonic() != Mnemonic::Nop || load.len() != 1 {
-            break;
-        }
-        let Some(next) = decode(image, load.next_ip()) else { return false };
-        load = next;
-    }
-    if load.mnemonic() != Mnemonic::Mov
-        || !reg_op(&load, 0, Register::EAX)
-        || imm(&load, 1).map(u64::from) != Some(image.base() + u64::from(frame.func_info_rva))
-    {
-        return false;
-    }
-    let Some(mut jump) = decode(image, load.next_ip()) else { return false };
-    if jump.mnemonic() != Mnemonic::Jmp {
-        return false;
-    }
-    if jump.op0_kind() == OpKind::NearBranch32 {
-        let Some(thunk) = decode(image, jump.near_branch_target()) else { return false };
-        jump = thunk;
-    }
-    if jump.mnemonic() != Mnemonic::Jmp
-        || !mem(&jump, 0, Register::DS, Register::None)
-        || jump.memory_displ_size() != 4
-    {
-        return false;
-    }
-    let slot = jump.memory_displacement64();
-    let mut imports = image.imports_slice().iter().filter(|i| i.iat_addr == slot);
-    imports.next().is_some_and(|i| {
-        !i.delay
-            && i.dll.eq_ignore_ascii_case("vcruntime140.dll")
-            && i.name.as_deref() == Some("__CxxFrameHandler3")
-    }) && imports.next().is_none()
 }
 
 fn valid_unwind(image: &Image, frame: &X86CxxFrame) -> bool {

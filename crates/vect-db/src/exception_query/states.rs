@@ -39,6 +39,13 @@
 //!   not a CFG successor is an exit; every `ret` after the restore sees `ESP`
 //!   exactly at its entry value.
 //!
+//! **The record's place and the prologue's form** are rdex facts
+//! (`X86CxxFrame::prolog`, E.3, read with the image's measured CRT helpers):
+//! the record's words by displacement from `EBP`, and whether the function's
+//! own code or which helper builds it. A place that rdex did not measure is a
+//! refusal ([`EhRefusal::RecordPlaceUnknown`]); the registration the proof
+//! finds must be of the fact's form, at the fact's place.
+//!
 //! **Scope.** [`EhStates::state_at`] covers the code reachable from the
 //! function's entry. Catch funclets and catch continuations that only the EH
 //! runtime enters are not in the CFG and are not covered: a function with
@@ -66,11 +73,43 @@ mod step;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rdex::facts::{FrameEffect, X86CxxFrame};
+use rdex::facts::{FrameEffect, PrologForm, RecordGap, TargetGap, X86CxxFrame};
 use vect_image::Image;
 
-pub use super::layout::{FrameLayout, Slot};
 pub(super) use flow::prove;
+pub use rdex::facts::RecordPlace;
+
+/// One of the three words of the registration record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Slot {
+    /// The saved exception-list head.
+    Next,
+    /// The exception handler.
+    Handler,
+    /// The EH state.
+    State,
+}
+
+/// The record's size: `EHRegistrationNode`'s three words. A place whose
+/// words are not those three in a row is refused ([`flow::prove`]).
+pub(super) const RECORD_SIZE: i32 = 12;
+
+/// The word of the record at `offset` from its start, if any.
+pub(super) fn slot(place: &RecordPlace, offset: i32) -> Option<Slot> {
+    let at = offset.checked_add(place.next_disp)?;
+    [
+        (place.next_disp, Slot::Next),
+        (place.handler_disp, Slot::Handler),
+        (place.state_disp, Slot::State),
+    ]
+    .into_iter()
+    .find_map(|(disp, slot)| (disp..disp + 4).contains(&at).then_some(slot))
+}
+
+/// The offset of the word at displacement `disp` from the record's start.
+pub(super) fn in_record(place: &RecordPlace, disp: i32) -> i32 {
+    disp - place.next_disp
+}
 
 /// How a frame is set up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,8 +136,8 @@ pub enum ThrowPoints {
 /// The proven EH state of an x86 C++ EH function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EhStates {
-    /// Where the record lies relative to the funclets' frame pointer.
-    pub layout: FrameLayout,
+    /// Where the record lies relative to `EBP` (the rdex fact).
+    pub place: RecordPlace,
     /// The record's address relative to `ESP` at entry.
     pub record: i32,
     /// How the frame is set up.
@@ -147,6 +186,12 @@ pub enum RegistrationFault {
 pub enum EhRefusal {
     /// rdex could not read the frame's metadata.
     Unreadable,
+    /// The handler's thunk does not go to the C++ frame handler (rdex
+    /// `handler_target`, E.4): `gap` says why it is not known, `None` when it
+    /// is known to be something else.
+    HandlerNotCxx { gap: Option<TargetGap> },
+    /// The `FuncInfo` magic is not one of `EH_MAGIC_NUMBER1..3`.
+    UnknownMagic { magic: u32 },
     /// An instruction of the CFG cannot be decoded, or lies outside code.
     Undecodable { pc: u64 },
     /// More than the instruction budget.
@@ -157,7 +202,11 @@ pub enum EhRefusal {
     CallBeforeRegistration { pc: u64 },
     /// The registration does not publish the expected record.
     BadRegistration { pc: u64, fault: RegistrationFault },
-    /// A frame helper's record is not at [`FrameLayout`]'s place.
+    /// rdex did not measure where the record is (`RecordAt::Unknown`).
+    RecordPlaceUnknown { reason: RecordGap },
+    /// The registration is not of the prologue form rdex reports, or not at
+    /// its place (`pc` is the function's entry when the place itself is not
+    /// three words in a row).
     LayoutMismatch { pc: u64 },
     /// A frame helper where its effect does not fit (leave before enter).
     HelperOutOfPlace { pc: u64 },
@@ -206,11 +255,14 @@ impl EhRefusal {
     pub fn reason(&self) -> &'static str {
         match self {
             Self::Unreadable => "Unreadable",
+            Self::HandlerNotCxx { .. } => "HandlerNotCxx",
+            Self::UnknownMagic { .. } => "UnknownMagic",
             Self::Undecodable { .. } => "Undecodable",
             Self::TooLarge => "TooLarge",
             Self::NeverRegistered => "NeverRegistered",
             Self::CallBeforeRegistration { .. } => "CallBeforeRegistration",
             Self::BadRegistration { .. } => "BadRegistration",
+            Self::RecordPlaceUnknown { .. } => "RecordPlaceUnknown",
             Self::LayoutMismatch { .. } => "LayoutMismatch",
             Self::HelperOutOfPlace { .. } => "HelperOutOfPlace",
             Self::HeadAccess { .. } => "HeadAccess",
@@ -253,7 +305,9 @@ pub(super) struct Ctx<'a> {
     pub image: &'a Image,
     pub frame: &'a X86CxxFrame,
     pub env: &'a Env<'a>,
-    pub layout: FrameLayout,
+    pub place: RecordPlace,
+    /// The prologue's form, from the fact.
+    pub form: PrologForm,
     pub handler_va: u64,
 }
 

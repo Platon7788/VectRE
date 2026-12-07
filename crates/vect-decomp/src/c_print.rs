@@ -48,7 +48,9 @@ mod defined;
 mod dispatch;
 mod environment;
 mod exception;
-pub use exception::{CBookkeeping, CBookkeepingAccess, CCatch, CExceptionNotes, CTryBlock};
+pub use exception::{
+    CBookkeeping, CBookkeepingAccess, CCatch, CExceptionNotes, CResume, CTryBlock,
+};
 mod expr;
 mod fp;
 use expr::*;

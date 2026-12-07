@@ -3,10 +3,10 @@
 //! `tests/fixtures/eh_flow.cpp` holds one exported function per shape. Each
 //! build below compiles it once, then pins two things per function:
 //!
-//! - the rdex `x86_cxx_frame` facts (states with their `to_state`, try
-//!   intervals, catches and the continuations rdex found per catch). These
-//!   are ground truth for the state dataflow of E2 and do not depend on the
-//!   decompiler;
+//! - the rdex `x86_cxx_frame_in` facts (states with their `to_state`, try
+//!   intervals, the continuations of each catch from the walk of its clause,
+//!   the prologue's form, the record's place and the handler's target). These are ground truth for the state dataflow of E2
+//!   and do not depend on the decompiler;
 //! - today's C view: the function decompiles, its EH note has the expected
 //!   kind, `ExceptionFlow` is reported and the function is not `done`.
 //!
@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
-use rdex::facts::X86CxxFrame;
+use rdex::facts::{Continuations, PrologForm, RecordAt, RecordPlace, X86CxxFrame};
 use vect_db::queries::Function;
 use vect_decomp::DiagnosticKind;
 
@@ -49,14 +49,25 @@ fn note(text: &str) -> Note {
     }
 }
 
+/// A catch's continuations: `N` never returns, `E<n>` exact (an upper
+/// bound) with `n` addresses, `U<reason>/<n>` unknown after `n` seen.
+fn continuations(c: &Continuations) -> String {
+    match c {
+        Continuations::NeverReturns => "N".to_owned(),
+        Continuations::Exact(addresses) => format!("E{}", addresses.len()),
+        Continuations::Unknown { reason, found, .. } => format!("U{reason:?}/{}", found.len()),
+        other => format!("{other:?}"),
+    }
+}
+
 /// The rdex frame as one line: `to_state` per state, then each try interval
-/// `low..=high/catch_high` with the continuation count of each catch.
+/// `low..=high/catch_high` with the continuations of each catch.
 fn facts(frame: &X86CxxFrame) -> String {
     let to: Vec<String> = frame.unwind_map.iter().map(|u| u.to_state.to_string()).collect();
     let mut line = format!("states {} [{}]", frame.unwind_map.len(), to.join(" "));
     for block in &frame.try_blocks {
         let conts: Vec<String> =
-            block.handlers.iter().map(|h| h.continuations.len().to_string()).collect();
+            block.handlers.iter().map(|h| continuations(&h.continuations)).collect();
         line.push_str(&format!(
             "; try {}..={}/{} [{}]",
             block.try_low,
@@ -101,8 +112,32 @@ fn check_build(bits: u32, flags: &[&str], cases: &[Case]) -> Option<Built> {
         let flow = printed.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ExceptionFlow);
         let got_facts = if bits == 32 {
             let rva = u32::try_from(va - image.base()).unwrap();
-            let frame = rdex::facts::x86_cxx_frame(image.pe().unwrap(), rva)
+            let helpers = vect_db::crt_helpers(&db, img);
+            let pe = image.pe().unwrap();
+            let context = rdex::facts::X86CxxContext::new(pe, helpers.as_deref());
+            let frame = rdex::facts::x86_cxx_frame_in(pe, rva, &context)
                 .unwrap_or_else(|e| panic!("{flags:?} {}: FuncInfo {e:?}", c.func));
+            if let Some(frame) = &frame {
+                // E.3: MSVC's record is at EBP-12; the helper builds it at /O1
+                // (but for `noexcept`, which sets no frame up through it).
+                let helper = flags.contains(&"/O1") && c.func != "eh_noexcept";
+                let form = match frame.prolog.form {
+                    PrologForm::Inline => !helper,
+                    PrologForm::Helper { rva, .. } => {
+                        helper && symbols.values().any(|&s| s == image.base() + u64::from(rva))
+                    }
+                    _ => false,
+                };
+                let place = frame.prolog.record == RecordAt::Known(RecordPlace::starting_at(-12));
+                // E.4: the thunk goes to the C++ frame handler.
+                let cxx = frame.handler_target.is_cxx_frame_handler();
+                if !form || !place || !cxx {
+                    wrong.push(format!(
+                        "{}: prolog {:?}, handler {:?}",
+                        c.func, frame.prolog, frame.handler_target
+                    ));
+                }
+            }
             Some(frame.as_ref().map_or_else(|| "none".to_owned(), facts))
         } else {
             None
@@ -141,31 +176,30 @@ fn prologue_calls(image: &vect_image::Image, va: u64, target: u64) -> bool {
 }
 
 // Facts shared by the /O2 builds (and /O1 /GS). At /O2 the guard's three
-// catches end in `throw;` or the noreturn call and rdex finds no continuation.
+// catches end in `throw;` or the noreturn call: rdex says they never return.
 const O2: [Case; 7] = [
     case("eh_multi_cleanup", Cleanup, "states 3 [-1 0 1]"),
     case("eh_branch_state", Cleanup, "states 1 [-1]"),
     case("eh_loop", Cleanup, "states 1 [-1]"),
     case("eh_prolog_helper", Cleanup, "states 2 [-1 0]"),
-    case("eh_guard", Try, "states 3 [-1 0 -1]; try 0..=1/2 [0 0 0]"),
+    case("eh_guard", Try, "states 3 [-1 0 -1]; try 0..=1/2 [N N N]"),
     // Must stay PARTIAL after E4: the catch continues in the function.
-    case("eh_catch_returns", Try, "states 2 [-1 -1]; try 0..=0/1 [1]"),
+    case("eh_catch_returns", Try, "states 2 [-1 -1]; try 0..=0/1 [E1]"),
     // Must stay PARTIAL after E4: two continuations, chosen by the value.
-    case("eh_catch_select", Try, "states 2 [-1 -1]; try 0..=0/1 [2]"),
+    case("eh_catch_select", Try, "states 2 [-1 -1]; try 0..=0/1 [E2]"),
 ];
 
 // At /Od the code after `throw;` and after the noreturn call is still laid
-// out, so rdex reports one (unreachable) continuation per guard catch. An
-// empty list is not "never returns" and one entry is not "returns": E3
-// proves that itself.
+// out, so rdex reports one (unreachable) continuation per guard catch as
+// `Exact`: an upper bound, not "returns". E3 proves that itself.
 const OD: [Case; 7] = [
     case("eh_multi_cleanup", Cleanup, "states 3 [-1 0 1]"),
     case("eh_branch_state", Cleanup, "states 1 [-1]"),
     case("eh_loop", Cleanup, "states 1 [-1]"),
     case("eh_prolog_helper", Cleanup, "states 2 [-1 0]"),
-    case("eh_guard", Try, "states 3 [-1 0 -1]; try 0..=1/2 [1 1 1]"),
-    case("eh_catch_returns", Try, "states 2 [-1 -1]; try 0..=0/1 [1]"),
-    case("eh_catch_select", Try, "states 2 [-1 -1]; try 0..=0/1 [2]"),
+    case("eh_guard", Try, "states 3 [-1 0 -1]; try 0..=1/2 [E1 E1 E1]"),
+    case("eh_catch_returns", Try, "states 2 [-1 -1]; try 0..=0/1 [E1]"),
+    case("eh_catch_select", Try, "states 2 [-1 -1]; try 0..=0/1 [E2]"),
 ];
 
 // `noexcept` under /EHsc registers a frame with no states: no note, as for a

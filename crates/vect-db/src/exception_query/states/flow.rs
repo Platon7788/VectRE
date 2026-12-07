@@ -4,12 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use iced_x86::{FlowControl, Instruction, InstructionInfoFactory};
-use rdex::facts::X86CxxFrame;
+use rdex::facts::{RecordAt, X86CxxFrame};
 use vect_image::Image;
 use vect_ir::{BlockId, Cfg};
 
 use super::machine::{Machine, Phase};
-use super::{Ctx, EhRefusal, EhStates, Env, Found, FrameLayout, Proof, ThrowPoints, step};
+use super::{Ctx, EhRefusal, EhStates, Env, Found, Proof, RecordPlace, ThrowPoints, step};
 
 /// Instructions one proof decodes at most.
 const MAX_INSTRUCTIONS: usize = 1 << 16;
@@ -23,8 +23,16 @@ pub(in crate::exception_query) fn prove(
     env: &Env<'_>,
 ) -> Proof<EhStates> {
     let handler_va = image.base() + u64::from(frame.handler_rva);
-    let ctx = Ctx { image, frame, env, layout: FrameLayout::MSVC_X86, handler_va };
     let entry = cfg.entry().ok_or(EhRefusal::NeverRegistered)?;
+    let place = match &frame.prolog.record {
+        RecordAt::Known(place) if *place == RecordPlace::starting_at(place.next_disp) => *place,
+        RecordAt::Known(_) => return Err(EhRefusal::LayoutMismatch { pc: cfg.block(entry).start }),
+        RecordAt::Unknown { reason, .. } => {
+            return Err(EhRefusal::RecordPlaceUnknown { reason: *reason });
+        }
+        _ => return Err(EhRefusal::LayoutMismatch { pc: cfg.block(entry).start }),
+    };
+    let ctx = Ctx { image, frame, env, place, form: frame.prolog.form, handler_va };
     let code = decode_blocks(image, cfg)?;
     let order = reverse_postorder(cfg, entry);
     let mut found = Found::default();
@@ -65,7 +73,7 @@ pub(in crate::exception_query) fn prove(
     let form = found.form.ok_or(EhRefusal::NeverRegistered)?;
     // The fixpoint's states: one more pass records them per instruction.
     let mut states = EhStates {
-        layout: ctx.layout,
+        place: ctx.place,
         record,
         form,
         throw_points: ThrowPoints::EveryInstruction,

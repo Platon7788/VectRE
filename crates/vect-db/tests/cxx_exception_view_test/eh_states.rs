@@ -136,7 +136,7 @@ fn eh_states_x86_o1_gs_eh_prolog3() {
 /// Instructions of `states.state_at` that write the state word with an
 /// immediate; the state after each one.
 pub(super) fn state_writes(image: &Image, states: &EhStates) -> Vec<(Instruction, i32)> {
-    let disp = states.layout.state;
+    let disp = states.place.state_disp;
     states
         .state_at
         .keys()

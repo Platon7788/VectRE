@@ -34,7 +34,7 @@ pub(super) fn call(
             };
             // The helper reads the record through `EBP`: it must be the
             // frame pointer of this record.
-            let vfp = found.record.map(|rec| rec - ctx.layout.next);
+            let vfp = found.record.map(|rec| rec - ctx.place.next_disp);
             if m.get(EBP).frame().is_none() || m.get(EBP).frame() != vfp {
                 return Err(R::MissingRestore { pc });
             }
@@ -89,7 +89,7 @@ fn enter(
 ) -> Proof<()> {
     let fault = |fault| R::BadRegistration { pc, fault };
     let s = m.esp().ok_or(fault(RegistrationFault::StackUnknown))?;
-    if e.record != ctx.layout.next {
+    if e.record != ctx.place.next_disp {
         return Err(R::LayoutMismatch { pc });
     }
     let arg = |k: u8| m.words.get(&(s + 4 * i32::from(k))).copied();
@@ -116,5 +116,5 @@ fn enter(
     clobber(m, e.clobbered.0);
     m.set(EBP, Val::Frame(ebp));
     m.set(ESP, esp);
-    registered(found, m, pc, ebp + e.record, RegistrationForm::Helper { helper })
+    registered(ctx, found, m, pc, ebp + e.record, RegistrationForm::Helper { helper })
 }

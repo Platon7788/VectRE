@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use rdex::facts::{
     CrtHelperKind, CrtHelpers, FrameEffect, HelperBody, HelperExit, MismatchPath, SpEffect,
-    X87Effect, X87Role,
+    X86CxxContext, X87Effect, X87Role,
 };
 use vect_analysis::{CallSpEffects, FrameCallEffect, SpShift};
 use vect_ir::ImageHashMap;
@@ -52,6 +52,27 @@ pub fn crt_helpers(db: &dyn Db, img: ImageInput) -> Option<Arc<CrtHelpers>> {
     let symbols: Vec<(u64, String)> =
         crate::pdb_function_symbols(db, img).iter().map(|f| (f.addr, f.name.clone())).collect();
     crate::cancel::rdex(db, |cancel| image.crt_helpers(&map, &symbols, cancel)).map(Arc::new)
+}
+
+self_cell::self_cell!(
+    /// The x86 C++ EH reading context of an image (rdex `X86CxxContext`,
+    /// EH-FLOW E.3–E.5): its imports, read once, joined with the image's
+    /// measured CRT helpers ([`crt_helpers`]), which it borrows.
+    pub struct CxxContext {
+        owner: Option<Arc<CrtHelpers>>,
+        #[covariant]
+        dependent: X86CxxContext,
+    }
+);
+
+/// [`CxxContext`] of an x86 PE file, once per image; `None` for x64 and dumps
+/// without a PE.
+#[salsa::tracked(returns(ref), no_eq)]
+pub fn cxx_context(db: &dyn Db, img: ImageInput) -> Option<Arc<CxxContext>> {
+    let image = img.parsed(db);
+    let pe = image.pe().filter(|pe| !pe.is_64_bit())?;
+    let helpers = crt_helpers(db, img).clone();
+    Some(Arc::new(CxxContext::new(helpers, |helpers| X86CxxContext::new(pe, helpers.as_deref()))))
 }
 
 /// Сдвиг стека вызовом пробы: `(цель, регистр, выравнивание)` — цель

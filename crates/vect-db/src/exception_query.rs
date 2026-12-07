@@ -1,27 +1,35 @@
 //! C++ EH facts for the common C view. No independent metadata decoder.
 
-use rdex::facts::{FrameEffect, X86CxxFrame};
-use vect_decomp::c_print::{CCatch, CExceptionNotes, CTryBlock};
+use std::ops::RangeInclusive;
+
+use rdex::facts::{CatchHandler, Continuations, FrameEffect, HandlerTargetKind, X86CxxFrame};
+use vect_decomp::c_print::{CCatch, CExceptionNotes, CResume, CTryBlock};
 
 use crate::queries::{Function, cfg};
 use crate::{Db, ImageInput};
 
 mod inline_cleanup;
-mod layout;
 mod states;
 
 pub use inline_cleanup::CleanupRefusal;
 pub use states::{
-    EhRefusal, EhStates, FrameLayout, RegistrationFault, RegistrationForm, Slot, ThrowPoints,
+    EhRefusal, EhStates, RecordPlace, RegistrationFault, RegistrationForm, Slot, ThrowPoints,
 };
 
 const SHOW_TRY: usize = 8;
 const SHOW_CATCH: usize = 8;
 const SHOW_CONTINUATION: usize = 4;
 
-/// rdex's x86 C++ EH frame of `f`. `None` when there is none to show: x64,
-/// a patched or reconstructed image, no frame. `Some(Err(()))` when its
-/// metadata is unreadable.
+/// `EH_MAGIC_NUMBER1..=EH_MAGIC_NUMBER3` (`ehdata.h`): the `FuncInfo`
+/// versions whose fields are known.
+const KNOWN_MAGIC: RangeInclusive<u32> = 0x1993_0520..=0x1993_0522;
+
+/// rdex's x86 C++ EH frame of `f`, read in the image's context
+/// ([`crate::crt_query::cxx_context`]): the record of a helper-built frame
+/// placed by the measured CRT helpers (E.3), the handler's target named
+/// through the imports (E.4), the catch clauses walked (E.5). `None` when
+/// there is none to show: x64, a patched or reconstructed image, no frame.
+/// `Some(Err(()))` when its metadata is unreadable.
 fn frame_of(db: &dyn Db, img: ImageInput, f: Function<'_>) -> Option<Result<X86CxxFrame, ()>> {
     let image = img.parsed(db);
     let pe = image.pe()?;
@@ -34,7 +42,9 @@ fn frame_of(db: &dyn Db, img: ImageInput, f: Function<'_>) -> Option<Result<X86C
     if !pe.is_code_rva(rva) {
         return None;
     }
-    let frame = rdex::facts::x86_cxx_frame(pe, rva);
+    let context = crate::crt_query::cxx_context(db, img).as_ref()?;
+    let frame =
+        context.with_dependent(|_, context| rdex::facts::x86_cxx_frame_in(pe, rva, context));
     let _ = crate::cancel::poll(db);
     match frame {
         Ok(Some(frame)) => Some(Ok(frame)),
@@ -56,6 +66,9 @@ pub fn eh_states(
         Ok(frame) => frame,
         Err(()) => return Some(Err(EhRefusal::Unreadable)),
     };
+    if let Err(refusal) = cxx_handler(&frame) {
+        return Some(Err(refusal));
+    }
     let image = img.parsed(db);
     let g = cfg(db, img, f);
     let base = image.base();
@@ -175,20 +188,67 @@ pub(crate) fn c_exception_notes(
                     .handlers
                     .iter()
                     .take(SHOW_CATCH)
-                    .map(|handler| CCatch {
-                        entry: base + u64::from(handler.handler_rva),
-                        catch_all: handler.is_catch_all(),
-                        continuations: handler
-                            .continuations
-                            .iter()
-                            .take(SHOW_CONTINUATION)
-                            .map(|&rva| base + u64::from(rva))
-                            .collect(),
-                        omitted: handler.continuations.len().saturating_sub(SHOW_CONTINUATION),
+                    .map(|handler| {
+                        let (resume, addresses) = resume(handler);
+                        CCatch {
+                            entry: base + u64::from(handler.handler_rva),
+                            catch_all: handler.is_catch_all(),
+                            resume,
+                            continuations: addresses
+                                .iter()
+                                .take(SHOW_CONTINUATION)
+                                .map(|&rva| base + u64::from(rva))
+                                .collect(),
+                            omitted: addresses.len().saturating_sub(SHOW_CONTINUATION),
+                        }
                     })
                     .collect(),
                 omitted: block.handlers.len().saturating_sub(SHOW_CATCH),
             })
             .collect(),
     })
+}
+
+/// Whether the `catch` clause never resumes normal flow: rdex's
+/// `Continuations::NeverReturns`, the one answer that proves it (E.2). An
+/// `Exact` list is an upper bound and never proves that the clause returns,
+/// nor its absence that it does not; E3 counts a catch as non-returning only
+/// here.
+pub fn catch_never_returns(handler: &CatchHandler) -> bool {
+    matches!(handler.continuations, Continuations::NeverReturns)
+}
+
+/// What the C view says of a clause's resumption, and its addresses (RVAs).
+/// For a clause that never resumes, the places its paths end (rdex's walk of
+/// the clause, E.5; clauses may share code, so these may lie in another's).
+fn resume(handler: &CatchHandler) -> (CResume, Vec<u32>) {
+    if catch_never_returns(handler) {
+        let ends = handler.x86_funclet.iter().flat_map(|f| &f.exits).map(|e| e.at()).collect();
+        return (CResume::Never, ends);
+    }
+    match &handler.continuations {
+        Continuations::Exact(addresses) => (CResume::UpperBound, addresses.clone()),
+        Continuations::Unknown { reason, found, .. } => {
+            (CResume::Unknown { reason: format!("{reason:?}") }, found.clone())
+        }
+        // A kind this reader does not know is not complete.
+        _ => (CResume::Unknown { reason: "unknown kind".to_owned() }, Vec::new()),
+    }
+}
+
+/// EH-FLOW E.4: whether `frame` is a C++ EH frame — its handler's thunk goes
+/// to the C++ frame handler (rdex `handler_target`) and its `FuncInfo` magic
+/// is a known one. The proofs take no other frame; the C view's note stays.
+pub(super) fn cxx_handler(frame: &X86CxxFrame) -> Result<(), EhRefusal> {
+    if !frame.handler_target.is_cxx_frame_handler() {
+        let gap = match &frame.handler_target.via {
+            HandlerTargetKind::Unknown { reason, .. } => Some(*reason),
+            _ => None,
+        };
+        return Err(EhRefusal::HandlerNotCxx { gap });
+    }
+    if !KNOWN_MAGIC.contains(&frame.magic) {
+        return Err(EhRefusal::UnknownMagic { magic: frame.magic });
+    }
+    Ok(())
 }

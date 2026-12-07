@@ -69,10 +69,28 @@ pub struct CCatch {
     pub entry: u64,
     /// Whether this is a catch-all.
     pub catch_all: bool,
-    /// Observed continuation addresses, not necessarily exhaustive.
+    /// What is known of where normal flow resumes after the clause.
+    pub resume: CResume,
+    /// The addresses: every one for [`CResume::UpperBound`], those seen for
+    /// [`CResume::Unknown`], where its paths end for [`CResume::Never`].
     pub continuations: Vec<u64>,
-    /// Observed continuations not shown in this view.
+    /// Addresses not shown in this view.
     pub omitted: usize,
+}
+
+/// Where a catch clause resumes normal flow (rdex `Continuations`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CResume {
+    /// Every place it can resume is listed; one may never be reached (an
+    /// upper bound, not a proof that the clause returns).
+    UpperBound,
+    /// No path of the clause resumes.
+    Never,
+    /// Not known; the listed addresses were seen, not all of them.
+    Unknown {
+        /// Why (rdex `ContinuationGap`).
+        reason: String,
+    },
 }
 
 pub(super) fn emit(p: &mut Printer<'_>, notes: &CExceptionNotes, addr: u64) {
@@ -129,17 +147,27 @@ fn emit_catch(p: &mut Printer<'_>, clause: &CCatch) {
     let kind = if clause.catch_all { "catch-all" } else { "typed catch" };
     let entry = clause.entry;
     let mut line = format!("/* C++ EH: {kind} entry {entry:#x}");
-    if clause.continuations.is_empty() {
-        line.push_str("; continuation not determined");
-    } else {
-        line.push_str("; observed continuation");
-        for next in clause.continuations.iter().take(4) {
-            let _ = write!(line, " {next:#x}");
+    match &clause.resume {
+        CResume::Never => {
+            line.push_str("; never resumes normal flow");
+            if !clause.continuations.is_empty() {
+                line.push_str(", paths end at");
+            }
         }
-        let more = clause.omitted.saturating_add(clause.continuations.len().saturating_sub(4));
-        if more > 0 {
-            let _ = write!(line, " and {more} more");
+        CResume::UpperBound => line.push_str("; may resume at"),
+        CResume::Unknown { reason } => {
+            let _ = write!(line, "; resumption not complete ({reason})");
+            if !clause.continuations.is_empty() {
+                line.push_str(", seen at");
+            }
         }
+    }
+    for next in clause.continuations.iter().take(4) {
+        let _ = write!(line, " {next:#x}");
+    }
+    let more = clause.omitted.saturating_add(clause.continuations.len().saturating_sub(4));
+    if more > 0 {
+        let _ = write!(line, " and {more} more");
     }
     line.push_str(". */\n");
     p.write(&line);

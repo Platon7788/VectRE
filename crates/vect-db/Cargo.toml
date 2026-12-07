@@ -44,6 +44,10 @@ vect-cas.workspace      = true
 serde.workspace         = true
 postcard.workspace      = true
 tracing.workspace       = true
+# EH-FLOW E.3–E.5: контекст чтения кадров C++ EH x86 (`X86CxxContext`)
+# заимствует помощники CRT образа; кэш на образ держит их вместе, без
+# `unsafe`.
+self_cell.workspace     = true
 
 [build-dependencies]
 # CAS-1: отпечаток исходников анализа (`build.rs`).
