@@ -272,8 +272,9 @@ fn x64_certifier_keeps_the_certificate_with_a_call_to_an_untraversed_local_helpe
     );
 
     // A call whose target lies inside the guarded sequence is an entry.
-    let rel = i32::try_from(i64::try_from(base + 0x1049).unwrap() - i64::try_from(case + 5).unwrap())
-        .unwrap();
+    let rel =
+        i32::try_from(i64::try_from(base + 0x1049).unwrap() - i64::try_from(case + 5).unwrap())
+            .unwrap();
     bytes[1..5].copy_from_slice(&rel.to_le_bytes());
     assert_eq!(dis.decode_at(&bytes, case).target, Some(base + 0x1049));
     let view = Control {

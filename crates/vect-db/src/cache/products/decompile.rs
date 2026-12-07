@@ -332,7 +332,9 @@ impl Product for Decompile {
     /// unwritten earlier position is the caller's own register or a marked hole.
     /// 138 — F3: one jump table certificate rule for x86 and x64 (`CfgOf` 12).
     /// 139 — F2: a variadic call's optional words end at its cleanup.
-    const VERSION: u32 = 139;
+    /// 140 — F5: the version gate also decompiles witnesses (jump tables, a
+    /// lent stack slot, PSRAD): the corpus digest grew, as at `Strings` 3.
+    const VERSION: u32 = 140;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

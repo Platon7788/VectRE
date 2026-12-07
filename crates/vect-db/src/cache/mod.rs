@@ -26,7 +26,7 @@ use sha2::{Digest as _, Sha256};
 use vect_cas::{EpochStore, Lookup};
 
 pub use check::{CheckReport, deferred_checks, force_checks, run_deferred_checks};
-pub use digest::{ProductDigest, product_digests};
+pub use digest::{ProductDigest, product_digests, product_digests_with};
 pub use products::{KEEP, ProductInfo};
 pub use products::{PRODUCTS, ProductStats};
 

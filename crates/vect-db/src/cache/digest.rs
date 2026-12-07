@@ -58,7 +58,24 @@ impl<P: Product> Acc<P> {
 /// первые `decompiles` функций по адресу (дорого); сигнатуры — после
 /// прогрева снизу вверх (глубина рекурсии — компонента).
 pub fn product_digests(db: &Database, img: ImageInput, decompiles: usize) -> Vec<ProductDigest> {
+    product_digests_with(db, img, decompiles, &[]).unwrap_or_default()
+}
+
+/// [`product_digests`], and the decompilation of each `witnesses` entry
+/// too (ascending, after the first `decompiles`): a function chosen for a
+/// shape the first ones lack (a jump table, a lent stack slot, a vector
+/// shift), so a changed answer there changes the digest. `Err(addr)` — a
+/// witness that is not a found function.
+pub fn product_digests_with(
+    db: &Database,
+    img: ImageInput,
+    decompiles: usize,
+    witnesses: &[u64],
+) -> Result<Vec<ProductDigest>, u64> {
     let found = functions(db, img).clone();
+    if let Some(&missing) = witnesses.iter().find(|w| !found.contains(w)) {
+        return Err(missing);
+    }
     let mut fns = Acc::<Functions>::new();
     fns.add(0, &found);
     let (mut cfgs, mut purges, mut call_purges) =
@@ -80,7 +97,14 @@ pub fn product_digests(db: &Database, img: ImageInput, decompiles: usize) -> Vec
         sigs.add(e, signature(db, img, Function::new(db, e)));
     }
     let mut decs = Acc::<Decompile>::new();
-    for &e in found.iter().take(decompiles) {
+    let mut extra: Vec<u64> = witnesses
+        .iter()
+        .copied()
+        .filter(|w| !found.iter().take(decompiles).any(|f| f == w))
+        .collect();
+    extra.sort_unstable();
+    extra.dedup();
+    for &e in found.iter().take(decompiles).chain(&extra) {
         decs.add(e, decompile(db, img, Function::new(db, e)));
     }
     let mut strings = Acc::<Strings>::new();
@@ -99,7 +123,7 @@ pub fn product_digests(db: &Database, img: ImageInput, decompiles: usize) -> Vec
     holes.add(0, hole_functions(db, img));
     let mut crt = Acc::<CrtFactsOf>::new();
     crt.add(0, crt_facts(db, img));
-    vec![
+    Ok(vec![
         fns.done(),
         cfgs.done(),
         noret.done(),
@@ -117,5 +141,5 @@ pub fn product_digests(db: &Database, img: ImageInput, decompiles: usize) -> Vec
         notes.done(),
         holes.done(),
         crt.done(),
-    ]
+    ])
 }

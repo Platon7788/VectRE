@@ -19,11 +19,24 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use sha2::{Digest as _, Sha256};
-use vect_db::cache::product_digests;
+use vect_db::cache::product_digests_with;
 use vect_db::{ANALYSIS_STACK, PRODUCTS, open_path_with_sidecar};
 
 /// Декомпиляций на бинарь — как у `cache_gate`.
 const DECOMPILES: usize = 16;
+
+/// Functions decompiled besides the first [`DECOMPILES`], by RVA: shapes the
+/// first ones lack, so that a change in their C changes the `decompile`
+/// digest (F5: 46869f49, 9ae236e8 and 67b054cb changed C here unseen).
+const WITNESSES: &[(&str, &[u64])] = &[
+    // `dense`: a guarded x64 RVA jump table.
+    ("switch-x64-O2.exe", &[0x1030]),
+    // `luaK_infix`: x86 byte-remap tables; `luaB_coresume` lends a pushed
+    // ECX slot to `auxresume`; `changedline`, `luaG_getfuncline`: PSRAD.
+    ("lua-x86-O2.exe", &[0x7940, 0x9280, 0x9510, 0xabe0, 0xb3e0]),
+    // `changedline`, `luaG_getfuncline`: PSRAD.
+    ("lua-x64-O2.exe", &[0xc9e0, 0xd390]),
+];
 
 fn pin_path() -> PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../xtask/cache_digests.txt")
@@ -51,17 +64,28 @@ fn every_product_digest_is_pinned_with_its_version() {
         .stack_size(ANALYSIS_STACK)
         .spawn(move || {
             let mut acc: BTreeMap<&'static str, (u32, Sha256)> = BTreeMap::new();
+            let mut seen = 0;
             for (exe, _) in &pairs {
                 let (db, img) = open_path_with_sidecar(exe, &vect_image::Cancel::none())
                     .expect("a corpus binary opens");
                 db.set_telemetry(false);
                 let name = exe.file_name().unwrap().to_string_lossy().into_owned();
-                for d in product_digests(&db, img, DECOMPILES) {
+                let base = img.parsed(&db).base();
+                let witnesses: Vec<u64> = WITNESSES
+                    .iter()
+                    .filter(|(file, _)| *file == name)
+                    .flat_map(|(_, rvas)| rvas.iter().map(|rva| base + rva))
+                    .collect();
+                seen += WITNESSES.iter().filter(|(file, _)| *file == name).count();
+                let digests = product_digests_with(&db, img, DECOMPILES, &witnesses)
+                    .unwrap_or_else(|w| panic!("{name}: witness {w:#x} is not a found function"));
+                for d in digests {
                     let e = acc.entry(d.name).or_insert_with(|| (d.version, Sha256::new()));
                     e.1.update(name.as_bytes());
                     e.1.update(d.sha256.as_bytes());
                 }
             }
+            assert_eq!(seen, WITNESSES.len(), "a witness binary is missing from the corpus");
             acc.into_iter()
                 .map(|(k, (v, h))| {
                     let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
