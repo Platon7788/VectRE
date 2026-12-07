@@ -331,7 +331,8 @@ impl Product for Decompile {
     /// 137 — F1: a Win64 argument never moves to an earlier position; an
     /// unwritten earlier position is the caller's own register or a marked hole.
     /// 138 — F3: one jump table certificate rule for x86 and x64 (`CfgOf` 12).
-    const VERSION: u32 = 138;
+    /// 139 — F2: a variadic call's optional words end at its cleanup.
+    const VERSION: u32 = 139;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

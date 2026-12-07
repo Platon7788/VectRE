@@ -112,7 +112,14 @@ fn variadic_places(
         places.push(place(i));
     }
     let Some(call) = sites.frame_call(frame, at) else { return places };
+    // The bound of `placed_by_call`: the bytes removed right after the call
+    // (`ret N`, else the caller's cleanup) are its words; one at or beyond is
+    // the next call's early push (`foo(printf("%d", a), b)`: `push b` first).
+    let removed = u64::from(if call.purge > 0 { call.purge } else { call.cleanup });
     for arg in call.stack_args.iter().filter(|a| a.index >= fixed) {
+        if abi.bits == 32 && removed > 0 && arg.index as u64 * u64::from(abi.ptr) >= removed {
+            break;
+        }
         let word = place(arg.index);
         if arg.index != places.len()
             || arg.size != 4

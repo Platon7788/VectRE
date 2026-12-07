@@ -106,3 +106,30 @@ fn an_optional_hole_is_not_filled_with_zero_or_shifted_left() {
     assert!(matches!(hole, ExprKind::Var(_)));
     assert!(undefined_at(&high, at), "{:?}", high.diagnostics);
 }
+
+/// F2: `foo(printf("%d", a), b)` at /O2 — `push b` for the next call stands
+/// above this call's words, and `add esp, 8` right after this call frees
+/// only its own two. A word at or beyond the cleanup is no optional argument.
+#[test]
+fn a_word_beyond_the_cleanup_belongs_to_the_next_call() {
+    const OTHER: u64 = ORIGIN32 + 0x2000;
+    let ssa = build(32, |a| {
+        a.push(33)?;
+        a.push(22)?;
+        a.push(11)?;
+        a.call(CALLEE)?;
+        a.add(esp, 8)?;
+        a.push(eax)?;
+        a.call(OTHER)?;
+        a.add(esp, 8)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    let high = lifted(&ssa, true);
+    let (_, args) = call(&high.value);
+    let [first, second] = args.as_slice() else {
+        panic!("the next call's word was taken as an optional argument: {args:?}");
+    };
+    assert!(matches!(first, ExprKind::Const { value: 11, .. }));
+    assert!(matches!(second, ExprKind::Const { value: 22, .. }));
+}
