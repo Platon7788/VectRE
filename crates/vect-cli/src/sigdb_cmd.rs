@@ -15,7 +15,7 @@ pub(crate) enum SigdbCommand {
     /// пакет). Без флагов — только PE x86/x64; пакет, уже импортированный с
     /// тем же sha256, пропускается.
     Import {
-        /// Корпус `vectre-sigpack/2` (например `D:\vt\vectre-sigcorpus`).
+        /// Каталог корпуса `vectre-sigpack/2` (пакеты с `manifest.json`).
         corpus: PathBuf,
         /// Каталог базы; без флага — `<каталог артефактов>\sigdb`.
         #[arg(long)]

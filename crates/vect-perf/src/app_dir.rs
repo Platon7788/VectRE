@@ -14,8 +14,8 @@
 //!    нельзя).
 //!
 //! APPDIR-1: тесты, запускающие наши бинари, дают ребёнку свой каталог:
-//! [`test_command`] или [`for_tests`] (`std::env::temp_dir()`, у нас — TMP
-//! на D:).
+//! [`test_command`] или [`for_tests`] (`std::env::temp_dir()`, то есть каталог
+//! `TMP`).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

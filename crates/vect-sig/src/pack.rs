@@ -1,5 +1,5 @@
 //! Чтение пакета обменного формата `vectre-sigpack/2`
-//! (`D:\vt\VECTRE-SIGPACK-V2.md`): `manifest.json` и `records.jsonl.zst`
+//! (описание `VECTRE-SIGPACK-V2.md` при корпусе): `manifest.json` и `records.jsonl.zst`
 //! (у FID — ещё `relations.jsonl.zst`).
 //!
 //! Записи читаются строго: неизвестное поле, неверный хэш, длина байт не по
