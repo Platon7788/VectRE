@@ -37,6 +37,7 @@ use rdex::facts::{
 };
 // rdex names it `CxxContext`; ours below owns it with the helpers it borrows.
 use rdex::facts::CxxContext as RdexCxxContext;
+use rdex::facts::ModuleInfo;
 use vect_analysis::{CallSpEffects, FrameCallEffect, SpShift};
 use vect_ir::ImageHashMap;
 
@@ -68,13 +69,38 @@ self_cell::self_cell!(
 );
 
 /// [`CxxContext`] of an x86 PE file, once per image; `None` for x64 and dumps
-/// without a PE.
+/// without a PE. A PE file taken from a dump folder is read in its process
+/// (rdex `with_process`, EH-FLOW E.9): a direct call to the process's
+/// `kernel32!RaiseException` (a protector's bound import) is a raise too.
+/// The modules and their export tables are the folder's neighbours
+/// ([`vect_image::Neighbours`]), read once with the image.
 #[salsa::tracked(returns(ref), no_eq)]
 pub fn cxx_context(db: &dyn Db, img: ImageInput) -> Option<Arc<CxxContext>> {
     let image = img.parsed(db);
     let pe = image.pe().filter(|pe| !pe.is_64_bit())?;
     let helpers = crt_helpers(db, img).clone();
-    Some(Arc::new(CxxContext::new(helpers, |helpers| RdexCxxContext::new(pe, helpers.as_deref()))))
+    let neighbours = image.neighbours();
+    Some(Arc::new(CxxContext::new(helpers, |helpers| {
+        let context = RdexCxxContext::new(pe, helpers.as_deref());
+        if neighbours.is_empty() {
+            return context;
+        }
+        let modules: Vec<ModuleInfo> = neighbours
+            .modules()
+            .iter()
+            .map(|m| ModuleInfo {
+                name: m.name.clone(),
+                base_address: m.base,
+                size: m.size,
+                path: Some(m.name.clone()),
+            })
+            .collect();
+        let exports_of = |base: u64| {
+            let m = neighbours.modules().iter().find(|m| m.base == base)?;
+            (!m.table().is_empty()).then(|| m.table().to_vec())
+        };
+        context.with_process(&modules, &exports_of)
+    })))
 }
 
 /// Сдвиг стека вызовом пробы: `(цель, регистр, выравнивание)` — цель

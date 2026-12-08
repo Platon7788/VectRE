@@ -111,6 +111,11 @@ struct Kind {
     unwind: BTreeMap<&'static str, usize>,
     /// E3: catch clauses by verdict.
     catches: BTreeMap<&'static str, usize>,
+    /// E4b: proven-whole functions by E2's bookkeeping answer ("Named" or
+    /// the gap) -> [no `__vect_fs_base` in C, still there].
+    bookkeeping: BTreeMap<&'static str, [usize; 2]>,
+    /// E4b: one-block cleanups the certificate proves whose C still shows FS.
+    certified_shown: usize,
 }
 
 const EXAMPLES: usize = 3;
@@ -188,6 +193,14 @@ fn run() {
                 };
                 if let Some(s) = &summary {
                     k.summary_proven += usize::from(s.proven());
+                    if s.proven()
+                        && let Ok(states) = &s.states
+                    {
+                        let named =
+                            states.bookkeeping.as_ref().map_or_else(|g| g.reason(), |_| "Named");
+                        let shown = usize::from(text.contains("__vect_fs_base"));
+                        k.bookkeeping.entry(named).or_default()[shown] += 1;
+                    }
                     for step in &s.unwind {
                         let outcome = match &step.action {
                             Ok(vect_db::OnUnwind::Nothing) => "Nothing",
@@ -240,6 +253,11 @@ fn run() {
                         None => "NoFrame",
                     };
                     k.certificate.entry(cert).or_default()[usize::from(proof != "Proven")] += 1;
+                    // E4b must not lose what the one-block certificate hid.
+                    if cert == "Certified" && text.contains("__vect_fs_base") {
+                        println!("certified one-block cleanup with FS shown {addr:#x}");
+                        k.certified_shown += 1;
+                    }
                 }
             }
             rows.insert(addr, (p.done, kind.to_owned(), diags.join(",")));
@@ -266,6 +284,7 @@ fn run() {
                 "  certificate: one-block CFG {}, no __vect_fs_base in C {}",
                 k.one_block, k.fs_hidden
             );
+            println!("  certified with FS shown {}", k.certified_shown);
             println!("  certificate reason: state proven / refused");
             for (reason, [proven, refused]) in &k.certificate {
                 println!("    {reason:<24} {proven:>7} {refused:>7}");
@@ -296,6 +315,9 @@ fn run() {
         }
         for (verdict, n) in &k.catches {
             println!("    catch  {verdict:<22} {n:>7}");
+        }
+        for (named, [hidden, shown]) in &k.bookkeeping {
+            println!("    E4b bookkeeping {named:<14} FS hidden {hidden:>7}, FS shown {shown:>7}");
         }
     }
     dump_unplaced(&db, img, &unplaced);

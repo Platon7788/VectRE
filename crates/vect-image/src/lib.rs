@@ -166,8 +166,12 @@
 // `x64_cxx_func_info_in`), `CatchHandler::funclet`, выход `PastEnd`,
 // `CatchFunclet::unreached`, разрыв `IndexOutOfRange`. 49: тип, который
 // ловит catch (`CatchHandler::caught`: `CaughtType`), и
-// `adjectives_decoded()`; пока не читаются (их печатает E4).
-const _: () = assert!(rdex::facts::FACTS_VERSION == 49);
+// `adjectives_decoded()`; пока не читаются (их печатает E4). 50: E.9 —
+// статический `_CxxThrowException` узнаётся по делу (тело поднимает
+// `RaiseException` C++ без продолжения): `FuncletExit::NoReturnCall` несёт
+// `basis: NoReturnBasis`; контекст процесса — `CxxContext::with_process`
+// (модули папки дампа и их экспорты).
+const _: () = assert!(rdex::facts::FACTS_VERSION == 50);
 
 mod cancel;
 mod crt;

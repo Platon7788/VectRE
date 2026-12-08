@@ -336,7 +336,11 @@ impl Product for Decompile {
     /// lent stack slot, PSRAD): the corpus digest grew, as at `Strings` 3.
     /// 141 — EH-FLOW E4: a proven x86 C++ exception path is a comment table
     /// with no `ExceptionFlow`; "never resumes" only on E3's verdict.
-    const VERSION: u32 = 141;
+    /// 142 — EH-FLOW E4b: a proven function's C hides the bookkeeping E2
+    /// names (registration, restores, state stores) across blocks.
+    /// 143 — FACTS 50 (rdex E.9): a static `_CxxThrowException` ends a clause;
+    /// the table prints how each never-resuming clause ends.
+    const VERSION: u32 = 143;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

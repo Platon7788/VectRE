@@ -2,6 +2,7 @@
 
 #[path = "../helpers/cxx_fixture.rs"]
 mod cxx_fixture;
+mod eh_bookkeeping;
 mod eh_flow;
 mod eh_states;
 mod eh_states_neg;

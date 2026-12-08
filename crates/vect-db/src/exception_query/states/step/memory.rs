@@ -118,7 +118,7 @@ pub(super) fn rep(i: &Instruction) -> bool {
 /// A stack access while registered: the record's words, the stack beyond.
 pub(super) fn accesses(
     ctx: &Ctx<'_>,
-    found: &Found,
+    found: &mut Found,
     m: &mut Machine,
     i: &Instruction,
     used: &[UsedMemory],
@@ -156,12 +156,16 @@ pub(super) fn accesses(
         match m.phase {
             Phase::Pre => match addr {
                 Addr::Exact(at) if write => {
+                    found.trace.pre_writes.insert((pc, at, size));
                     // A later push or mov re-adds the word it writes (transfer).
                     let end = i64::from(at).saturating_add(size);
                     m.words
                         .retain(|&k, _| i64::from(k) + 4 <= i64::from(at) || end <= i64::from(k));
                 }
-                Addr::Indexed(_) | Addr::AnyStack if write => m.words.clear(),
+                Addr::Indexed(_) | Addr::AnyStack if write => {
+                    found.trace.blind_pre_writes.insert(pc);
+                    m.words.clear();
+                }
                 _ => {}
             },
             Phase::Registered(state) => {
@@ -170,9 +174,12 @@ pub(super) fn accesses(
                     Addr::Exact(at) => {
                         if let Some(new) = record_word(ctx, m, rec, at, size, write, state, i)? {
                             m.phase = Phase::Registered(new);
+                            let mov = i.mnemonic() == Mnemonic::Mov;
+                            found.trace.state_stores.insert(pc, (at, size, mov));
                         }
                         if !write && touches(rec, at, size) {
                             out.next_load = true;
+                            found.trace.next_loads.insert(pc);
                         }
                     }
                     // Under C++ object bounds an index stays in the object

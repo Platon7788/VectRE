@@ -1,25 +1,27 @@
-//! EH-FLOW E4: a multi-block x86 C++ EH function whose exception path is
-//! proven comes out `done` with its registration bookkeeping still in the C.
-//! That C is exact by execution, not by assumption: the original under
-//! remu64 and the printed C compiled by MSVC (/Od and /O2) return the same
-//! value, and both leave the thread's exception head as they found it.
+//! EH-FLOW E4/E4b: a multi-block x86 C++ EH function whose exception path
+//! is proven comes out `done`, with its registration bookkeeping hidden
+//! (E4b: the registration, the restores and the state stores, as the state
+//! proof names them). That C is exact by execution, not by assumption: the
+//! original under remu64 and the printed C compiled by MSVC (/Od and /O2)
+//! return the same value, and both leave the thread's exception head as
+//! they found it.
 //!
 //! The fixture is `tests/fixtures/eh_flow.cpp` at /O2; the witnesses are
 //! `eh_branch_state` (an object on one path only) and `eh_loop` (an object
 //! per iteration), both of several blocks. (`eh_multi_cleanup` is proven too,
 //! but its C is PARTIAL for a normal-path reason: an undefined call
 //! argument.) Their callee `eh_may_throw` runs as the original machine code,
-//! linked by address. The
-//! printed C reads the head through `__vect_fs_base()`; the harness defines
-//! it to point into the DATA page, whose word there is the head (`-1`, the
-//! end of the chain), so the run reports it back.
+//! linked by address. The printed C no longer touches the head: no
+//! `__vect_fs_base` is defined for it, so a leftover reference fails the
+//! link, and the DATA page (its word at `HEAD` included) must come back
+//! unchanged.
 
 use remu64::hooks::NoHooks;
 use remu64::memory::{MemoryTrait, OwnedMemory};
 use remu64::{Engine, EngineMode, Permission, Register, RunStop};
 use vect_db::queries::{Function, cfg};
 use vect_db::{decompile, open, signature};
-use vect_vir_interp::states::{DATA, PAGE, states};
+use vect_vir_interp::states::{PAGE, states};
 
 use super::cxx_fixture::{build, entry};
 use super::oracle3::coff::link;
@@ -46,7 +48,7 @@ const WITNESSES: [(&str, &[u32]); 2] = [
 ];
 
 #[test]
-fn x86_proven_eh_function_with_visible_bookkeeping_runs_exactly() {
+fn x86_proven_eh_function_with_hidden_bookkeeping_runs_exactly() {
     let Some((pe, symbols)) = build("eh_flow", 32, &FLAGS) else { return };
     for (name, args) in WITNESSES {
         witness(&pe, entry(&symbols, name), args);
@@ -63,17 +65,14 @@ fn witness(pe: &[u8], va: u64, args: &[u32]) {
     let c = &printed.value.text;
     assert!(printed.done, "{:?}\n{c}", printed.diagnostics);
     assert!(c.contains("C++ EH: exception path proven"), "{c}");
-    assert!(c.contains("__vect_fs_base"), "the bookkeeping is visible:\n{c}");
-    let provider =
-        format!("\nuint64_t __vect_fs_base(void) {{ return {:#x}u; }}\n", DATA + HEAD as u64);
-    let source = format!("{c}{provider}");
+    assert!(!c.contains("__vect_fs_base"), "the bookkeeping is hidden:\n{c}");
     // Callees stay the original machine code: `sub_<VA>` links to its VA.
     let callee = |name: &str| {
         let name = name.trim_start_matches('_').strip_prefix("sub_")?;
         u64::from_str_radix(name, 16).ok()
     };
     for opt in ["/Od", "/O2"] {
-        let object = compile_opt(&source, 32, opt).unwrap_or_else(|e| panic!("{opt}: {e}\n{c}"));
+        let object = compile_opt(c, 32, opt).unwrap_or_else(|e| panic!("{opt}: {e}\n{c}"));
         let coff = link(&[&object], &callee).unwrap_or_else(|e| panic!("{opt}: {e}"));
         let at = coff.symbol(&emit_c_fn_name(va)).unwrap();
         for &arg in args {

@@ -12,7 +12,7 @@ pub use proven::{CEhProven, CProvenCatch, CUnwindAction, CUnwindStep};
 pub struct CBookkeeping {
     /// Originating machine instruction.
     pub pc: u64,
-    /// Expected access of width four.
+    /// Expected access: of width four, except [`CBookkeepingAccess::FrameStoreByte`].
     pub access: CBookkeepingAccess,
 }
 
@@ -21,6 +21,9 @@ pub struct CBookkeeping {
 pub enum CBookkeepingAccess {
     /// A frame-relative store.
     FrameStore(i64),
+    /// A frame-relative store of one byte (an /O2 state store,
+    /// `mov byte ptr [ebp-4], 1`).
+    FrameStoreByte(i64),
     /// A store to the x86 exception head.
     HeadStore,
     /// A frame-relative load.

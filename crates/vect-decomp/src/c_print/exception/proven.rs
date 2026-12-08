@@ -16,7 +16,10 @@ pub struct CEhProven {
     pub unwind: Vec<CUnwindStep>,
     /// Each `catch` clause: all proven never to resume the function.
     pub catches: Vec<CProvenCatch>,
-    /// Exact registration accesses the C may hide (as for a cleanup note).
+    /// The accesses the state proof (E2) found to be the frame's
+    /// bookkeeping: the inline registration, the restores of the head and
+    /// the state stores. The C hides them all or none (E4b); empty when E2
+    /// does not name them all.
     pub bookkeeping: Vec<CBookkeeping>,
 }
 
@@ -62,6 +65,10 @@ pub struct CProvenCatch {
     pub caught: String,
     /// The try block's states, inclusive.
     pub try_states: (i32, i32),
+    /// How its paths end, each kind once: `throws (imported
+    /// _CxxThrowException)`, `throws (static _CxxThrowException, proven)`,
+    /// `traps`, …
+    pub ends: Vec<String>,
 }
 
 /// `[ebp-0x14]`, `[ebp+0x8]`.
@@ -91,8 +98,13 @@ pub(super) fn emit(p: &mut Printer<'_>, proven: &CEhProven) {
     }
     for clause in &proven.catches {
         let (low, high) = clause.try_states;
+        let how = if clause.ends.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", clause.ends.join("; "))
+        };
         p.write(&format!(
-            "/* C++ EH: catch ({}) at {:#x}, try states {low}..={high}: never resumes. */\n",
+            "/* C++ EH: catch ({}) at {:#x}, try states {low}..={high}: never resumes{how}. */\n",
             clause.caught, clause.entry
         ));
     }

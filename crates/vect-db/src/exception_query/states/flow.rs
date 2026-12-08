@@ -9,7 +9,9 @@ use vect_image::Image;
 use vect_ir::{BlockId, Cfg};
 
 use super::machine::{Machine, Phase};
-use super::{Ctx, EhRefusal, EhStates, Env, Found, Proof, RecordPlace, ThrowPoints, step};
+use super::{
+    Ctx, EhRefusal, EhStates, Env, Found, Proof, RecordPlace, ThrowPoints, bookkeeping, step,
+};
 
 /// Instructions one proof decodes at most.
 const MAX_INSTRUCTIONS: usize = 1 << 16;
@@ -83,6 +85,7 @@ pub(in crate::exception_query) fn prove(
         unregistrations: BTreeSet::new(),
         noreturn_exits: BTreeSet::new(),
         stack_low: None,
+        bookkeeping: Ok(Vec::new()),
     };
     // The lowest `ESP` known while registered.
     let mut low: Option<i32> = None;
@@ -106,6 +109,14 @@ pub(in crate::exception_query) fn prove(
         }
     }
     states.stack_low = low;
+    states.bookkeeping = bookkeeping::of(
+        &again.trace,
+        form,
+        record,
+        bookkeeping::state_offset(&ctx.place),
+        &again.registrations,
+        &again.unregistrations,
+    );
     states.registrations = again.registrations;
     states.unregistrations = again.unregistrations;
     Ok(states)

@@ -68,6 +68,7 @@
 //! The EH flags are not known yet (rdex E.1), so every instruction is a
 //! throw point, as under `/EHa`.
 
+mod bookkeeping;
 mod flow;
 mod machine;
 mod step;
@@ -77,8 +78,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use rdex::facts::{FrameEffect, PrologForm, RecordGap, TargetGap, X86CxxFrame};
 use vect_image::Image;
 
+pub use bookkeeping::BookkeepingGap;
 pub(super) use flow::prove;
 pub use rdex::facts::RecordPlace;
+use vect_decomp::c_print::CBookkeeping;
 
 /// One of the three words of the registration record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -167,6 +170,12 @@ pub struct EhStates {
     /// allocated while the record can be used (an /O2 prologue allocates its
     /// locals after it registers). `None` when `ESP` is known at none.
     pub stack_low: Option<i32>,
+    /// EH-FLOW E4b: every instruction of the frame's bookkeeping, by its
+    /// access, for the C to hide: the inline registration (the head read,
+    /// the three words written, the publish), each restore of the head with
+    /// its load of `next`, and each state store. A gap when one of them is
+    /// not a plain access the C can match (it then hides none).
+    pub bookkeeping: Result<Vec<CBookkeeping>, BookkeepingGap>,
 }
 
 /// What a registration lacked.
@@ -325,6 +334,9 @@ pub(super) struct Found {
     pub form: Option<RegistrationForm>,
     pub registrations: BTreeSet<u64>,
     pub unregistrations: BTreeSet<u64>,
+    /// Where the bookkeeping is; read from the final pass only, never a
+    /// reason to refuse.
+    pub trace: bookkeeping::Trace,
 }
 
 pub(super) type Proof<T> = Result<T, EhRefusal>;

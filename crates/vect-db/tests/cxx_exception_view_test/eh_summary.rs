@@ -6,15 +6,17 @@
 //!   constructor of the object of state `s` stores tag `s + 1` at it (inline,
 //!   or as `push s + 1; lea ecx, [ebp+d]; call`).
 //! - `eh_guard`: at /O2 the clause that calls `eh_fatal` ends at a trap and
-//!   is proven never to resume; the rethrowing ones are not yet (see
-//!   `check_guard`); at /Od each clause has one continuation and is not.
+//!   the rethrowing ones at the static `_CxxThrowException` of /MT (rdex
+//!   E.9 knows it by what it does): all three are proven never to resume. At
+//!   /Od the rethrowing ones are proven too; the `eh_fatal` one keeps its
+//!   laid-out continuation and is not.
 //! - `eh_catch_returns`, `eh_catch_select`: a clause resumes the function:
 //!   PARTIAL.
 
 use std::collections::BTreeMap;
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
-use rdex::facts::{FuncletExit, X86CxxFrame};
+use rdex::facts::{FuncletExit, NoReturnBasis, X86CxxFrame};
 use vect_db::queries::Function;
 use vect_db::{CatchPartial, EhSummary, OnUnwind, UnwindRefusal};
 
@@ -179,19 +181,36 @@ fn check_guard(bytes: &[u8], symbols: &BTreeMap<String, u64>) {
     let va = entry(symbols, "eh_guard");
     let s = summary(bytes, va);
     assert!(s.states.is_ok(), "{:?}", s.states);
-    // Today's rdex walk: `catch (const char *)` ends at the trap after
-    // `eh_fatal` and is proven. The two rethrowing clauses call the static
-    // `_CxxThrowException` of /MT, which the walk does not know as a call
-    // that does not return: each runs on into the next clause's bytes
-    // (`IntoClause`) and stays PARTIAL under the rule. They flip when rdex
-    // names that call.
+    // `catch (const char *)` ends at the trap after `eh_fatal`; the two
+    // rethrowing clauses at the static `_CxxThrowException` of /MT, which
+    // rdex (E.9) names as a call that does not return, by what its body
+    // does. All three are proven.
     let verdicts: Vec<Result<(), String>> = s
         .catches
         .iter()
         .map(|c| c.verdict.as_ref().map(|_| ()).map_err(|p| p.reason().to_owned()))
         .collect();
-    let into = || Err("ExitIntoClause".to_owned());
-    assert_eq!(verdicts, [into(), Ok(()), into()], "{:#?}", s.catches);
+    assert_eq!(verdicts, [Ok(()), Ok(()), Ok(())], "{:#?}", s.catches);
+    assert!(s.proven(), "{s:#?}");
+    let (rdex, _) = frame(bytes, va);
+    for clause in [0, 2] {
+        let walk = rdex.try_blocks[0].handlers[clause].funclet.clone().expect("a walk");
+        assert!(
+            walk.exits.iter().all(|e| matches!(
+                e,
+                FuncletExit::NoReturnCall {
+                    basis: NoReturnBasis::RaisesCxx | NoReturnBasis::RaisesCxxAssumingEspBelowFrame,
+                    ..
+                }
+            )),
+            "clause {clause}: {:#?}",
+            walk.exits
+        );
+    }
+    let (db, img) = vect_db::open(bytes).expect("open EH-FLOW fixture");
+    let c = vect_db::decompile(&db, img, Function::new(&db, va)).value.text.clone();
+    assert!(c.contains("never resumes: throws (static _CxxThrowException, "), "{c}");
+    assert!(c.contains("never resumes: traps"), "{c}");
     // The proven clause's trap made a plain return: it resumes.
     let (rdex, base) = frame(bytes, va);
     let walk = rdex.try_blocks[0].handlers[1].funclet.clone().expect("a walk");
@@ -208,14 +227,19 @@ fn check_guard(bytes: &[u8], symbols: &BTreeMap<String, u64>) {
     assert!(!patched.proven());
 }
 
-/// /Od: each clause of the guard has its one continuation: not proven.
+/// /Od: the rethrowing clauses of the guard end at the static throw and are
+/// proven; the `eh_fatal` one keeps its one laid-out continuation (an upper
+/// bound): the function is not proven.
 #[test]
 fn eh_summary_x86_od_guard_resumes() {
     let Some((bytes, symbols)) = build("eh_flow", 32, &OD) else { return };
     let s = summary(&bytes, entry(&symbols, "eh_guard"));
     assert_eq!(s.catches.len(), 3);
-    for c in &s.catches {
-        assert!(matches!(&c.verdict, Err(CatchPartial::Resumes { at }) if at.len() == 1), "{c:#?}");
-    }
+    assert!(s.catches[0].verdict.is_ok() && s.catches[2].verdict.is_ok(), "{:#?}", s.catches);
+    let fatal = &s.catches[1];
+    assert!(
+        matches!(&fatal.verdict, Err(CatchPartial::Resumes { at }) if at.len() == 1),
+        "{fatal:#?}"
+    );
     assert!(!s.proven());
 }

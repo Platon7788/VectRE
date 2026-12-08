@@ -95,9 +95,13 @@ pub(super) fn apply(
     let pc = i.ip();
     match fs {
         Fs::None | Fs::Other => {}
-        Fs::HeadLoad(n) => m.set(n, Val::OldHead),
+        Fs::HeadLoad(n) => {
+            m.set(n, Val::OldHead);
+            found.trace.head_loads.insert(pc);
+        }
         Fs::TebLoad(n) => m.set(n, Val::Teb),
         Fs::HeadPush => {
+            found.trace.head_pushes.insert(pc);
             if let Some(sp) = before.esp() {
                 m.words.insert(sp - 4, Val::OldHead);
             }
@@ -106,6 +110,7 @@ pub(super) fn apply(
         Fs::Restore(_) => {
             m.phase = Phase::Unregistered;
             found.unregistrations.insert(pc);
+            found.trace.restores.insert(pc);
         }
     }
     Ok(())

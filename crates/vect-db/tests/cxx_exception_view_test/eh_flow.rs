@@ -13,9 +13,10 @@
 //!   none, and `done` is then the normal path's alone.
 //!
 //! Since E4 every cleanup shape is proven (cleanup, branch, loop, prolog
-//! helper, noexcept under /EHa). `eh_guard` waits on rdex knowing the static
-//! `_CxxThrowException` does not return (/O2), or proves nothing (/Od: each
-//! clause has a continuation); `eh_catch_returns` (6) and `eh_catch_select`
+//! helper, noexcept under /EHa). Since rdex E.9 knows the static
+//! `_CxxThrowException` of /MT by what it does, `eh_guard` is proven at /O2;
+//! at /Od its `eh_fatal` clause keeps a laid-out continuation (the
+//! rethrowing ones never return); `eh_catch_returns` (6) and `eh_catch_select`
 //! (7) continue into the function and must stay PARTIAL. x64 carries no EH
 //! note today (a false complete that E6 fixes); its twins pin that.
 
@@ -184,28 +185,29 @@ fn prologue_calls(image: &vect_image::Image, va: u64, target: u64) -> bool {
 }
 
 // Facts shared by the /O2 builds (and /O1 /GS). At /O2 the guard's three
-// catches end in `throw;` or the noreturn call: rdex says they never return.
+// catches end in `throw;` or the noreturn call: rdex says they never return,
+// and E3 proves each (the static throw since rdex E.9).
 const O2: [Case; 7] = [
     case("eh_multi_cleanup", Proven, "states 3 [-1 0 1]"),
     case("eh_branch_state", Proven, "states 1 [-1]"),
     case("eh_loop", Proven, "states 1 [-1]"),
     case("eh_prolog_helper", Proven, "states 2 [-1 0]"),
-    case("eh_guard", Try, "states 3 [-1 0 -1]; try 0..=1/2 [N N N]"),
+    case("eh_guard", Proven, "states 3 [-1 0 -1]; try 0..=1/2 [N N N]"),
     // Must stay PARTIAL after E4: the catch continues in the function.
     case("eh_catch_returns", Try, "states 2 [-1 -1]; try 0..=0/1 [E1]"),
     // Must stay PARTIAL after E4: two continuations, chosen by the value.
     case("eh_catch_select", Try, "states 2 [-1 -1]; try 0..=0/1 [E2]"),
 ];
 
-// At /Od the code after `throw;` and after the noreturn call is still laid
-// out, so rdex reports one (unreachable) continuation per guard catch as
-// `Exact`: an upper bound, not "returns". E3 proves that itself.
+// At /Od the code after the noreturn call is still laid out, so rdex reports
+// one (unreachable) continuation for that guard catch as `Exact`: an upper
+// bound, not "returns". The rethrowing ones end at the static throw (E.9).
 const OD: [Case; 7] = [
     case("eh_multi_cleanup", Proven, "states 3 [-1 0 1]"),
     case("eh_branch_state", Proven, "states 1 [-1]"),
     case("eh_loop", Proven, "states 1 [-1]"),
     case("eh_prolog_helper", Proven, "states 2 [-1 0]"),
-    case("eh_guard", Try, "states 3 [-1 0 -1]; try 0..=1/2 [E1 E1 E1]"),
+    case("eh_guard", Try, "states 3 [-1 0 -1]; try 0..=1/2 [N E1 N]"),
     case("eh_catch_returns", Try, "states 2 [-1 -1]; try 0..=0/1 [E1]"),
     case("eh_catch_select", Try, "states 2 [-1 -1]; try 0..=0/1 [E2]"),
 ];
@@ -252,9 +254,10 @@ fn eh_flow_x86_o1_gs_eh_prolog3() {
     let Some((bytes, symbols)) = check(&flags, &O2, NOEXCEPT_SC) else { return };
     let (db, img) = vect_db::open(&bytes).expect("open EH-FLOW fixture");
     let image = img.parsed(&db);
-    for Case { func, note, .. } in O2 {
+    for Case { func, facts, .. } in O2 {
         let va = entry(&symbols, func);
-        let helper = if note == Try { "__EH_prolog3_catch" } else { "__EH_prolog3" };
+        let tries = facts.is_some_and(|f| f.contains("; try "));
+        let helper = if tries { "__EH_prolog3_catch" } else { "__EH_prolog3" };
         assert!(prologue_calls(image, va, symbols[helper]), "/O1 /GS {func}: no {helper}");
     }
 }

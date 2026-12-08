@@ -1,18 +1,18 @@
 //! EH-FLOW E4: a proven [`EhSummary`] as the C view's note
 //! ([`CEhProven`]), printed as a table with no diagnostic.
 
-use rdex::facts::{CaughtType, X86CxxFrame};
-use vect_decomp::c_print::{CBookkeeping, CEhProven, CProvenCatch, CUnwindAction, CUnwindStep};
+use rdex::facts::{CatchHandler, CaughtType, FuncletExit, NoReturnBasis, X86CxxFrame};
+use vect_decomp::c_print::{CEhProven, CProvenCatch, CUnwindAction, CUnwindStep};
 
 use super::{EhSummary, OnUnwind};
 
 /// The note of `summary` when every part of it is proven, else `None` (the
 /// C view keeps its observed note and `ExceptionFlow`). `frame` is the frame
-/// the summary was proven for; `bookkeeping` the accesses the C may hide.
+/// the summary was proven for. The accesses the C may hide are E2's
+/// bookkeeping (E4b), none when E2 names a gap.
 pub(in crate::exception_query) fn proven_note(
     summary: &EhSummary,
     frame: &X86CxxFrame,
-    bookkeeping: Vec<CBookkeeping>,
 ) -> Option<CEhProven> {
     if !summary.proven() {
         return None;
@@ -42,13 +42,14 @@ pub(in crate::exception_query) fn proven_note(
             entry: verdict.entry,
             caught: caught(handler.caught.as_ref()),
             try_states: verdict.try_states,
+            ends: ends(handler),
         })
         .collect();
     Some(CEhProven {
         calls: states.calls.iter().map(|(&pc, &state)| (pc, state)).collect(),
         unwind,
         catches,
-        bookkeeping,
+        bookkeeping: states.bookkeeping.clone().unwrap_or_default(),
     })
 }
 
@@ -61,4 +62,29 @@ fn caught(caught: Option<&CaughtType>) -> String {
         Some(CaughtType::Type { raw_name, .. }) => raw_name.clone(),
         _ => "?".to_owned(),
     }
+}
+
+/// How the paths of a clause that never resumes end, each kind once, in
+/// rdex's walk order: a call that does not return, by why (E.9's basis), or
+/// a trap.
+fn ends(handler: &CatchHandler) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for exit in handler.funclet.iter().flat_map(|f| &f.exits) {
+        let end = match exit {
+            FuncletExit::NoReturnCall { basis, .. } => match basis {
+                NoReturnBasis::ImportedThrow => "throws (imported _CxxThrowException)",
+                NoReturnBasis::RaisesCxx => "throws (static _CxxThrowException, proven)",
+                NoReturnBasis::RaisesCxxAssumingEspBelowFrame => {
+                    "throws (static _CxxThrowException, assumes ESP below frame)"
+                }
+                _ => "calls a function that does not return",
+            },
+            FuncletExit::Trap { .. } => "traps",
+            _ => continue,
+        };
+        if !out.iter().any(|e| e == end) {
+            out.push(end.to_owned());
+        }
+    }
+    out
 }

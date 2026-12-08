@@ -113,7 +113,7 @@ fn esp_as_value(i: &Instruction) -> bool {
 /// ordinary code while the record is registered. `allowed` is the restore's
 /// source.
 fn uses(
-    found: &Found,
+    found: &mut Found,
     m: &Machine,
     i: &Instruction,
     reads: &[usize],
@@ -132,6 +132,7 @@ fn uses(
                 if !store || address_reg(i, n) {
                     return Err(R::ChainValueUse { pc });
                 }
+                found.trace.chain_stores.insert(pc);
             }
             Phase::Registered(_) if v.chain() => return Err(R::ChainValueUse { pc }),
             Phase::Registered(_) if v == Val::RecordPtr => return Err(R::SlotEscape { pc }),

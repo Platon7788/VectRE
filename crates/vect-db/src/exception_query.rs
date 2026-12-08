@@ -14,7 +14,8 @@ mod summary;
 
 pub use inline_cleanup::CleanupRefusal;
 pub use states::{
-    EhRefusal, EhStates, RecordPlace, RegistrationFault, RegistrationForm, Slot, ThrowPoints,
+    BookkeepingGap, EhRefusal, EhStates, RecordPlace, RegistrationFault, RegistrationForm, Slot,
+    ThrowPoints,
 };
 pub use summary::{
     CatchPartial, CatchVerdict, EhSummary, ExitKind, OnUnwind, UnwindRefusal, UnwindStep,
@@ -175,11 +176,11 @@ pub(crate) fn c_exception_notes(
         if total == 0 {
             return None;
         }
-        let bookkeeping = inline_cleanup::prove(image, cfg(db, img, f), &frame).unwrap_or_default();
         let summary = summary::of_frame(db, img, f, &frame);
-        if let Some(proven) = summary::proven_note(&summary, &frame, bookkeeping.clone()) {
+        if let Some(proven) = summary::proven_note(&summary, &frame) {
             return Some(CExceptionNotes::Proven(proven));
         }
+        let bookkeeping = inline_cleanup::prove(image, cfg(db, img, f), &frame).unwrap_or_default();
         return Some(CExceptionNotes::Cleanup {
             entries: actions().take(SHOW_CLEANUP).map(|rva| base + u64::from(rva)).collect(),
             omitted: total.saturating_sub(SHOW_CLEANUP),
@@ -197,7 +198,7 @@ pub(crate) fn c_exception_notes(
         return Some(CExceptionNotes::Unreadable);
     }
     let summary = summary::of_frame(db, img, f, &frame);
-    if let Some(proven) = summary::proven_note(&summary, &frame, Vec::new()) {
+    if let Some(proven) = summary::proven_note(&summary, &frame) {
         return Some(CExceptionNotes::Proven(proven));
     }
     Some(CExceptionNotes::Try {

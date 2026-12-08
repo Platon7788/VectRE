@@ -26,7 +26,7 @@
 //! answer that used it.
 
 use rdex::facts::{
-    MemoryTrait, OriginSet, PeExportTarget, PeExportsError, ProcessSnapshot, TebWidth,
+    MemoryTrait, OriginSet, PeExport, PeExportTarget, PeExportsError, ProcessSnapshot, TebWidth,
     mapped_sections, read_pe_exports_from_memory_typed,
 };
 
@@ -71,6 +71,9 @@ pub struct NeighbourModule {
     pub size: u64,
     /// By address, one entry per address.
     exports: Vec<NeighbourExport>,
+    /// The table as rdex read it (empty when only the lossy reread read it):
+    /// what rdex asks of a process's module (`ExportsOf`, EH-FLOW E.9).
+    table: Vec<PeExport>,
 }
 
 impl NeighbourModule {
@@ -78,6 +81,13 @@ impl NeighbourModule {
     #[must_use]
     pub fn exports(&self) -> &[NeighbourExport] {
         &self.exports
+    }
+
+    /// The export table as rdex read it; empty when rdex refused it (a
+    /// name that is not UTF-8, read again lossily for [`Self::exports`]).
+    #[must_use]
+    pub fn table(&self) -> &[PeExport] {
+        &self.table
     }
 
     fn contains(&self, addr: u64) -> bool {
@@ -179,16 +189,21 @@ pub(crate) fn of_snapshot(
     let mut modules = Vec::with_capacity(kept.len());
     let mut module_code: Vec<(u64, u64)> = Vec::new();
     for (name, base, size) in kept {
+        let mut table: Vec<PeExport> = Vec::new();
         let exports: Vec<LossyExport> = match read_pe_exports_from_memory_typed(&memory, base) {
-            Ok(e) => e
-                .iter()
-                .filter_map(|e| match e.target {
-                    PeExportTarget::Address { rva } => {
-                        Some((rva, e.ordinal, e.names().map(str::to_owned).collect()))
-                    }
-                    _ => None,
-                })
-                .collect(),
+            Ok(e) => {
+                let lossy = e
+                    .iter()
+                    .filter_map(|e| match e.target {
+                        PeExportTarget::Address { rva } => {
+                            Some((rva, e.ordinal, e.names().map(str::to_owned).collect()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                table = e;
+                lossy
+            }
             // One name that is not UTF-8 refuses the whole table in rdex:
             // read it again, under the same bounds (`neighbour_names`).
             Err(PeExportsError::NameNotUtf8 { .. }) => match lossy_exports(&memory, base, size) {
@@ -236,7 +251,7 @@ pub(crate) fn of_snapshot(
             first.code |= later.code;
             true
         });
-        modules.push(NeighbourModule { name: name.to_owned(), base, size, exports: out });
+        modules.push(NeighbourModule { name: name.to_owned(), base, size, exports: out, table });
     }
     let spans: Vec<(u64, u64)> = listed.iter().map(|&(_, b, s)| (b, s)).collect();
     let folder = Folder { snap, world, bits, own };
