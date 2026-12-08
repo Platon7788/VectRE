@@ -14,7 +14,7 @@ mod transfer;
 
 use iced_x86::{Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, UsedMemory};
 
-use rdex::facts::PrologForm;
+use rdex::facts::{PrologForm, RecordBase};
 
 use super::machine::{EBP, ESP, Machine, Phase, Val, gpr};
 use super::{Ctx, EhRefusal, Found, Proof, RegistrationFault, RegistrationForm};
@@ -172,8 +172,15 @@ fn register(ctx: &Ctx<'_>, found: &mut Found, m: &mut Machine, pc: u64, value: V
     if word(super::in_record(&ctx.place, ctx.place.state_disp)) != Some(Val::Const(u32::MAX)) {
         return Err(fault(RegistrationFault::InitialState));
     }
-    // The fact's place is relative to `EBP`: the frame pointer must be set.
-    if m.get(EBP) != Val::Frame(rec - ctx.place.next_disp) {
+    // The record must be where the fact puts it: from `EBP`, which the
+    // prologue set (the frame pointer the funclets receive), or from `ESP`
+    // at entry for a frame without a frame pointer.
+    let placed = match ctx.place.base {
+        RecordBase::Ebp => m.get(EBP) == Val::Frame(rec - ctx.place.next_disp),
+        RecordBase::EntryEsp => rec == ctx.place.next_disp,
+        _ => false,
+    };
+    if !placed {
         return Err(R::LayoutMismatch { pc });
     }
     registered(ctx, found, m, pc, rec, RegistrationForm::Inline)

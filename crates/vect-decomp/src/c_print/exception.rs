@@ -76,6 +76,10 @@ pub struct CCatch {
     pub continuations: Vec<u64>,
     /// Addresses not shown in this view.
     pub omitted: usize,
+    /// Continuations the metadata records that no path of the clause
+    /// reaches (rdex `CatchFunclet::unreached`): a diagnostic, never among
+    /// the places it resumes.
+    pub unreached: Vec<u64>,
 }
 
 /// Where a catch clause resumes normal flow (rdex `Continuations`).
@@ -143,6 +147,11 @@ pub(super) fn emit(p: &mut Printer<'_>, notes: &CExceptionNotes, addr: u64) {
 }
 
 fn emit_catch(p: &mut Printer<'_>, clause: &CCatch) {
+    p.write(&catch_line(clause));
+}
+
+/// The comment line of one catch clause.
+fn catch_line(clause: &CCatch) -> String {
     use std::fmt::Write as _;
     let kind = if clause.catch_all { "catch-all" } else { "typed catch" };
     let entry = clause.entry;
@@ -169,6 +178,46 @@ fn emit_catch(p: &mut Printer<'_>, clause: &CCatch) {
     if more > 0 {
         let _ = write!(line, " and {more} more");
     }
+    if !clause.unreached.is_empty() {
+        line.push_str("; recorded but not reached");
+        for next in clause.unreached.iter().take(4) {
+            let _ = write!(line, " {next:#x}");
+        }
+        if clause.unreached.len() > 4 {
+            let _ = write!(line, " and {} more", clause.unreached.len() - 4);
+        }
+    }
     line.push_str(". */\n");
-    p.write(&line);
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The continuations no path reaches are shown apart from the places
+    /// the clause resumes, and only when there are some.
+    #[test]
+    fn catch_line_shows_recorded_but_unreached_continuations() {
+        let clause = |unreached: Vec<u64>| CCatch {
+            entry: 0x1000,
+            catch_all: false,
+            resume: CResume::UpperBound,
+            continuations: vec![0x2000],
+            omitted: 0,
+            unreached,
+        };
+        assert_eq!(
+            catch_line(&clause(Vec::new())),
+            "/* C++ EH: typed catch entry 0x1000; may resume at 0x2000. */\n"
+        );
+        assert_eq!(
+            catch_line(&clause(vec![0x3000, 0x3010])),
+            "/* C++ EH: typed catch entry 0x1000; may resume at 0x2000; \
+             recorded but not reached 0x3000 0x3010. */\n"
+        );
+        let many = catch_line(&clause((0..6).map(|n| 0x3000 + n).collect()));
+        let tail = "recorded but not reached 0x3000 0x3001 0x3002 0x3003 and 2 more. */\n";
+        assert!(many.ends_with(tail), "{many}");
+    }
 }

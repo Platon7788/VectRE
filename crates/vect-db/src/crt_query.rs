@@ -33,8 +33,10 @@ use std::sync::Arc;
 
 use rdex::facts::{
     CrtHelperKind, CrtHelpers, FrameEffect, HelperBody, HelperExit, MismatchPath, SpEffect,
-    X86CxxContext, X87Effect, X87Role,
+    X87Effect, X87Role,
 };
+// rdex names it `CxxContext`; ours below owns it with the helpers it borrows.
+use rdex::facts::CxxContext as RdexCxxContext;
 use vect_analysis::{CallSpEffects, FrameCallEffect, SpShift};
 use vect_ir::ImageHashMap;
 
@@ -55,13 +57,13 @@ pub fn crt_helpers(db: &dyn Db, img: ImageInput) -> Option<Arc<CrtHelpers>> {
 }
 
 self_cell::self_cell!(
-    /// The x86 C++ EH reading context of an image (rdex `X86CxxContext`,
-    /// EH-FLOW E.3–E.5): its imports, read once, joined with the image's
+    /// The C++ EH reading context of an image (rdex `CxxContext`,
+    /// EH-FLOW E.3–E.6): its imports, read once, joined with the image's
     /// measured CRT helpers ([`crt_helpers`]), which it borrows.
     pub struct CxxContext {
         owner: Option<Arc<CrtHelpers>>,
         #[covariant]
-        dependent: X86CxxContext,
+        dependent: RdexCxxContext,
     }
 );
 
@@ -72,7 +74,7 @@ pub fn cxx_context(db: &dyn Db, img: ImageInput) -> Option<Arc<CxxContext>> {
     let image = img.parsed(db);
     let pe = image.pe().filter(|pe| !pe.is_64_bit())?;
     let helpers = crt_helpers(db, img).clone();
-    Some(Arc::new(CxxContext::new(helpers, |helpers| X86CxxContext::new(pe, helpers.as_deref()))))
+    Some(Arc::new(CxxContext::new(helpers, |helpers| RdexCxxContext::new(pe, helpers.as_deref()))))
 }
 
 /// Сдвиг стека вызовом пробы: `(цель, регистр, выравнивание)` — цель

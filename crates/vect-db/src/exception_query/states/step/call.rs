@@ -8,7 +8,7 @@
 //! from its own `ret N` or its import's declared name.
 
 use iced_x86::{Instruction, OpKind};
-use rdex::facts::{FrameEffect, FrameEntry, FrameHandler};
+use rdex::facts::{FrameEffect, FrameEntry, FrameHandler, RecordBase};
 
 use super::super::machine::{EBP, ESP, Machine, Phase, Val};
 use super::{Ctx, Found, Proof, R, RegistrationFault, RegistrationForm, registered};
@@ -34,7 +34,11 @@ pub(super) fn call(
             };
             // The helper reads the record through `EBP`: it must be the
             // frame pointer of this record.
-            let vfp = found.record.map(|rec| rec - ctx.place.next_disp);
+            // A helper's place is from `EBP`; from entry `ESP` it is no helper's.
+            let vfp = found
+                .record
+                .filter(|_| ctx.place.base == RecordBase::Ebp)
+                .map(|rec| rec - ctx.place.next_disp);
             if m.get(EBP).frame().is_none() || m.get(EBP).frame() != vfp {
                 return Err(R::MissingRestore { pc });
             }
@@ -89,7 +93,7 @@ fn enter(
 ) -> Proof<()> {
     let fault = |fault| R::BadRegistration { pc, fault };
     let s = m.esp().ok_or(fault(RegistrationFault::StackUnknown))?;
-    if e.record != ctx.place.next_disp {
+    if ctx.place.base != RecordBase::Ebp || e.record != ctx.place.next_disp {
         return Err(R::LayoutMismatch { pc });
     }
     let arg = |k: u8| m.words.get(&(s + 4 * i32::from(k))).copied();

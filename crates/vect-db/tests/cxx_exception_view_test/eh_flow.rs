@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
-use rdex::facts::{Continuations, PrologForm, RecordAt, RecordPlace, X86CxxFrame};
+use rdex::facts::{Continuations, PrologForm, RecordAt, RecordBase, RecordPlace, X86CxxFrame};
 use vect_db::queries::Function;
 use vect_decomp::DiagnosticKind;
 
@@ -114,7 +114,7 @@ fn check_build(bits: u32, flags: &[&str], cases: &[Case]) -> Option<Built> {
             let rva = u32::try_from(va - image.base()).unwrap();
             let helpers = vect_db::crt_helpers(&db, img);
             let pe = image.pe().unwrap();
-            let context = rdex::facts::X86CxxContext::new(pe, helpers.as_deref());
+            let context = rdex::facts::CxxContext::new(pe, helpers.as_deref());
             let frame = rdex::facts::x86_cxx_frame_in(pe, rva, &context)
                 .unwrap_or_else(|e| panic!("{flags:?} {}: FuncInfo {e:?}", c.func));
             if let Some(frame) = &frame {
@@ -128,7 +128,8 @@ fn check_build(bits: u32, flags: &[&str], cases: &[Case]) -> Option<Built> {
                     }
                     _ => false,
                 };
-                let place = frame.prolog.record == RecordAt::Known(RecordPlace::starting_at(-12));
+                let ebp = RecordPlace::starting_at(RecordBase::Ebp, -12);
+                let place = frame.prolog.record == RecordAt::Known(ebp);
                 // E.4: the thunk goes to the C++ frame handler.
                 let cxx = frame.handler_target.is_cxx_frame_handler();
                 if !form || !place || !cxx {

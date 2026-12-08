@@ -200,6 +200,12 @@ pub(crate) fn c_exception_notes(
                                 .map(|&rva| base + u64::from(rva))
                                 .collect(),
                             omitted: addresses.len().saturating_sub(SHOW_CONTINUATION),
+                            unreached: handler
+                                .funclet
+                                .iter()
+                                .flat_map(|f| &f.unreached)
+                                .map(|&rva| base + u64::from(rva))
+                                .collect(),
                         }
                     })
                     .collect(),
@@ -223,7 +229,7 @@ pub fn catch_never_returns(handler: &CatchHandler) -> bool {
 /// the clause, E.5; clauses may share code, so these may lie in another's).
 fn resume(handler: &CatchHandler) -> (CResume, Vec<u32>) {
     if catch_never_returns(handler) {
-        let ends = handler.x86_funclet.iter().flat_map(|f| &f.exits).map(|e| e.at()).collect();
+        let ends = handler.funclet.iter().flat_map(|f| &f.exits).map(|e| e.at()).collect();
         return (CResume::Never, ends);
     }
     match &handler.continuations {

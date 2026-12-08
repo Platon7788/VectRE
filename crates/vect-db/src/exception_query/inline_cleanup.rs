@@ -9,7 +9,7 @@ use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
     OpKind, Register,
 };
-use rdex::facts::{PrologForm, RecordAt, RecordGap, UnwindAction, X86CxxFrame};
+use rdex::facts::{PrologForm, RecordAt, RecordBase, RecordGap, UnwindAction, X86CxxFrame};
 use vect_decomp::c_print::{CBookkeeping, CBookkeepingAccess as Access};
 use vect_image::Image;
 use vect_ir::Cfg;
@@ -109,7 +109,8 @@ pub(super) fn prove(image: &Image, cfg: &Cfg, frame: &X86CxxFrame) -> Proof<Vec<
     // rdex fact of the inline prologue (E.3).
     need(frame.prolog.form == PrologForm::Inline, R::Prologue)?;
     let place = match &frame.prolog.record {
-        RecordAt::Known(place) => *place,
+        // The certificate reads an `EBP` frame; a record from entry `ESP` is not one.
+        RecordAt::Known(place) if place.base == RecordBase::Ebp => *place,
         RecordAt::Unknown { reason, .. } => return Err(R::RecordPlaceUnknown { reason: *reason }),
         _ => return Err(R::Prologue),
     };

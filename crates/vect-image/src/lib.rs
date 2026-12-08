@@ -161,7 +161,11 @@
 // переходника обработчика (`handler_target`, `X86CxxContext` читает импорты
 // один раз на образ); E.5 — разбор catch-фанклетов (протяжённость и выходы),
 // продолжения из того же обхода, импорт `_CxxThrowException` не возвращается.
-const _: () = assert!(rdex::facts::FACTS_VERSION == 46);
+// 47–48: E.6 — место записи кадра без указателя кадра (`RecordBase`: от
+// `EBP` или от `ESP` на входе); контекст — `CxxContext` (и x64-дверь
+// `x64_cxx_func_info_in`), `CatchHandler::funclet`, выход `PastEnd`,
+// `CatchFunclet::unreached`, разрыв `IndexOutOfRange`.
+const _: () = assert!(rdex::facts::FACTS_VERSION == 48);
 
 mod cancel;
 mod crt;

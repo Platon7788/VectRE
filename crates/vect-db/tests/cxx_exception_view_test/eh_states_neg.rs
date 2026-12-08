@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, Register};
-use rdex::facts::RecordGap;
+use rdex::facts::{RecordBase, RecordGap};
 use vect_db::queries::{Function, cfg};
 use vect_db::{EhRefusal, EhStates, RegistrationFault, Slot};
 use vect_image::Image;
@@ -434,4 +434,87 @@ fn eh_states_helpers_clobber_registers() {
             "{func}"
         );
     }
+}
+
+/// A hand-built frame without a frame pointer, as Engine.dll's
+/// (`mov eax, fs:[0]; push -1; push handler; push eax; mov fs:[0], esp`),
+/// over the body of `eh_multi_cleanup` (its handler, its `FuncInfo`): one
+/// call in state 0. `pre` and `post` wrap it (a saved register).
+fn fpo_frame(handler: u32, va: u64, may_throw: u64, pre: &[u8], post: &[u8]) -> (Vec<u8>, u64) {
+    let mut code = pre.to_vec();
+    code.extend_from_slice(&[0x64, 0xa1, 0, 0, 0, 0, 0x6a, 0xff, 0x68]);
+    code.extend_from_slice(&handler.to_le_bytes());
+    code.push(0x50);
+    code.extend_from_slice(&[0x64, 0x89, 0x25, 0, 0, 0, 0]);
+    // mov dword ptr [esp+8], 0; push 1; call eh_may_throw; add esp, 4
+    code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x08, 0, 0, 0, 0, 0x6a, 0x01, 0xe8]);
+    let call = va + code.len() as u64 - 1;
+    code.extend_from_slice(&rel32(call + 5, may_throw));
+    code.extend_from_slice(&[0x83, 0xc4, 0x04]);
+    // mov dword ptr [esp+8], -1; mov ecx, [esp]; mov fs:[0], ecx; add esp, 12
+    code.extend_from_slice(&[0xc7, 0x44, 0x24, 0x08, 0xff, 0xff, 0xff, 0xff, 0x8b, 0x0c, 0x24]);
+    code.extend_from_slice(&[0x64, 0x89, 0x0d, 0, 0, 0, 0, 0x83, 0xc4, 0x0c]);
+    code.extend_from_slice(post);
+    code.push(0xc3);
+    (code, call)
+}
+
+/// The end of the code that is the function at `va`'s own: its
+/// instructions, by its CFG, without a gap from the entry.
+fn own_extent(code: &[Instruction], va: u64) -> u64 {
+    let mut end = va;
+    for i in code.iter().skip_while(|i| i.ip() < va) {
+        if i.ip() != end {
+            break;
+        }
+        end = i.next_ip();
+    }
+    end
+}
+
+/// E.6: a record placed from `ESP` at entry. The proof places it where the
+/// fact says (entry `ESP` - 12, or - 16 under a saved register) and needs no
+/// `EBP`; a registration elsewhere is refused. The frame is written over an
+/// EH function of the fixture whose own code holds it, never past its end.
+#[test]
+fn eh_states_frame_without_frame_pointer() {
+    let Some((bytes, symbols)) = check(&O2, -1) else { return };
+    let (db, img) = vect_db::open(&bytes).expect("open fixture");
+    let image = img.parsed(&db);
+    let may_throw = entry(&symbols, "eh_may_throw");
+    // The longest frame below, the record copied twice over.
+    let longest = fpo_frame(0, 0, 0, &[], &[]).0.len() as u64 + 12;
+    let hosts = ["eh_multi_cleanup", "eh_guard", "eh_catch_select", "eh_loop", "eh_catch_returns"];
+    let (va, host) = hosts
+        .iter()
+        .map(|name| (entry(&symbols, name), code(&bytes, entry(&symbols, name))))
+        .find(|(va, host)| own_extent(host, *va) - va >= longest)
+        .unwrap_or_else(|| panic!("no host of {longest} bytes of its own among {hosts:?}"));
+    let room = own_extent(&host, va);
+    let handler = host
+        .iter()
+        .find(|i| i.mnemonic() == Mnemonic::Push && i.op0_kind() == OpKind::Immediate32)
+        .expect("push handler")
+        .immediate32();
+    let place = |code: &[u8]| {
+        let end = va + code.len() as u64;
+        assert!(end <= room, "{} bytes past the host's end {room:#x}", end - room);
+        patch(&bytes, image, va, end, code)
+    };
+    for (pre, post, record) in [(&[][..], &[][..], -12), (&[0x56][..], &[0x5e][..], -16)] {
+        let (code, call) = fpo_frame(handler, va, may_throw, pre, post);
+        let variant = place(&code);
+        let states = proof(&variant, va).unwrap_or_else(|e| panic!("record {record}: {e:?}"));
+        assert_eq!(states.record, record);
+        assert_eq!(states.place.base, RecordBase::EntryEsp);
+        assert_eq!(states.place.next_disp, record);
+        assert_eq!(states.calls, BTreeMap::from([(call, 0)]), "record {record}");
+    }
+    // The record pushed again below itself and that copy published: its
+    // words are right, its place is not the fact's.
+    let copy = [0xff, 0x74, 0x24, 0x08].repeat(3);
+    let (mut code, _) = fpo_frame(handler, va, may_throw, &[], &[]);
+    code.splice(14..14, copy);
+    let variant = place(&code);
+    assert_eq!(proof(&variant, va), Err(EhRefusal::LayoutMismatch { pc: va + 26 }));
 }

@@ -40,9 +40,10 @@
 //!   exactly at its entry value.
 //!
 //! **The record's place and the prologue's form** are rdex facts
-//! (`X86CxxFrame::prolog`, E.3, read with the image's measured CRT helpers):
-//! the record's words by displacement from `EBP`, and whether the function's
-//! own code or which helper builds it. A place that rdex did not measure is a
+//! (`X86CxxFrame::prolog`, E.3/E.6, read with the image's measured CRT
+//! helpers): the record's words by displacement from `EBP`, or from `ESP` at
+//! entry for a frame without a frame pointer, and whether the function's own
+//! code or which helper builds it. A place that rdex did not measure is a
 //! refusal ([`EhRefusal::RecordPlaceUnknown`]); the registration the proof
 //! finds must be of the fact's form, at the fact's place.
 //!
@@ -136,7 +137,8 @@ pub enum ThrowPoints {
 /// The proven EH state of an x86 C++ EH function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EhStates {
-    /// Where the record lies relative to `EBP` (the rdex fact).
+    /// Where the record lies relative to its base, `EBP` or `ESP` at entry
+    /// (the rdex fact).
     pub place: RecordPlace,
     /// The record's address relative to `ESP` at entry.
     pub record: i32,

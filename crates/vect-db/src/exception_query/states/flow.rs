@@ -25,7 +25,7 @@ pub(in crate::exception_query) fn prove(
     let handler_va = image.base() + u64::from(frame.handler_rva);
     let entry = cfg.entry().ok_or(EhRefusal::NeverRegistered)?;
     let place = match &frame.prolog.record {
-        RecordAt::Known(place) if *place == RecordPlace::starting_at(place.next_disp) => *place,
+        RecordAt::Known(p) if *p == RecordPlace::starting_at(p.base, p.next_disp) => *p,
         RecordAt::Known(_) => return Err(EhRefusal::LayoutMismatch { pc: cfg.block(entry).start }),
         RecordAt::Unknown { reason, .. } => {
             return Err(EhRefusal::RecordPlaceUnknown { reason: *reason });
