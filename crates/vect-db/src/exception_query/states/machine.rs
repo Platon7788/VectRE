@@ -89,13 +89,47 @@ impl Val {
     }
 }
 
+/// The EH state while registered: one value, or two paths that joined with
+/// different values (a lattice of height two: a merged state stays merged
+/// until a whole 4-byte store of the state word).
+///
+/// A merged state is sound only because the runtime reads the state word
+/// only when an exception passes through the frame, at a throw point: with
+/// synchronous EH (`/EHs`, the frame's `FuncInfo` flags) only a call, else
+/// any instruction that can fault (`step::may_raise`). So a merged state
+/// refuses at such an instruction, at any read of the state word and at any
+/// write of it but a whole 4-byte store ([`super::EhRefusal::StateConflict`]
+/// at that instruction), and nowhere else: restoring the head ends it, a
+/// return while registered is refused anyway, and it flows on through the
+/// fixpoint like any value (a jump into a loop that later calls refuses at
+/// that call).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum State {
+    Known(i32),
+    /// The first two states that met (kept for the refusal).
+    Merged {
+        a: i32,
+        b: i32,
+    },
+}
+
+impl State {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (a, b) if a == b => a,
+            (Self::Known(a), Self::Known(b)) => Self::Merged { a: a.min(b), b: a.max(b) },
+            (m @ Self::Merged { .. }, _) | (_, m @ Self::Merged { .. }) => m,
+        }
+    }
+}
+
 /// Where the record stands on a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
     /// Not registered yet.
     Pre,
     /// Registered, with the current state.
-    Registered(i32),
+    Registered(State),
     /// The head is restored.
     Unregistered,
 }
@@ -181,9 +215,7 @@ impl Machine {
     pub(super) fn join(&self, other: &Self, pc: u64) -> Proof<Self> {
         let phase = match (self.phase, other.phase) {
             (a, b) if a == b => a,
-            (Phase::Registered(a), Phase::Registered(b)) => {
-                return Err(EhRefusal::StateConflict { pc, a, b });
-            }
+            (Phase::Registered(a), Phase::Registered(b)) => Phase::Registered(a.join(b)),
             _ => return Err(EhRefusal::PhaseConflict { pc }),
         };
         let mut regs = self.regs;

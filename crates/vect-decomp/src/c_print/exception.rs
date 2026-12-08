@@ -5,7 +5,9 @@ use super::{Diagnostic, DiagnosticKind, Printer};
 pub(super) mod projection;
 mod proven;
 
-pub use proven::{CEhProven, CProvenCatch, CTarget, CThis, CUnwindAction, CUnwindStep};
+pub use proven::{
+    CArg, CCallThis, CEhProven, CProvenCatch, CTarget, CThis, CUnwindAction, CUnwindStep,
+};
 
 /// One memory operation of an independently proved x86 EH registration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

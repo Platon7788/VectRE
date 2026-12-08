@@ -35,7 +35,9 @@ use super::{EhRefusal, EhStates, frame_of, prove_states};
 pub(super) use notes::proven_note;
 
 pub use catches::{CatchPartial, CatchVerdict, ExitKind};
-pub use unwind::{OnUnwind, UnwindRefusal, UnwindStep, UnwindTarget, UnwindThis};
+pub use unwind::{
+    OnUnwind, UnwindArg, UnwindCallThis, UnwindRefusal, UnwindStep, UnwindTarget, UnwindThis,
+};
 
 /// The proven exception path of one x86 C++ EH function, with the typed
 /// reason for each part that is not proven.

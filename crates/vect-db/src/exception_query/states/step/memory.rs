@@ -8,7 +8,7 @@
 
 use iced_x86::{FlowControl, Instruction, Mnemonic, OpAccess, Register, UsedMemory};
 
-use super::super::machine::{ECX, ESP, Machine, Phase, Val, gpr};
+use super::super::machine::{ECX, ESP, Machine, Phase, State, Val, gpr};
 use super::super::{RECORD_SIZE, RecordDisjoint, Slot, in_record, slot};
 use super::{Ctx, Found, Proof, R};
 
@@ -183,7 +183,7 @@ pub(super) fn accesses(
                 match addr {
                     Addr::Exact(at) => {
                         if let Some(new) = record_word(ctx, m, rec, at, size, write, state, i)? {
-                            m.phase = Phase::Registered(new);
+                            m.phase = Phase::Registered(State::Known(new));
                             let mov = i.mnemonic() == Mnemonic::Mov;
                             found.trace.state_stores.insert(pc, (at, size, mov));
                         }
@@ -259,7 +259,7 @@ fn record_word(
     at: i32,
     size: i64,
     write: bool,
-    state: i32,
+    state: State,
     i: &Instruction,
 ) -> Proof<Option<i32>> {
     let pc = i.ip();
@@ -267,6 +267,21 @@ fn record_word(
         return Ok(None);
     }
     let rel = at - rec;
+    let state_at = in_record(&ctx.place, ctx.place.state_disp);
+    let state = match state {
+        State::Known(s) => s,
+        // Merged: only a whole `mov` of the word ends it; any other touch of
+        // the state word reads or keeps a state no path has alone.
+        State::Merged { a, b } => {
+            let touched = rel.saturating_add(i32::try_from(size).unwrap_or(i32::MAX)) > state_at
+                && rel < state_at + 4;
+            let whole_mov = write && rel == state_at && size == 4 && i.mnemonic() == Mnemonic::Mov;
+            if touched && !whole_mov {
+                return Err(R::StateConflict { pc, a, b });
+            }
+            0
+        }
+    };
     let word = slot(&ctx.place, rel.max(0)).unwrap_or(Slot::Next);
     let size = i32::try_from(size).unwrap_or(i32::MAX);
     let whole = |s: Slot| {
@@ -287,7 +302,6 @@ fn record_word(
     if string || !whole(Slot::State) {
         return Err(R::SlotWrite { pc, slot: word });
     }
-    let state_at = in_record(&ctx.place, ctx.place.state_disp);
     super::transfer::state_write(ctx, m, i, state, rel - state_at, size).map(Some)
 }
 

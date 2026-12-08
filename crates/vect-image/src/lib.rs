@@ -173,8 +173,9 @@
 // (модули папки дампа и их экспорты). 51: E.10 — виды фанклетов
 // раскрутки `TailCall`, `Delete`, `ConditionalTailCall`, `CallThenReturn`
 // (`FrameThis`, `FuncletTarget`: в образе или вне его); `TailToDtor*`
-// принимают один no-op.
-const _: () = assert!(rdex::facts::FACTS_VERSION == 51);
+// принимают один no-op. 52: E.11 — общий вид `Call` (аргументы
+// `FuncletArg`, `ecx` — `FuncletThis`, конец — `CallEnd`).
+const _: () = assert!(rdex::facts::FACTS_VERSION == 52);
 
 mod cancel;
 mod crt;

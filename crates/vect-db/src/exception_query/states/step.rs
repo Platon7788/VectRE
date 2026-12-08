@@ -18,7 +18,7 @@ use iced_x86::{
 
 use rdex::facts::{PrologForm, RecordBase};
 
-use super::machine::{EBP, ESP, Machine, Phase, Val, gpr};
+use super::machine::{EBP, ESP, Machine, Phase, State, Val, gpr};
 use super::{Ctx, EhRefusal, Found, Proof, RegistrationFault, RegistrationForm};
 
 type R = EhRefusal;
@@ -57,6 +57,12 @@ pub(super) fn step(
             _ => {}
         }
     }
+    if let Phase::Registered(State::Merged { a, b }) = m.phase
+        && may_raise(ctx, found.record, m, i, &used)
+    {
+        // A throw point with no one state (`State`).
+        return Err(R::StateConflict { pc, a, b });
+    }
     let fs = fs::classify(m, i, &used)?;
     let zero_idiom = matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Sub)
         && i.op_count() == 2
@@ -74,14 +80,105 @@ pub(super) fn step(
     }
     let accessed = memory::accesses(ctx, found, m, i, &used)?;
     let before = m.clone();
-    if matches!(i.flow_control(), iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall)
-    {
+    if matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
         call::call(ctx, found, m, i)?;
     } else {
         transfer::transfer(found, m, i, &reads, &writes, &accessed, zero_idiom)?;
     }
     fs::apply(ctx, found, m, &before, i, fs)?;
     after(found, &before, m, i)
+}
+
+/// Whether `i` may be a throw point, for a merged state ([`State`]).
+///
+/// A call always is. Under `/EHs` (the frame's `FuncInfo` says
+/// `FI_EHS_FLAG`) nothing else is: a C++ exception enters the frame only
+/// from a call. Otherwise (`/EHa`, or flags not known: the proof's
+/// [`super::ThrowPoints::EveryInstruction`]) a hardware exception can be
+/// caught too, so an instruction is no throw point only when it cannot
+/// fault: an integer operation without division on general registers, whose
+/// memory operands are all the `FS` head word, words from `ESP`'s push slot
+/// up (`ESP` a stack value), or exact words of the frame at or above that
+/// slot (above the record's start when `ESP` is not exact: every `ESP` since
+/// the record was pushed is below it). Such a word is the thread's stack,
+/// committed or grown by the system on first touch; a stack overflow is not
+/// modelled. `record` is the record's start.
+fn may_raise(
+    ctx: &Ctx<'_>,
+    record: Option<i32>,
+    m: &Machine,
+    i: &Instruction,
+    used: &[UsedMemory],
+) -> bool {
+    use Mnemonic as M;
+    if matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
+        return true;
+    }
+    let synchronous = ctx.frame.flags & rdex::pe_cxx_eh::FI_EHS_FLAG != 0;
+    if synchronous {
+        return false;
+    }
+    let integer = matches!(
+        i.mnemonic(),
+        M::Mov
+            | M::Movzx
+            | M::Movsx
+            | M::Lea
+            | M::Push
+            | M::Pop
+            | M::Add
+            | M::Adc
+            | M::Sub
+            | M::Sbb
+            | M::And
+            | M::Or
+            | M::Xor
+            | M::Cmp
+            | M::Test
+            | M::Inc
+            | M::Dec
+            | M::Neg
+            | M::Not
+            | M::Shl
+            | M::Shr
+            | M::Sar
+            | M::Rol
+            | M::Ror
+            | M::Xchg
+            | M::Nop
+            | M::Cdq
+            | M::Imul
+            | M::Mul
+            | M::Jmp
+    ) || (i.condition_code() != iced_x86::ConditionCode::None
+        && (0..i.op_count())
+            .all(|k| i.op_kind(k) != OpKind::Register || !i.op_register(k).is_st()));
+    // A segment, control or debug register operand can fault.
+    let gprs =
+        (0..i.op_count()).all(|k| i.op_kind(k) != OpKind::Register || i.op_register(k).is_gpr());
+    // The words a frame access may touch without a fault: from `ESP`'s push
+    // slot up when `ESP` is exact, else from the record up (above every
+    // `ESP` the function had since it pushed the record).
+    let floor = m.esp().map(|sp| sp - 4).or(record).unwrap_or(i32::MAX);
+    let exact = used.iter().all(|u| {
+        if u.segment() == iced_x86::Register::FS {
+            return u.base() == iced_x86::Register::None
+                && u.index() == iced_x86::Register::None
+                && u.displacement() == 0;
+        }
+        let scale = u.scale().max(1);
+        let disp = u.displacement() as u32 as i32;
+        // `ESP` is the thread's stack pointer whatever E2 knows of its
+        // offset: the words from its push slot up are the committed stack.
+        if u.base() == iced_x86::Register::ESP && u.index() == iced_x86::Register::None {
+            return disp >= -4 && m.get(ESP).stack();
+        }
+        matches!(
+            memory::resolve(m, u.base(), u.index(), scale, disp),
+            memory::Addr::Exact(at) if at >= floor
+        )
+    });
+    !(integer && gprs && exact && !memory::string_op(i))
 }
 
 /// Whether `i` is a repeated string operation (the CFG gives it a
@@ -270,7 +367,7 @@ fn registered(
     found.record = Some(rec);
     found.form = Some(form);
     found.registrations.insert(pc);
-    m.phase = Phase::Registered(-1);
+    m.phase = Phase::Registered(State::Known(-1));
     m.words.clear();
     // An address of the record still in a register is poison from now on.
     m.retag(|v| v.frame().filter(|&at| inside(rec, at)).map(|_| Val::RecordPtr));

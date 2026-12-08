@@ -344,7 +344,11 @@ impl Product for Decompile {
     /// touch the record (per pc) no longer keeps the bookkeeping visible.
     /// 145 — EH-FLOW E11: E2 follows a certified alloca probe of a known
     /// size (`ESP` exact, or the frame's floor for an aligning one).
-    const VERSION: u32 = 145;
+    /// 146 — EH-FLOW E12: paths that join with different EH states are a
+    /// merged state, refused only at a throw point or a touch of the state
+    /// word; an unwind funclet's call with its arguments (rdex E.11 `Call`)
+    /// is a proven step.
+    const VERSION: u32 = 146;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

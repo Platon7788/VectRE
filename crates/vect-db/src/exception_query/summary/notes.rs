@@ -2,9 +2,11 @@
 //! ([`CEhProven`]), printed as a table with no diagnostic.
 
 use rdex::facts::{CatchHandler, CaughtType, FuncletExit, NoReturnBasis, X86CxxFrame};
-use vect_decomp::c_print::{CEhProven, CProvenCatch, CTarget, CThis, CUnwindAction, CUnwindStep};
+use vect_decomp::c_print::{
+    CArg, CCallThis, CEhProven, CProvenCatch, CTarget, CThis, CUnwindAction, CUnwindStep,
+};
 
-use super::{EhSummary, OnUnwind, UnwindTarget, UnwindThis};
+use super::{EhSummary, OnUnwind, UnwindArg, UnwindCallThis, UnwindTarget, UnwindThis};
 
 /// The note of `summary` when every part of it is proven, else `None` (the
 /// C view keeps its observed note and `ExceptionFlow`). `frame` is the frame
@@ -114,9 +116,27 @@ fn action(on: &OnUnwind) -> CUnwindAction {
                 target: target(t),
             }
         }
+        OnUnwind::CallWith { this, args, target: t } => CUnwindAction::CallWith {
+            this: this.map(|t| match t {
+                UnwindCallThis::Frame(f) => CCallThis::Frame(this_of(f)),
+                UnwindCallThis::Imm(k) => CCallThis::Imm(k),
+            }),
+            args: args.iter().map(|&a| arg(a)).collect(),
+            target: target(t),
+        },
         OnUnwind::CallThenReturn { target: t } => {
             CUnwindAction::CallThenReturn { target: target(t) }
         }
+    }
+}
+
+fn arg(a: UnwindArg) -> CArg {
+    match a {
+        UnwindArg::Imm(k) => CArg::Imm(k),
+        UnwindArg::FrameWord { disp, .. } => CArg::FrameWord(disp),
+        UnwindArg::FrameAddress { disp, .. } => CArg::FrameAddress(disp),
+        UnwindArg::FrameWordPlus { disp, offset, .. } => CArg::FrameWordPlus { disp, offset },
+        UnwindArg::GlobalWord(va) => CArg::GlobalWord(va),
     }
 }
 

@@ -211,8 +211,8 @@ pub use diag_groups::{
 pub use exception_query::{
     BookkeepingGap, CatchPartial, CatchVerdict, CleanupRefusal, EhRefusal, EhStates, EhSummary,
     ExitKind, OnUnwind, RecordDisjoint, RecordPlace, RegistrationFault, RegistrationForm, Slot,
-    ThrowPoints, UnwindRefusal, UnwindStep, UnwindTarget, UnwindThis, catch_never_returns,
-    cleanup_certificate, eh_states, eh_summary,
+    ThrowPoints, UnwindArg, UnwindCallThis, UnwindRefusal, UnwindStep, UnwindTarget, UnwindThis,
+    catch_never_returns, cleanup_certificate, eh_states, eh_summary,
 };
 pub use facts_query::{discovery_facts, function_map, map_seeds};
 pub use find::{FindScan, MAX_FIND_HITS, Pattern, PatternError, find_bytes, find_bytes_scan};

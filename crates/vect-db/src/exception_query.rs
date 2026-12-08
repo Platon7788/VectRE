@@ -18,8 +18,8 @@ pub use states::{
     RegistrationForm, Slot, ThrowPoints,
 };
 pub use summary::{
-    CatchPartial, CatchVerdict, EhSummary, ExitKind, OnUnwind, UnwindRefusal, UnwindStep,
-    UnwindTarget, UnwindThis, eh_summary,
+    CatchPartial, CatchVerdict, EhSummary, ExitKind, OnUnwind, UnwindArg, UnwindCallThis,
+    UnwindRefusal, UnwindStep, UnwindTarget, UnwindThis, eh_summary,
 };
 
 const SHOW_TRY: usize = 8;

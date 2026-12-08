@@ -154,6 +154,12 @@ pub struct EhStates {
     /// funclets and continuations entered by the EH runtime are not here.
     /// Every call site is among them.
     pub state_at: BTreeMap<u64, i32>,
+    /// Registered instructions reached by paths that joined with different
+    /// states, before a whole store of the state word or the head's restore
+    /// (`machine::State::Merged`): no state is claimed for them, and none is
+    /// a throw point (a call, or under `/EHa` an instruction that can fault,
+    /// is refused there: `StateConflict`). Not in [`Self::state_at`].
+    pub merged: BTreeSet<u64>,
     /// The calls made while registered, with their state.
     pub calls: BTreeMap<u64, i32>,
     /// The instructions that register the record (`mov fs:[0], …` or the
@@ -253,8 +259,10 @@ pub enum EhRefusal {
     ChainValueUse { pc: u64 },
     /// A stack access whose address is not a known frame offset.
     UnresolvedStackAccess { pc: u64 },
-    /// Two paths join with different states (`pc` is the join's first
-    /// instruction).
+    /// Paths joined with different states `a` and `b`, and the merged state
+    /// reaches `pc`: a throw point (a call; under `/EHa` also an instruction
+    /// that can fault), or a touch of the state word other than a whole
+    /// 4-byte store.
     StateConflict { pc: u64, a: i32, b: i32 },
     /// A registered path joins one that is not.
     PhaseConflict { pc: u64 },

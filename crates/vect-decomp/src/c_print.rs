@@ -49,8 +49,8 @@ mod dispatch;
 mod environment;
 mod exception;
 pub use exception::{
-    CBookkeeping, CBookkeepingAccess, CCatch, CEhProven, CExceptionNotes, CProvenCatch, CResume,
-    CTarget, CThis, CTryBlock, CUnwindAction, CUnwindStep,
+    CArg, CBookkeeping, CBookkeepingAccess, CCallThis, CCatch, CEhProven, CExceptionNotes,
+    CProvenCatch, CResume, CTarget, CThis, CTryBlock, CUnwindAction, CUnwindStep,
 };
 mod expr;
 mod fp;

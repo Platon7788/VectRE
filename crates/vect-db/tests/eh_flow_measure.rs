@@ -32,6 +32,8 @@
 //!   bookkeeping and FS shown, the reason the C table gives (`bookkeeping
 //!   shown: …`, the pc masked) with up to three examples, and how many
 //!   proven functions lost their `NonStack` claims to the escape check;
+//! - EH-FLOW E12: per kind, functions whose state proof holds over a merged
+//!   join;
 //! - the unwind steps refused `StatesUnproven`, split by the function's E2
 //!   refusal, with up to three function examples each;
 //! - every function whose record place rdex left unknown, with what rdex
@@ -129,6 +131,8 @@ struct Kind {
     shown_why: BTreeMap<String, usize>,
     /// E4b: proven-whole functions where the escape check fired.
     escapes: usize,
+    /// E12: functions whose state proof holds over a merged join.
+    merged: usize,
     /// E3: `StatesUnproven` unwind steps by the function's E2 refusal.
     unproven_by: BTreeMap<&'static str, usize>,
 }
@@ -209,6 +213,7 @@ fn run() {
                     None => "NoFrame",
                 };
                 if let Some(s) = &summary {
+                    k.merged += usize::from(s.states.as_ref().is_ok_and(|e| !e.merged.is_empty()));
                     k.summary_proven += usize::from(s.proven());
                     if s.proven()
                         && let Ok(states) = &s.states
@@ -356,6 +361,7 @@ fn run() {
             println!("    E4b bookkeeping {named:<14} FS hidden {hidden:>7}, FS shown {shown:>7}");
         }
         println!("    E4b escape check fired (proven whole) {:>7}", k.escapes);
+        println!("    E12 state proof over a merged join    {:>7}", k.merged);
         let mut why: Vec<_> = k.shown_why.iter().collect();
         why.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         for (reason, n) in why {

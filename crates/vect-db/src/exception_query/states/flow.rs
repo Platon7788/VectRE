@@ -8,7 +8,7 @@ use rdex::facts::{RecordAt, X86CxxFrame};
 use vect_image::Image;
 use vect_ir::{BlockId, Cfg};
 
-use super::machine::{Machine, Phase};
+use super::machine::{Machine, Phase, State};
 use super::{
     Ctx, EhRefusal, EhStates, Env, Found, Proof, RecordDisjoint, RecordPlace, ThrowPoints,
     bookkeeping, step,
@@ -89,6 +89,7 @@ pub(in crate::exception_query) fn prove(
         bookkeeping: Ok(Vec::new()),
         disjoint: BTreeMap::new(),
         escapes: BTreeSet::new(),
+        merged: BTreeSet::new(),
     };
     // The lowest `ESP` known while registered.
     let mut low: Option<i32> = None;
@@ -97,10 +98,16 @@ pub(in crate::exception_query) fn prove(
         let Some(mut m) = ins[id.index()].clone() else { continue };
         for i in &code[id.index()] {
             if let Phase::Registered(state) = m.phase {
-                states.state_at.insert(i.ip(), state);
                 if let Some(sp) = m.esp() {
                     low = Some(low.map_or(sp, |l| l.min(sp)));
                 }
+                let State::Known(state) = state else {
+                    // No throw point runs here (`State`): the step refuses a call.
+                    states.merged.insert(i.ip());
+                    step::step(&ctx, &mut again, &mut info, &mut m, i)?;
+                    continue;
+                };
+                states.state_at.insert(i.ip(), state);
                 if is_call(i) {
                     states.calls.insert(i.ip(), state);
                     if (env.noreturn)(i.ip()) {

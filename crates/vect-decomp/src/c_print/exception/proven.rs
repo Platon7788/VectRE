@@ -73,6 +73,43 @@ pub enum CUnwindAction {
     ConditionalCall { flag_disp: i32, mask: u32, this: CThis, target: CTarget },
     /// One call, then back (rdex `CallThenReturn`).
     CallThenReturn { target: CTarget },
+    /// A call with its arguments in C order, and `ecx` (rdex `Call`).
+    CallWith { this: Option<CCallThis>, args: Vec<CArg>, target: CTarget },
+}
+
+/// What a funclet's call passes in `ecx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CCallThis {
+    Frame(CThis),
+    /// A constant; printed as a number, not claimed to be an address.
+    Imm(u32),
+}
+
+/// An argument a funclet pushes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CArg {
+    /// A constant; printed as a number, not claimed to be an address.
+    Imm(u32),
+    /// `[ebp+disp]`.
+    FrameWord(i32),
+    /// `&[ebp+disp]`.
+    FrameAddress(i32),
+    /// `[ebp+disp]+offset`.
+    FrameWordPlus { disp: i32, offset: i32 },
+    /// `[va]`.
+    GlobalWord(u64),
+}
+
+impl std::fmt::Display for CArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Imm(k) => write!(f, "{k:#x}"),
+            Self::FrameWord(disp) => f.write_str(&ebp(disp)),
+            Self::FrameAddress(disp) => write!(f, "&{}", ebp(disp)),
+            Self::FrameWordPlus { disp, offset } => CThis::Member { disp, offset }.fmt(f),
+            Self::GlobalWord(va) => write!(f, "[{va:#x}]"),
+        }
+    }
 }
 
 /// What a funclet passes in `ecx`.
@@ -188,6 +225,16 @@ fn action(action: &CUnwindAction) -> String {
             format!("if ({} & {mask:#x}) {{ clear it; call {target}({this}) }}", ebp(*flag_disp))
         }
         CUnwindAction::CallThenReturn { target } => format!("call {target}"),
+        CUnwindAction::CallWith { this, args, target } => {
+            let mut parts: Vec<String> = Vec::new();
+            match this {
+                Some(CCallThis::Frame(t)) => parts.push(format!("this={t}")),
+                Some(CCallThis::Imm(k)) => parts.push(format!("this={k:#x}")),
+                None => {}
+            }
+            parts.extend(args.iter().map(ToString::to_string));
+            format!("call {target}({})", parts.join(", "))
+        }
     }
 }
 
@@ -231,6 +278,29 @@ mod tests {
                 "if ([ebp-0x18] & 0x80) { clear it; call 0x1000(&[ebp-0x88]) }",
             ),
             (CUnwindAction::CallThenReturn { target: at(0x1000) }, "call 0x1000"),
+            (
+                CUnwindAction::CallWith {
+                    this: Some(CCallThis::Frame(CThis::At(-0x1c))),
+                    args: vec![CArg::Imm(0x10), CArg::FrameWord(8), CArg::FrameAddress(-0x1c)],
+                    target: at(0x2000_1000),
+                },
+                "call 0x20001000(this=&[ebp-0x1c], 0x10, [ebp+0x8], &[ebp-0x1c])",
+            ),
+            (
+                CUnwindAction::CallWith {
+                    this: Some(CCallThis::Imm(0x2115_18c0)),
+                    args: vec![
+                        CArg::FrameWordPlus { disp: -0x10, offset: 0x84 },
+                        CArg::GlobalWord(0x2115_18c4),
+                    ],
+                    target: at(0x1000),
+                },
+                "call 0x1000(this=0x211518c0, [ebp-0x10]+0x84, [0x211518c4])",
+            ),
+            (
+                CUnwindAction::CallWith { this: None, args: vec![], target: at(0x1000) },
+                "call 0x1000()",
+            ),
         ];
         for (a, want) in cases {
             assert_eq!(action(&a), want);

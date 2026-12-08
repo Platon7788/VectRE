@@ -35,7 +35,7 @@ fn summary(bytes: &[u8], va: u64) -> EhSummary {
 
 /// rdex's frame of the function at `va`, read in the image's context, and
 /// the image base.
-fn frame(bytes: &[u8], va: u64) -> (X86CxxFrame, u64) {
+pub(super) fn frame(bytes: &[u8], va: u64) -> (X86CxxFrame, u64) {
     let (db, img) = vect_db::open(bytes).expect("open EH-FLOW fixture");
     let image = img.parsed(&db);
     let pe = image.pe().expect("PE fixture");
@@ -152,15 +152,24 @@ fn check_cleanup(bytes: &[u8], symbols: &BTreeMap<String, u64>) {
     if let Some(&dtor) = symbols.get("??1Tracer@@QAE@XZ") {
         assert_eq!(dtors[0], dtor);
     }
-    // A destructor funclet broken: its `lea ecx, [ebp+d]` is gone. The step
-    // is refused as a body; the other states stay proven.
+    // A destructor funclet broken: its `lea ecx, [ebp+d]` becomes `mov ecx,
+    // eax`, an `ecx` from no constant and no frame. The step is refused as a
+    // body; the other states stay proven.
     let (rdex, base) = frame(bytes, va);
     let funclet = rdex.unwind_funclets[0].as_ref().expect("a funclet").action_rva;
     let funclet = base + u64::from(funclet);
-    let broken = summary(&replace(bytes, funclet, &[]), va);
+    let broken = summary(&replace(bytes, funclet, &[0x8b, 0xc8]), va);
     assert_eq!(broken.unwind[0].action, Err(UnwindRefusal::UnwindBody { funclet }));
     assert!(broken.unwind[1..].iter().all(|u| u.action.is_ok()), "{:#?}", broken.unwind);
     assert!(!broken.proven());
+    // The `lea` gone: a bare jump, `ecx` not set by the funclet. rdex E.11
+    // names it a call with no argument; nothing is said of `ecx`.
+    let bare = summary(&replace(bytes, funclet, &[]), va);
+    assert!(
+        matches!(&bare.unwind[0].action, Ok(OnUnwind::CallWith { this: None, args, .. }) if args.is_empty()),
+        "{:?}",
+        bare.unwind[0].action
+    );
     // The object moved onto the record's handler word (`[ebp-8]`): no
     // object's place.
     let lea = instruction_bytes(bytes, funclet);

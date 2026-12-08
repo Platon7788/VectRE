@@ -22,7 +22,8 @@
 //! delete`) is not claimed.
 
 use rdex::facts::{
-    FrameThis, FuncletTarget, RecordBase, UnwindAction, UnwindFuncletKind, X86CxxFrame,
+    CallEnd, FrameThis, FuncletArg, FuncletTarget, FuncletThis, RecordBase, UnwindAction,
+    UnwindFuncletKind, X86CxxFrame,
 };
 use vect_image::Image;
 
@@ -82,6 +83,37 @@ pub enum OnUnwind {
     },
     /// One call, then `ret` (rdex `CallThenReturn`).
     CallThenReturn { target: UnwindTarget },
+    /// A call with its arguments (C order: the first is the last pushed)
+    /// and `ecx`, the arguments popped by the funclet after it, or a jump
+    /// with none (rdex E.11 `Call`).
+    CallWith { this: Option<UnwindCallThis>, args: Vec<UnwindArg>, target: UnwindTarget },
+}
+
+/// What an unwind call passes in `ecx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UnwindCallThis {
+    /// From the frame.
+    Frame(UnwindThis),
+    /// A constant (not claimed to be an address).
+    Imm(u32),
+}
+
+/// An argument an unwind funclet pushes; frame words are `[ebp+disp]`, and
+/// `frame` the word relative to `ESP` at entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UnwindArg {
+    /// A constant (not claimed to be an address).
+    Imm(u32),
+    /// The word at `[ebp+disp]`.
+    FrameWord { disp: i32, frame: i32 },
+    /// The address `ebp+disp`.
+    FrameAddress { disp: i32, frame: i32 },
+    /// The word at `[ebp+disp]` plus `offset`.
+    FrameWordPlus { disp: i32, frame: i32, offset: i32 },
+    /// The word at this address.
+    GlobalWord(u64),
 }
 
 impl OnUnwind {
@@ -95,6 +127,7 @@ impl OnUnwind {
             Self::Delete { .. } => "Delete",
             Self::ConditionalCall { .. } => "ConditionalCall",
             Self::CallThenReturn { .. } => "CallThenReturn",
+            Self::CallWith { .. } => "CallWith",
         }
     }
 }
@@ -152,6 +185,9 @@ pub enum UnwindRefusal {
     DtorNotCode { dtor_rva: u32 },
     /// A call's or jump's target in the image is not in its code.
     TargetNotCode { target_rva: u32 },
+    /// The funclet pops another number of words after its call than it
+    /// pushed: whether the callee pops is not seen (rdex `CallEnd`).
+    PopMismatch { popped: u8, args: usize },
 }
 
 impl UnwindRefusal {
@@ -168,6 +204,7 @@ impl UnwindRefusal {
             Self::OutsideFrame { .. } => "OutsideFrame",
             Self::DtorNotCode { .. } => "DtorNotCode",
             Self::TargetNotCode { .. } => "TargetNotCode",
+            Self::PopMismatch { .. } => "PopMismatch",
         }
     }
 }
@@ -284,6 +321,29 @@ fn called(
         UnwindFuncletKind::CallThenReturn { target, .. } => {
             OnUnwind::CallThenReturn { target: callee(image, target)? }
         }
+        UnwindFuncletKind::Call { this, ref args, target, ends, .. } => {
+            match ends {
+                CallEnd::TailJump if args.is_empty() => {}
+                CallEnd::Return { popped, .. } if usize::from(popped) == args.len() => {}
+                CallEnd::Return { popped, .. } => {
+                    return Err(R::PopMismatch { popped, args: args.len() });
+                }
+                _ => return Err(R::UnwindBody { funclet }),
+            }
+            let target = callee(image, target)?;
+            let this = match this {
+                None => None,
+                Some(FuncletThis::Frame(t)) => {
+                    Some(UnwindCallThis::Frame(this_of(states()?, t, funclet)?))
+                }
+                Some(FuncletThis::Imm(k)) => Some(UnwindCallThis::Imm(k)),
+                Some(_) => return Err(R::UnwindBody { funclet }),
+            };
+            let at = |disp| place(states()?, disp);
+            let args =
+                args.iter().map(|&a| arg_of(a, &at, funclet)).collect::<Result<Vec<_>, _>>()?;
+            OnUnwind::CallWith { this, args, target }
+        }
         _ => return Err(R::UnwindBody { funclet }),
     })
 }
@@ -326,4 +386,22 @@ fn export_name(image: &Image, va: u64) -> Option<String> {
     let at = neighbours.export_at(va).or_else(|| neighbours.export_at(neighbours.stub_at(va)?));
     let (module, export) = at?;
     Some(format!("{}!{}", module.name, export.names.first()?))
+}
+
+/// One pushed argument, its frame word placed in the frame (`at`).
+fn arg_of(
+    arg: FuncletArg,
+    at: &dyn Fn(i32) -> Result<i32, UnwindRefusal>,
+    funclet: u64,
+) -> Result<UnwindArg, UnwindRefusal> {
+    Ok(match arg {
+        FuncletArg::Imm(k) => UnwindArg::Imm(k),
+        FuncletArg::FrameWord { disp, .. } => UnwindArg::FrameWord { disp, frame: at(disp)? },
+        FuncletArg::FrameAddress { disp, .. } => UnwindArg::FrameAddress { disp, frame: at(disp)? },
+        FuncletArg::FrameWordPlus { disp, offset, .. } => {
+            UnwindArg::FrameWordPlus { disp, frame: at(disp)?, offset }
+        }
+        FuncletArg::GlobalWord(va) => UnwindArg::GlobalWord(va),
+        _ => return Err(R::UnwindBody { funclet }),
+    })
 }
