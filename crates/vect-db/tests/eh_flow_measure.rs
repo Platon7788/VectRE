@@ -20,7 +20,15 @@
 //!   `Proven` or the refusal reason, per kind (`Cleanup`, `Try`), for
 //!   functions whose only diagnostic is `ExceptionFlow` and for the others,
 //!   with up to three examples (address and refusal) per reason. This is the E2 ceiling;
-//!   E2 itself changes no C, so `done` stays as it was.
+//!   E2 itself changes no C, so `done` stays as it was;
+//! - EH-FLOW E3: the summary (`vect_db::eh_summary`, which carries E2's
+//!   answer): functions proven whole, and per kind the unwind steps by
+//!   outcome (`Destroy`, `DestroyThrough`, `Nothing` or the refusal) and the
+//!   catch clauses by verdict (`NeverResumes` or why PARTIAL);
+//! - every function whose record place rdex left unknown, with what rdex
+//!   read of its frame through `x86_cxx_frame_in` (handler, `FuncInfo`,
+//!   handler target, prologue), the function map's evidence for its start,
+//!   our CFG's blocks and its first 32 bytes.
 //!
 //! Inputs, `vect_image::test_input::local_input` keys:
 //!
@@ -83,6 +91,12 @@ struct Kind {
     proof: BTreeMap<&'static str, [usize; 2]>,
     /// Cleanup certificate outcome -> [state proven, state refused].
     certificate: BTreeMap<&'static str, [usize; 2]>,
+    /// E3: functions whose summary is proven whole.
+    summary_proven: usize,
+    /// E3: unwind steps by outcome.
+    unwind: BTreeMap<&'static str, usize>,
+    /// E3: catch clauses by verdict.
+    catches: BTreeMap<&'static str, usize>,
 }
 
 const EXAMPLES: usize = 3;
@@ -108,6 +122,7 @@ fn run() {
     let mut kinds: BTreeMap<&'static str, Kind> = BTreeMap::new();
     let mut rows: BTreeMap<u64, Row> = BTreeMap::new();
     let mut examples: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+    let mut unplaced: Vec<u64> = Vec::new();
     for (i, &addr) in all.iter().enumerate() {
         {
             let f = Function::new(&db, addr);
@@ -146,12 +161,34 @@ fn run() {
                 k.done += usize::from(p.done);
                 k.one_block += usize::from(blocks == 1);
                 k.fs_hidden += usize::from(!text.contains("__vect_fs_base"));
-                let states = vect_db::eh_states(&db, img, f);
+                let summary = vect_db::eh_summary(&db, img, f);
+                let states = summary.as_ref().map(|s| s.states.clone());
                 let proof = match &states {
                     Some(Ok(_)) => "Proven",
                     Some(Err(r)) => r.reason(),
                     None => "NoFrame",
                 };
+                if let Some(s) = &summary {
+                    k.summary_proven += usize::from(s.proven());
+                    for step in &s.unwind {
+                        let outcome = match &step.action {
+                            Ok(vect_db::OnUnwind::Nothing) => "Nothing",
+                            Ok(vect_db::OnUnwind::Destroy { .. }) => "Destroy",
+                            Ok(vect_db::OnUnwind::DestroyThrough { .. }) => "DestroyThrough",
+                            Ok(_) => "OtherAction",
+                            Err(r) => r.reason(),
+                        };
+                        *k.unwind.entry(outcome).or_default() += 1;
+                    }
+                    for c in &s.catches {
+                        let verdict =
+                            c.verdict.as_ref().map_or_else(|p| p.reason(), |_| "NeverResumes");
+                        *k.catches.entry(verdict).or_default() += 1;
+                    }
+                }
+                if matches!(states, Some(Err(vect_db::EhRefusal::RecordPlaceUnknown { .. }))) {
+                    unplaced.push(addr);
+                }
                 let with_other = usize::from(
                     !p.diagnostics.iter().all(|d| d.kind == DiagnosticKind::ExceptionFlow),
                 );
@@ -218,6 +255,17 @@ fn run() {
     for (reason, seen) in &examples {
         println!("  e.g. {reason}: {}", seen.join("; "));
     }
+    println!("E3 summary: functions proven whole, unwind steps, catch clauses (per kind)");
+    for (name, k) in &kinds {
+        println!("  {name}: proven whole {}", k.summary_proven);
+        for (outcome, n) in &k.unwind {
+            println!("    unwind {outcome:<22} {n:>7}");
+        }
+        for (verdict, n) in &k.catches {
+            println!("    catch  {verdict:<22} {n:>7}");
+        }
+    }
+    dump_unplaced(&db, img, &unplaced);
 
     if let Some(out) = vect_image::test_input::local_input("VECTRE_EH_LIST") {
         let mut tsv = String::from("va\tdone\teh\tdiagnostics\n");
@@ -230,6 +278,52 @@ fn run() {
     if let Some(base) = vect_image::test_input::local_input("VECTRE_EH_BASE") {
         let text = std::fs::read_to_string(&base).unwrap_or_else(|e| panic!("{base}: {e}"));
         compare(&parse(&text), &rows);
+    }
+}
+
+/// What rdex read of each function whose record place it left unknown, for
+/// its maintainers: the door is `x86_cxx_frame_in` with the image's
+/// `CxxContext`, the one `vect_db` calls for every function with a CFG.
+fn dump_unplaced(db: &vect_db::Database, img: vect_db::ImageInput, unplaced: &[u64]) {
+    println!(
+        "RecordPlaceUnknown frames ({}): x86_cxx_frame_in(image, rva, CxxContext)",
+        unplaced.len()
+    );
+    let image = img.parsed(db);
+    let Some(pe) = image.pe() else { return };
+    let base = image.base();
+    let helpers = vect_db::crt_helpers(db, img);
+    let context = rdex::facts::CxxContext::new(pe, helpers.as_deref());
+    let map = vect_db::function_map(db, img);
+    for &va in unplaced {
+        let rva = u32::try_from(va - base).unwrap_or(u32::MAX);
+        println!("  {va:#x} (rva {rva:#x})");
+        match rdex::facts::x86_cxx_frame_in(pe, rva, &context) {
+            Ok(Some(frame)) => {
+                println!(
+                    "    handler_rva {:#x} func_info_rva {:#x} magic {:#x}",
+                    frame.handler_rva, frame.func_info_rva, frame.magic
+                );
+                println!("    handler_target.via {:?}", frame.handler_target.via);
+                println!("    prolog {:?}", frame.prolog);
+            }
+            other => println!("    frame {other:?}"),
+        }
+        let evidence = map.as_ref().and_then(|m| {
+            m.functions().iter().find(|f| f.start == rva).map(|f| format!("{:?}", f.evidence))
+        });
+        println!(
+            "    function map evidence {}",
+            evidence.as_deref().unwrap_or("none (not an rdex start)")
+        );
+        let g = cfg(db, img, Function::new(db, va));
+        let blocks: Vec<String> =
+            g.blocks().map(|(_, b)| format!("{:#x}..{:#x}", b.start, b.end)).collect();
+        println!("    cfg blocks {}", blocks.join(" "));
+        let bytes = image
+            .bytes_at(va, 32)
+            .map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" "));
+        println!("    bytes {}", bytes.as_deref().unwrap_or("unreadable"));
     }
 }
 

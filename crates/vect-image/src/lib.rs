@@ -164,8 +164,10 @@
 // 47–48: E.6 — место записи кадра без указателя кадра (`RecordBase`: от
 // `EBP` или от `ESP` на входе); контекст — `CxxContext` (и x64-дверь
 // `x64_cxx_func_info_in`), `CatchHandler::funclet`, выход `PastEnd`,
-// `CatchFunclet::unreached`, разрыв `IndexOutOfRange`.
-const _: () = assert!(rdex::facts::FACTS_VERSION == 48);
+// `CatchFunclet::unreached`, разрыв `IndexOutOfRange`. 49: тип, который
+// ловит catch (`CatchHandler::caught`: `CaughtType`), и
+// `adjectives_decoded()`; пока не читаются (их печатает E4).
+const _: () = assert!(rdex::facts::FACTS_VERSION == 49);
 
 mod cancel;
 mod crt;

@@ -24,7 +24,7 @@ const O2: [&str; 5] = ["/O2", "/GS-", "/Oy-", "/EHsc", "/MT"];
 const NOP: u8 = 0x90;
 
 /// A copy of `bytes` with `[start, end)` replaced by `new` and NOPs.
-fn patch(bytes: &[u8], image: &Image, start: u64, end: u64, new: &[u8]) -> Vec<u8> {
+pub(super) fn patch(bytes: &[u8], image: &Image, start: u64, end: u64, new: &[u8]) -> Vec<u8> {
     let range = file_range(bytes, image, start, usize::try_from(end - start).unwrap());
     assert!(new.len() <= range.len(), "{} bytes into {start:#x}..{end:#x}", new.len());
     let mut variant = bytes.to_vec();
@@ -34,7 +34,7 @@ fn patch(bytes: &[u8], image: &Image, start: u64, end: u64, new: &[u8]) -> Vec<u
 }
 
 /// The instructions of the function at `va`, by address.
-fn code(bytes: &[u8], va: u64) -> Vec<Instruction> {
+pub(super) fn code(bytes: &[u8], va: u64) -> Vec<Instruction> {
     let (db, img) = vect_db::open(bytes).expect("open fixture");
     let image = img.parsed(&db);
     let g = cfg(&db, img, Function::new(&db, va));
@@ -509,6 +509,14 @@ fn eh_states_frame_without_frame_pointer() {
         assert_eq!(states.place.base, RecordBase::EntryEsp);
         assert_eq!(states.place.next_disp, record);
         assert_eq!(states.calls, BTreeMap::from([(call, 0)]), "record {record}");
+        // E3: the host's funclets address its objects from `EBP`, which a
+        // frame without a frame pointer does not have.
+        let (db, img) = vect_db::open(&variant).expect("open variant");
+        let summary = vect_db::eh_summary(&db, img, Function::new(&db, va)).expect("a frame");
+        assert!(!summary.unwind.is_empty());
+        for step in &summary.unwind {
+            assert_eq!(step.action, Err(vect_db::UnwindRefusal::NoFramePointer), "{step:?}");
+        }
     }
     // The record pushed again below itself and that copy published: its
     // words are right, its place is not the fact's.

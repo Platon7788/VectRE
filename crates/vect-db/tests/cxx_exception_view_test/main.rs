@@ -3,6 +3,7 @@
 mod eh_flow;
 mod eh_states;
 mod eh_states_neg;
+mod eh_summary;
 mod normal_run;
 #[path = "../oracle3/mod.rs"]
 mod oracle3;

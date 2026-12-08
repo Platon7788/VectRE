@@ -209,8 +209,9 @@ pub use diag_groups::{
     image_diagnostic_groups,
 };
 pub use exception_query::{
-    CleanupRefusal, EhRefusal, EhStates, RecordPlace, RegistrationFault, RegistrationForm, Slot,
-    ThrowPoints, catch_never_returns, cleanup_certificate, eh_states,
+    CatchPartial, CatchVerdict, CleanupRefusal, EhRefusal, EhStates, EhSummary, ExitKind, OnUnwind,
+    RecordPlace, RegistrationFault, RegistrationForm, Slot, ThrowPoints, UnwindRefusal, UnwindStep,
+    catch_never_returns, cleanup_certificate, eh_states, eh_summary,
 };
 pub use facts_query::{discovery_facts, function_map, map_seeds};
 pub use find::{FindScan, MAX_FIND_HITS, Pattern, PatternError, find_bytes, find_bytes_scan};

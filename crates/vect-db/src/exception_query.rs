@@ -10,10 +10,15 @@ use crate::{Db, ImageInput};
 
 mod inline_cleanup;
 mod states;
+mod summary;
 
 pub use inline_cleanup::CleanupRefusal;
 pub use states::{
     EhRefusal, EhStates, RecordPlace, RegistrationFault, RegistrationForm, Slot, ThrowPoints,
+};
+pub use summary::{
+    CatchPartial, CatchVerdict, EhSummary, ExitKind, OnUnwind, UnwindRefusal, UnwindStep,
+    eh_summary,
 };
 
 const SHOW_TRY: usize = 8;
@@ -66,9 +71,17 @@ pub fn eh_states(
         Ok(frame) => frame,
         Err(()) => return Some(Err(EhRefusal::Unreadable)),
     };
-    if let Err(refusal) = cxx_handler(&frame) {
-        return Some(Err(refusal));
-    }
+    Some(prove_states(db, img, f, &frame))
+}
+
+/// [`eh_states`] of `f`, whose frame rdex read as `frame`.
+fn prove_states(
+    db: &dyn Db,
+    img: ImageInput,
+    f: Function<'_>,
+    frame: &X86CxxFrame,
+) -> Result<EhStates, EhRefusal> {
+    cxx_handler(frame)?;
     let image = img.parsed(db);
     let g = cfg(db, img, f);
     let base = image.base();
@@ -90,12 +103,12 @@ pub fn eh_states(
         noreturn: &noreturn,
         clobbers: &clobbers,
     };
-    let first = states::prove(image, g, &frame, &env);
+    let first = states::prove(image, g, frame, &env);
     if !matches!(
         first,
         Err(EhRefusal::UnresolvedStackAccess { .. } | EhRefusal::StackMismatch { .. })
     ) {
-        return Some(first);
+        return first;
     }
     // Only stack offsets after a call need the callees' purges: Low of `f`
     // is built for that alone (transient, MEM-1a). A purge known only from
@@ -104,7 +117,7 @@ pub fn eh_states(
     let sites = crate::queries::purge_sites(db, img, &low);
     let purge = |pc: u64| sites.by_body.get(&pc).or_else(|| sites.by_name.get(&pc)).copied();
     let env = states::Env { purge: &purge, ..env };
-    Some(states::prove(image, g, &frame, &env))
+    states::prove(image, g, frame, &env)
 }
 
 /// The non-volatile registers (`EBX`, `EBP`, `ESI`, `EDI`; bit = encoding

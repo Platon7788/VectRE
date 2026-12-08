@@ -82,13 +82,19 @@ pub(in crate::exception_query) fn prove(
         registrations: BTreeSet::new(),
         unregistrations: BTreeSet::new(),
         noreturn_exits: BTreeSet::new(),
+        stack_low: None,
     };
+    // The lowest `ESP` known while registered.
+    let mut low: Option<i32> = None;
     let mut again = Found { record: Some(record), form: Some(form), ..Found::default() };
     for (id, _) in cfg.blocks() {
         let Some(mut m) = ins[id.index()].clone() else { continue };
         for i in &code[id.index()] {
             if let Phase::Registered(state) = m.phase {
                 states.state_at.insert(i.ip(), state);
+                if let Some(sp) = m.esp() {
+                    low = Some(low.map_or(sp, |l| l.min(sp)));
+                }
                 if is_call(i) {
                     states.calls.insert(i.ip(), state);
                     if (env.noreturn)(i.ip()) {
@@ -99,6 +105,7 @@ pub(in crate::exception_query) fn prove(
             step::step(&ctx, &mut again, &mut info, &mut m, i)?;
         }
     }
+    states.stack_low = low;
     states.registrations = again.registrations;
     states.unregistrations = again.unregistrations;
     Ok(states)

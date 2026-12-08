@@ -162,6 +162,11 @@ pub struct EhStates {
     /// Calls the noreturn model proves noreturn that end a path while
     /// registered.
     pub noreturn_exits: BTreeSet<u64>,
+    /// The lowest `ESP` (relative to `ESP` at entry) known before an
+    /// instruction executed while registered: the stack down to it is
+    /// allocated while the record can be used (an /O2 prologue allocates its
+    /// locals after it registers). `None` when `ESP` is known at none.
+    pub stack_low: Option<i32>,
 }
 
 /// What a registration lacked.
