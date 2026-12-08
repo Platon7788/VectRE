@@ -315,8 +315,10 @@ pub(super) struct Env<'a> {
     pub helper: &'a dyn Fn(u64) -> Option<FrameEffect>,
     /// The bytes a call's callee takes off the stack, when known.
     pub purge: &'a dyn Fn(u64) -> Option<u32>,
-    /// Whether a call target shifts `ESP` by `EAX` (an alloca probe).
-    pub probe: &'a dyn Fn(u64) -> bool,
+    /// How a call target shifts `ESP`, if it is an alloca probe rdex
+    /// certified (`CrtHelperKind::AllocaProbe`: down by exactly the
+    /// register; `AllocaProbeAligned`: then down to the alignment).
+    pub probe: &'a dyn Fn(u64) -> Option<vect_analysis::SpShift>,
     /// Whether the call at this address is proven noreturn.
     pub noreturn: &'a dyn Fn(u64) -> bool,
     /// The non-volatile registers (bit = encoding number) a callee may

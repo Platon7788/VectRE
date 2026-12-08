@@ -342,7 +342,9 @@ impl Product for Decompile {
     /// the table prints how each never-resuming clause ends.
     /// 144 — EH-FLOW E4b: an access through a pointer E2 found unable to
     /// touch the record (per pc) no longer keeps the bookkeeping visible.
-    const VERSION: u32 = 144;
+    /// 145 — EH-FLOW E11: E2 follows a certified alloca probe of a known
+    /// size (`ESP` exact, or the frame's floor for an aligning one).
+    const VERSION: u32 = 145;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

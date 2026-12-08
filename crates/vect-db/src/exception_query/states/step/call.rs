@@ -55,10 +55,19 @@ pub(super) fn call(
         }
         _ => {}
     }
-    if target.is_some_and(|t| (ctx.env.probe)(t)) {
-        // `_chkstk`, `_alloca_probe_16`: ESP moves by EAX (aligned); the
-        // scratch registers are not kept.
-        m.set(ESP, Val::StackAny);
+    if let Some(shift) = target.and_then(|t| (ctx.env.probe)(t)) {
+        // `_chkstk`, `_alloca_probe_16`: ESP moves by the register rdex
+        // names (and aligns); the scratch registers are not kept.
+        let size = match m.get(usize::from(shift.register & 7)) {
+            Val::Const(k) => Some(k),
+            _ => None,
+        };
+        let (esp, floor) = probe_effect(m.get(ESP), size, shift.align.is_some());
+        if let (Phase::Registered(_), Some(floor)) = (m.phase, floor) {
+            let low = found.trace.probe_floor.map_or(floor, |l| l.min(floor));
+            found.trace.probe_floor = Some(low);
+        }
+        m.set(ESP, esp);
         clobber(m, 0b111);
         return Ok(());
     }
@@ -71,6 +80,25 @@ pub(super) fn call(
     }
     clobber(m, 0b111 | u16::from((ctx.env.clobbers)(target)));
     Ok(())
+}
+
+/// `ESP` after a certified alloca probe of `size` bytes from `esp`, and the
+/// address the frame reaches down to at least. rdex's contract: the plain
+/// probe moves `ESP` down by exactly the size; the aligning one, then down to
+/// its alignment, so `ESP` is not known but lies at or below `esp - size`,
+/// and the bytes from there up are the frame's. A size not known (the
+/// register not a constant at the call) or an `ESP` not known: some stack
+/// address, no floor.
+pub(super) fn probe_effect(esp: Val, size: Option<u32>, aligned: bool) -> (Val, Option<i32>) {
+    let new = esp
+        .frame()
+        .zip(size.and_then(|k| i32::try_from(k).ok()))
+        .and_then(|(e, k)| e.checked_sub(k));
+    match new {
+        Some(at) if !aligned => (Val::Frame(at), Some(at)),
+        Some(at) => (Val::StackAny, Some(at)),
+        None => (Val::StackAny, None),
+    }
 }
 
 /// Forget the registers of `set` (bit = encoding number), not `ESP`.
@@ -121,4 +149,36 @@ fn enter(
     m.set(EBP, Val::Frame(ebp));
     m.set(ESP, esp);
     registered(ctx, found, m, pc, ebp + e.record, RegistrationForm::Helper { helper })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Val, probe_effect};
+
+    #[test]
+    fn a_probe_moves_esp_by_a_known_size_only() {
+        // `mov eax, 0x1268; call _chkstk` with ESP 0x10 below entry.
+        assert_eq!(
+            probe_effect(Val::Frame(-0x10), Some(0x1268), false),
+            (Val::Frame(-0x1278), Some(-0x1278))
+        );
+        // The aligning probe: ESP at or below; the floor is the size's.
+        assert_eq!(
+            probe_effect(Val::Frame(-0x10), Some(0x1268), true),
+            (Val::StackAny, Some(-0x1278))
+        );
+        // EAX not a constant at the call (overwritten after the load, or an
+        // alloca's size): today's behaviour.
+        assert_eq!(probe_effect(Val::Frame(-0x10), None, false), (Val::StackAny, None));
+        // ESP not known, or a size past `i32`.
+        assert_eq!(probe_effect(Val::StackAny, Some(0x1000), false), (Val::StackAny, None));
+        assert_eq!(
+            probe_effect(Val::Frame(-0x10), Some(0x8000_0000), false),
+            (Val::StackAny, None)
+        );
+        assert_eq!(
+            probe_effect(Val::Frame(i32::MIN + 4), Some(0x10), false),
+            (Val::StackAny, None)
+        );
+    }
 }

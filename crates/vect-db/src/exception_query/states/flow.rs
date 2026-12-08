@@ -111,6 +111,10 @@ pub(in crate::exception_query) fn prove(
             step::step(&ctx, &mut again, &mut info, &mut m, i)?;
         }
     }
+    // An aligning probe's frame is the function's too, `ESP` unknown after it.
+    if let Some(floor) = again.trace.probe_floor {
+        low = Some(low.map_or(floor, |l| l.min(floor)));
+    }
     states.stack_low = low;
     states.bookkeeping = bookkeeping::of(
         &again.trace,

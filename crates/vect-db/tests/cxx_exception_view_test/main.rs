@@ -4,6 +4,7 @@
 mod cxx_fixture;
 mod eh_bookkeeping;
 mod eh_flow;
+mod eh_probe;
 mod eh_states;
 mod eh_states_neg;
 mod eh_summary;

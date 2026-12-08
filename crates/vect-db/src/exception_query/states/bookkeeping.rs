@@ -54,6 +54,10 @@ pub(in crate::exception_query) struct Trace {
     /// tracked registers (`step::escapes`): with one, no access is
     /// [`RecordDisjoint::NonStack`].
     pub escapes: BTreeSet<u64>,
+    /// The lowest address an aligning alloca probe reached while
+    /// registered, from `ESP` at entry (`step::call::probe_effect`): the
+    /// frame's extent where `ESP` itself is not known after it.
+    pub probe_floor: Option<i32>,
 }
 
 /// Why no memory access of an instruction can touch the registration record

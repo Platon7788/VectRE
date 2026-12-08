@@ -92,7 +92,7 @@ fn prove_states(
         let rva = u32::try_from(va.checked_sub(base)?).ok()?;
         all.as_ref()?.frames.iter().find(|h| h.rva == rva).map(|h| h.effect.clone())
     };
-    let probe = |va: u64| crate::crt_query::is_sp_shift_target(db, img, va);
+    let probe = |va: u64| crate::crt_query::call_sp_effects(db, img).direct.get(&va).copied();
     let stops = crate::queries::noreturn_calls(db, img, f);
     let noreturn = |pc: u64| stops.binary_search(&pc).is_ok();
     let clobbers = |target: Option<u64>| callee_clobbers(db, img, target);

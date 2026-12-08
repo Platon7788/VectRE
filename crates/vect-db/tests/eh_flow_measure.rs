@@ -32,6 +32,8 @@
 //!   bookkeeping and FS shown, the reason the C table gives (`bookkeeping
 //!   shown: …`, the pc masked) with up to three examples, and how many
 //!   proven functions lost their `NonStack` claims to the escape check;
+//! - the unwind steps refused `StatesUnproven`, split by the function's E2
+//!   refusal, with up to three function examples each;
 //! - every function whose record place rdex left unknown, with what rdex
 //!   read of its frame through `x86_cxx_frame_in` (handler, `FuncInfo`,
 //!   handler target, prologue), the function map's evidence for its start,
@@ -127,6 +129,8 @@ struct Kind {
     shown_why: BTreeMap<String, usize>,
     /// E4b: proven-whole functions where the escape check fired.
     escapes: usize,
+    /// E3: `StatesUnproven` unwind steps by the function's E2 refusal.
+    unproven_by: BTreeMap<&'static str, usize>,
 }
 
 const EXAMPLES: usize = 3;
@@ -155,6 +159,7 @@ fn run() {
     let mut unplaced: Vec<u64> = Vec::new();
     let mut bodies: BTreeSet<u64> = BTreeSet::new();
     let mut why_examples: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut unproven_examples: BTreeMap<(&str, &'static str), Vec<u64>> = BTreeMap::new();
     let mut into_clause: Vec<u64> = Vec::new();
     for (i, &addr) in all.iter().enumerate() {
         {
@@ -228,6 +233,13 @@ fn run() {
                             Err(r) => r.reason(),
                         };
                         *k.unwind.entry(outcome).or_default() += 1;
+                        if matches!(step.action, Err(vect_db::UnwindRefusal::StatesUnproven)) {
+                            *k.unproven_by.entry(proof).or_default() += 1;
+                            let seen = unproven_examples.entry((kind, proof)).or_default();
+                            if seen.len() < EXAMPLES && !seen.contains(&addr) {
+                                seen.push(addr);
+                            }
+                        }
                         if let Err(vect_db::UnwindRefusal::UnwindBody { funclet }) = step.action {
                             bodies.insert(funclet);
                         }
@@ -333,6 +345,12 @@ fn run() {
         }
         for (verdict, n) in &k.catches {
             println!("    catch  {verdict:<22} {n:>7}");
+        }
+        for (refusal, n) in &k.unproven_by {
+            let seen = unproven_examples.get(&(*name, *refusal)).map_or_else(String::new, |v| {
+                v.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(", ")
+            });
+            println!("    StatesUnproven by {refusal:<22} {n:>7}  e.g. {seen}");
         }
         for (named, [hidden, shown]) in &k.bookkeeping {
             println!("    E4b bookkeeping {named:<14} FS hidden {hidden:>7}, FS shown {shown:>7}");
