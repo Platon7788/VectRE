@@ -10,7 +10,8 @@ use vect_ir::{BlockId, Cfg};
 
 use super::machine::{Machine, Phase};
 use super::{
-    Ctx, EhRefusal, EhStates, Env, Found, Proof, RecordPlace, ThrowPoints, bookkeeping, step,
+    Ctx, EhRefusal, EhStates, Env, Found, Proof, RecordDisjoint, RecordPlace, ThrowPoints,
+    bookkeeping, step,
 };
 
 /// Instructions one proof decodes at most.
@@ -86,6 +87,8 @@ pub(in crate::exception_query) fn prove(
         noreturn_exits: BTreeSet::new(),
         stack_low: None,
         bookkeeping: Ok(Vec::new()),
+        disjoint: BTreeMap::new(),
+        escapes: BTreeSet::new(),
     };
     // The lowest `ESP` known while registered.
     let mut low: Option<i32> = None;
@@ -117,6 +120,13 @@ pub(in crate::exception_query) fn prove(
         &again.registrations,
         &again.unregistrations,
     );
+    states.disjoint = std::mem::take(&mut again.trace.disjoint);
+    if !again.trace.escapes.is_empty() {
+        // A record address the dataflow lost: "no stack address" no longer
+        // means "not the record".
+        states.disjoint.retain(|_, d| *d == RecordDisjoint::Exact);
+    }
+    states.escapes = std::mem::take(&mut again.trace.escapes);
     states.registrations = again.registrations;
     states.unregistrations = again.unregistrations;
     Ok(states)

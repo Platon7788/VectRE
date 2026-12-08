@@ -12,7 +12,9 @@ mod fs;
 mod memory;
 mod transfer;
 
-use iced_x86::{Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, UsedMemory};
+use iced_x86::{
+    FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, UsedMemory,
+};
 
 use rdex::facts::{PrologForm, RecordBase};
 
@@ -64,6 +66,12 @@ pub(super) fn step(
     if !zero_idiom {
         uses(found, m, i, &reads, fs.restore_source())?;
     }
+    let odd_write = facts.used_registers().iter().any(|u| {
+        gpr(u.register()).is_none() && !matches!(u.access(), OpAccess::Read | OpAccess::CondRead)
+    });
+    if !zero_idiom && escapes(found, m, i, &reads, &used, odd_write) {
+        found.trace.escapes.insert(pc);
+    }
     let accessed = memory::accesses(ctx, found, m, i, &used)?;
     let before = m.clone();
     if matches!(i.flow_control(), iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall)
@@ -106,6 +114,51 @@ fn esp_as_value(i: &Instruction) -> bool {
         i.op_kind(k) == OpKind::Register
             && i.op_register(k) == iced_x86::Register::ESP
             && !rmw_dst(k)
+    })
+}
+
+/// Whether a value that may be an address in the record leaves the
+/// registers at `i`, where the proof stops following it: written to memory
+/// (other than the publish's `FS` word), to a register it does not track
+/// (`movd xmm0, eax`), or held in an argument register at a call. Reloaded,
+/// or returned by the callee, it would
+/// be `Unknown` — "no stack address" — so [`RecordDisjoint::NonStack`]
+/// holds only for a function where this never happens (E4b). A value may be
+/// an address in the record when it is one exactly, an index on one, some
+/// stack address, or the registration's own pointer.
+///
+/// [`RecordDisjoint::NonStack`]: super::RecordDisjoint::NonStack
+fn escapes(
+    found: &Found,
+    m: &Machine,
+    i: &Instruction,
+    reads: &[usize],
+    used: &[UsedMemory],
+    odd_write: bool,
+) -> bool {
+    let Some(rec) = found.record else { return true };
+    let may = |v: Val| match v {
+        Val::Frame(at) | Val::FrameIndexed(at) => inside(rec, at),
+        Val::StackAny | Val::RecordPtr => true,
+        _ => false,
+    };
+    let call = matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall);
+    if call {
+        // The registers a callee may take arguments in (thiscall, fastcall,
+        // an LTCG convention in `EAX`); it clobbers them, so it is their only
+        // reader. The non-volatile ones it must preserve: reading them as
+        // arguments is outside the conventions the whole proof assumes
+        // (as is writing through a record pointer it was not passed).
+        return [0, 1, 2].into_iter().any(|n| may(m.get(n)));
+    }
+    let fs = used.iter().any(|u| u.segment() == iced_x86::Register::FS);
+    let stores = used.iter().any(|u| !matches!(u.access(), OpAccess::Read | OpAccess::CondRead));
+    if !(odd_write || (stores && !fs)) {
+        return false;
+    }
+    reads.iter().any(|&n| {
+        let value = if n == ESP { esp_as_value(i) } else { !address_reg(i, n) };
+        value && may(m.get(n))
     })
 }
 

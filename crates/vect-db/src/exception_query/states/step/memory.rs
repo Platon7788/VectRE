@@ -6,10 +6,10 @@
 //! (`stos`/`movs`/`lods`/`scas`/`cmps`) on the stack cover `count × element`
 //! bytes from their pointer (DF = 0): a `rep` form needs a constant `ECX`.
 
-use iced_x86::{Instruction, Mnemonic, OpAccess, Register, UsedMemory};
+use iced_x86::{FlowControl, Instruction, Mnemonic, OpAccess, Register, UsedMemory};
 
 use super::super::machine::{ECX, ESP, Machine, Phase, Val, gpr};
-use super::super::{RECORD_SIZE, Slot, in_record, slot};
+use super::super::{RECORD_SIZE, RecordDisjoint, Slot, in_record, slot};
 use super::{Ctx, Found, Proof, R};
 
 /// Where a memory operand points.
@@ -126,11 +126,21 @@ pub(super) fn accesses(
     let pc = i.ip();
     let mut out = Accessed::default();
     let string = string_op(i);
+    // E4b: whether no access of `i` can touch the record (`None` once one
+    // may). A call or a string operation is never claimed: the printer may
+    // attribute a callee's effect or a repetition to the instruction.
+    let call = matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall);
+    let mut fact = (!string && !call && !used.iter().any(|u| u.segment() == Register::FS))
+        .then_some(RecordDisjoint::Exact);
     for u in used.iter().filter(|u| u.segment() != Register::FS) {
         let scale = u.scale().max(1);
         let addr = resolve(m, u.base(), u.index(), scale, u.displacement() as u32 as i32);
         let write = !matches!(u.access(), OpAccess::Read | OpAccess::CondRead);
         let mut size = i64::try_from(u.memory_size().size()).unwrap_or(i64::MAX).max(1);
+        // An access of unknown width (iced size 0) is not claimed.
+        let known = (u.memory_size().size() > 0).then_some(size);
+        let here = known.and_then(|size| disjoint(addr, size, found.record));
+        fact = fact.zip(here).map(|(a, b)| a.max(b));
         if string && addr != Addr::Foreign && m.phase != Phase::Unregistered {
             let element = element(i);
             let count = if rep(i) {
@@ -200,7 +210,28 @@ pub(super) fn accesses(
             Phase::Unregistered => {}
         }
     }
+    if let Some(fact) = fact.filter(|_| !used.is_empty()) {
+        found.trace.disjoint.insert(pc, fact);
+    }
     Ok(out)
+}
+
+/// E4b: whether an access of `size` bytes at `addr` cannot touch the record
+/// at `rec` (from `ESP` at entry), and on what ground ([`RecordDisjoint`]):
+/// an exact frame offset whose bytes miss it, or an address whose registers
+/// hold no stack address ([`Addr::Foreign`]). An index on a stack address,
+/// some stack address, the record's own address: `None`.
+pub(super) fn disjoint(addr: Addr, size: i64, rec: Option<i32>) -> Option<RecordDisjoint> {
+    match addr {
+        Addr::Exact(at) => {
+            let lo = i64::from(rec?);
+            let hi = lo + i64::from(RECORD_SIZE);
+            let at = i64::from(at);
+            (at.saturating_add(size) <= lo || at >= hi).then_some(RecordDisjoint::Exact)
+        }
+        Addr::Foreign => Some(RecordDisjoint::NonStack),
+        _ => None,
+    }
 }
 
 fn touches(rec: i32, at: i32, size: i64) -> bool {
@@ -258,4 +289,28 @@ fn record_word(
     }
     let state_at = in_record(&ctx.place, ctx.place.state_disp);
     super::transfer::state_write(ctx, m, i, state, rel - state_at, size).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Addr, RecordDisjoint, disjoint};
+
+    /// The record at -16 from `ESP` at entry: its bytes are -16..-4.
+    const REC: Option<i32> = Some(-16);
+
+    #[test]
+    fn only_a_missed_exact_offset_or_a_non_stack_pointer_is_disjoint() {
+        assert_eq!(disjoint(Addr::Exact(-20), 4, REC), Some(RecordDisjoint::Exact));
+        assert_eq!(disjoint(Addr::Exact(-4), 4, REC), Some(RecordDisjoint::Exact));
+        assert_eq!(disjoint(Addr::Exact(-17), 2, REC), None, "straddles the record's start");
+        assert_eq!(disjoint(Addr::Exact(-8), 1, REC), None, "the state word");
+        assert_eq!(disjoint(Addr::Exact(-20), 4, None), None, "no record known");
+        assert_eq!(disjoint(Addr::Foreign, 4, REC), Some(RecordDisjoint::NonStack));
+        // A stack address with an unknown index or offset can reach it.
+        assert_eq!(disjoint(Addr::Indexed(-40), 4, REC), None);
+        assert_eq!(disjoint(Addr::AnyStack, 4, REC), None);
+        assert_eq!(disjoint(Addr::Record, 4, REC), None);
+        assert_eq!(disjoint(Addr::Chain, 4, REC), None);
+        assert_eq!(disjoint(Addr::Teb, 4, REC), None);
+    }
 }

@@ -340,7 +340,9 @@ impl Product for Decompile {
     /// names (registration, restores, state stores) across blocks.
     /// 143 — FACTS 50 (rdex E.9): a static `_CxxThrowException` ends a clause;
     /// the table prints how each never-resuming clause ends.
-    const VERSION: u32 = 143;
+    /// 144 — EH-FLOW E4b: an access through a pointer E2 found unable to
+    /// touch the record (per pc) no longer keeps the bookkeeping visible.
+    const VERSION: u32 = 144;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

@@ -47,6 +47,37 @@ pub(in crate::exception_query) struct Trace {
     pub next_loads: BTreeSet<u64>,
     /// State stores: offset from `ESP` at entry, bytes, whether a `mov`.
     pub state_stores: BTreeMap<u64, (i32, i64, bool)>,
+    /// Instructions none of whose memory accesses can touch the record
+    /// ([`RecordDisjoint`]).
+    pub disjoint: BTreeMap<u64, RecordDisjoint>,
+    /// Instructions where a value that may point into the record leaves the
+    /// tracked registers (`step::escapes`): with one, no access is
+    /// [`RecordDisjoint::NonStack`].
+    pub escapes: BTreeSet<u64>,
+}
+
+/// Why no memory access of an instruction can touch the registration record
+/// (EH-FLOW E4b, the per-pc "record-disjoint" fact). An instruction without
+/// one is not claimed: an index on a stack address, a stack address of
+/// unknown offset, a call, a string operation, an `FS` operand.
+///
+/// The order is by strength: an instruction with both kinds of access has
+/// the weaker ground.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum RecordDisjoint {
+    /// Every access is at an exact frame offset (the proof's dataflow
+    /// resolved it, on every path) whose bytes miss the record.
+    Exact,
+    /// Some access goes through registers that hold no stack address on any
+    /// path (the proof's `Foreign`): a pointer from an argument, a load, a
+    /// call's result, a constant. That it misses the record is the C++
+    /// object-bounds assumption the state proof already rests on (see
+    /// [`super`]): such an access stays in the object its pointer names, and
+    /// no object of the program is the record. A stack address carried
+    /// through memory is not followed by the dataflow, so this ground is
+    /// that assumption, not the dataflow.
+    NonStack,
 }
 
 /// Why a proven function's bookkeeping stays visible in C.

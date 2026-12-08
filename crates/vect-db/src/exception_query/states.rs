@@ -78,7 +78,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rdex::facts::{FrameEffect, PrologForm, RecordGap, TargetGap, X86CxxFrame};
 use vect_image::Image;
 
-pub use bookkeeping::BookkeepingGap;
+pub use bookkeeping::{BookkeepingGap, RecordDisjoint};
 pub(super) use flow::prove;
 pub use rdex::facts::RecordPlace;
 use vect_decomp::c_print::CBookkeeping;
@@ -176,6 +176,14 @@ pub struct EhStates {
     /// its load of `next`, and each state store. A gap when one of them is
     /// not a plain access the C can match (it then hides none).
     pub bookkeeping: Result<Vec<CBookkeeping>, BookkeepingGap>,
+    /// EH-FLOW E4b: the instructions of the code reachable from the entry
+    /// none of whose memory accesses can touch the record, in any phase,
+    /// with the ground ([`RecordDisjoint`]); the rest are not claimed.
+    pub disjoint: BTreeMap<u64, RecordDisjoint>,
+    /// The instructions where a value that may point into the record left
+    /// the tracked registers; with any, [`Self::disjoint`] holds no
+    /// [`RecordDisjoint::NonStack`].
+    pub escapes: BTreeSet<u64>,
 }
 
 /// What a registration lacked.

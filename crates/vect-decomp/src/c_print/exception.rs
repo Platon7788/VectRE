@@ -5,7 +5,7 @@ use super::{Diagnostic, DiagnosticKind, Printer};
 pub(super) mod projection;
 mod proven;
 
-pub use proven::{CEhProven, CProvenCatch, CUnwindAction, CUnwindStep};
+pub use proven::{CEhProven, CProvenCatch, CTarget, CThis, CUnwindAction, CUnwindStep};
 
 /// One memory operation of an independently proved x86 EH registration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,10 +106,16 @@ pub enum CResume {
     },
 }
 
-pub(super) fn emit(p: &mut Printer<'_>, notes: &CExceptionNotes, addr: u64) {
+/// `shown`: why the projection kept the bookkeeping visible, if it did.
+pub(super) fn emit(
+    p: &mut Printer<'_>,
+    notes: &CExceptionNotes,
+    addr: u64,
+    shown: Option<projection::Cancel>,
+) {
     let message = match notes {
         CExceptionNotes::Proven(proven) => {
-            proven::emit(p, proven);
+            proven::emit(p, proven, shown);
             return;
         }
         CExceptionNotes::Try { blocks, omitted } => {

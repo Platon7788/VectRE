@@ -23,8 +23,15 @@
 //!   E2 itself changes no C, so `done` stays as it was;
 //! - EH-FLOW E3: the summary (`vect_db::eh_summary`, which carries E2's
 //!   answer): functions proven whole, and per kind the unwind steps by
-//!   outcome (`Destroy`, `DestroyThrough`, `Nothing` or the refusal) and the
-//!   catch clauses by verdict (`NeverResumes` or why PARTIAL);
+//!   outcome (`OnUnwind::kind`: `Destroy`, `DestroyThrough`, `Call`,
+//!   `Delete`, `ConditionalCall`, `CallThenReturn`, `Nothing`, or the
+//!   refusal) and the catch clauses by verdict (`NeverResumes` or why
+//!   PARTIAL);
+//! - EH-FLOW E4b: per kind, proven-whole functions by E2's bookkeeping
+//!   answer and whether the C still shows FS; for those with named
+//!   bookkeeping and FS shown, the reason the C table gives (`bookkeeping
+//!   shown: …`, the pc masked) with up to three examples, and how many
+//!   proven functions lost their `NonStack` claims to the escape check;
 //! - every function whose record place rdex left unknown, with what rdex
 //!   read of its frame through `x86_cxx_frame_in` (handler, `FuncInfo`,
 //!   handler target, prologue), the function map's evidence for its start,
@@ -116,6 +123,10 @@ struct Kind {
     bookkeeping: BTreeMap<&'static str, [usize; 2]>,
     /// E4b: one-block cleanups the certificate proves whose C still shows FS.
     certified_shown: usize,
+    /// E4b: named bookkeeping shown in C, by the table's reason.
+    shown_why: BTreeMap<String, usize>,
+    /// E4b: proven-whole functions where the escape check fired.
+    escapes: usize,
 }
 
 const EXAMPLES: usize = 3;
@@ -143,6 +154,7 @@ fn run() {
     let mut examples: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     let mut unplaced: Vec<u64> = Vec::new();
     let mut bodies: BTreeSet<u64> = BTreeSet::new();
+    let mut why_examples: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut into_clause: Vec<u64> = Vec::new();
     for (i, &addr) in all.iter().enumerate() {
         {
@@ -200,13 +212,19 @@ fn run() {
                             states.bookkeeping.as_ref().map_or_else(|g| g.reason(), |_| "Named");
                         let shown = usize::from(text.contains("__vect_fs_base"));
                         k.bookkeeping.entry(named).or_default()[shown] += 1;
+                        k.escapes += usize::from(!states.escapes.is_empty());
+                        if named == "Named" && shown == 1 {
+                            let why = shown_why(text);
+                            let seen = why_examples.entry(why.clone()).or_default();
+                            if seen.len() < EXAMPLES {
+                                seen.push(format!("{addr:#x}"));
+                            }
+                            *k.shown_why.entry(why).or_default() += 1;
+                        }
                     }
                     for step in &s.unwind {
                         let outcome = match &step.action {
-                            Ok(vect_db::OnUnwind::Nothing) => "Nothing",
-                            Ok(vect_db::OnUnwind::Destroy { .. }) => "Destroy",
-                            Ok(vect_db::OnUnwind::DestroyThrough { .. }) => "DestroyThrough",
-                            Ok(_) => "OtherAction",
+                            Ok(on) => on.kind(),
                             Err(r) => r.reason(),
                         };
                         *k.unwind.entry(outcome).or_default() += 1;
@@ -319,6 +337,15 @@ fn run() {
         for (named, [hidden, shown]) in &k.bookkeeping {
             println!("    E4b bookkeeping {named:<14} FS hidden {hidden:>7}, FS shown {shown:>7}");
         }
+        println!("    E4b escape check fired (proven whole) {:>7}", k.escapes);
+        let mut why: Vec<_> = k.shown_why.iter().collect();
+        why.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        for (reason, n) in why {
+            println!("    E4b shown because {reason:<48} {n:>7}");
+        }
+    }
+    for (reason, seen) in &why_examples {
+        println!("  e.g. shown because {reason}: {}", seen.join(", "));
     }
     dump_unplaced(&db, img, &unplaced);
     dump_bodies(&db, img, &bodies);
@@ -475,6 +502,19 @@ fn dump_throws(db: &vect_db::Database, img: vect_db::ImageInput, functions: &[u6
 }
 
 /// Shapes of the `Body` unwind funclets (see the module docs).
+/// The reason the proven table gives for showing the bookkeeping
+/// (`bookkeeping shown: …`), each `0x…` masked; `no reason printed` if none.
+fn shown_why(text: &str) -> String {
+    const MARK: &str = "/* C++ EH: bookkeeping shown: ";
+    let Some(at) = text.find(MARK) else { return "no reason printed".to_owned() };
+    let rest = &text[at + MARK.len()..];
+    let line = rest.split(". */").next().unwrap_or(rest);
+    line.split(' ')
+        .map(|w| if w.starts_with("0x") { "0x…" } else { w })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn dump_bodies(db: &vect_db::Database, img: vect_db::ImageInput, bodies: &BTreeSet<u64>) {
     const KEY: usize = 24;
     const SHOWN: usize = 15;

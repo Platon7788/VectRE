@@ -2,8 +2,7 @@
 //! above the normal-flow C. It carries no diagnostic: with it the function's
 //! exceptional path is complete (owner decision b+).
 
-use std::fmt::Write as _;
-
+use super::projection::Cancel;
 use super::{CBookkeeping, Printer};
 
 /// The proven exception path of one function: what the caller proved, ready
@@ -21,10 +20,18 @@ pub struct CEhProven {
     /// the state stores. The C hides them all or none (E4b); empty when E2
     /// does not name them all.
     pub bookkeeping: Vec<CBookkeeping>,
+    /// The record's bytes, from `ESP` at entry (start, end): every frame
+    /// access of [`Self::bookkeeping`] lies in them.
+    pub record: Option<(i64, i64)>,
+    /// The instructions E2 found unable to touch the record (its per-pc
+    /// "record-disjoint" fact), ascending: an access of the C through a
+    /// pointer that is not a frame offset or a literal is taken to miss the
+    /// hidden bookkeeping only when it comes from one of these.
+    pub disjoint: Vec<u64>,
 }
 
 /// Unwinding out of one state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CUnwindStep {
     /// The state.
     pub state: i32,
@@ -34,8 +41,10 @@ pub struct CUnwindStep {
     pub action: CUnwindAction,
 }
 
-/// A proven unwind action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A proven unwind action. Only a destructor rdex names as the tail of a
+/// `TailToDtor` funclet is printed as "destroy"; the rest say what the
+/// funclet does (call, delete), not what the callee is.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CUnwindAction {
     /// Nothing runs.
     Nothing,
@@ -54,6 +63,60 @@ pub enum CUnwindAction {
         /// The destructor.
         dtor: u64,
     },
+    /// A tail call with `ecx` = `this` (rdex `TailCall`).
+    Call { this: CThis, target: CTarget },
+    /// The pointer at `[ebp+disp]` (and a size) handed to `target` (rdex
+    /// `Delete`).
+    Delete { disp: i32, size: Option<u32>, target: CTarget },
+    /// When the bits `mask` of `[ebp+flag_disp]` are set: clear them, then
+    /// the tail call (rdex `ConditionalTailCall`).
+    ConditionalCall { flag_disp: i32, mask: u32, this: CThis, target: CTarget },
+    /// One call, then back (rdex `CallThenReturn`).
+    CallThenReturn { target: CTarget },
+}
+
+/// What a funclet passes in `ecx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CThis {
+    /// `&[ebp+disp]`: an object in the frame.
+    At(i32),
+    /// `[ebp+disp]`: a pointer in the frame.
+    ByPointer(i32),
+    /// `[ebp+disp]+offset`: a member of the object it points at.
+    Member { disp: i32, offset: i32 },
+}
+
+/// Where a funclet's call or jump leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CTarget {
+    /// The address.
+    pub va: u64,
+    /// `module!export`, for a target outside the image a neighbour module
+    /// exports.
+    pub name: Option<String>,
+}
+
+impl std::fmt::Display for CTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#x}", self.va)?;
+        match &self.name {
+            Some(name) => write!(f, " ({name})"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::fmt::Display for CThis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::At(disp) => write!(f, "&{}", ebp(disp)),
+            Self::ByPointer(disp) => f.write_str(&ebp(disp)),
+            Self::Member { disp, offset } => {
+                let sign = if offset < 0 { '-' } else { '+' };
+                write!(f, "{}{sign}{:#x}", ebp(disp), offset.unsigned_abs())
+            }
+        }
+    }
 }
 
 /// A `catch` clause proven never to resume the function.
@@ -77,22 +140,18 @@ fn ebp(disp: i32) -> String {
     format!("[ebp{sign}{:#x}]", disp.unsigned_abs())
 }
 
-pub(super) fn emit(p: &mut Printer<'_>, proven: &CEhProven) {
+pub(super) fn emit(p: &mut Printer<'_>, proven: &CEhProven, shown: Option<Cancel>) {
     p.write("/* C++ EH: exception path proven; the C below is the normal flow. */\n");
+    // E4b: why the named bookkeeping stays in the C (none named: E2's gap).
+    if let Some(why) = shown.filter(|&w| w != Cancel::NoKeys) {
+        p.write(&format!("/* C++ EH: bookkeeping shown: {}. */\n", why.text()));
+    }
     for &(pc, state) in &proven.calls {
         p.write(&format!("/* C++ EH: call {pc:#x} in state {state}. */\n"));
     }
     for step in &proven.unwind {
         let mut line = format!("/* C++ EH: unwind state {} -> {}: ", step.state, step.to_state);
-        let _ = match step.action {
-            CUnwindAction::Nothing => write!(line, "nothing"),
-            CUnwindAction::Destroy { disp, dtor } => {
-                write!(line, "destroy {} with {dtor:#x}", ebp(disp))
-            }
-            CUnwindAction::DestroyThrough { disp, dtor } => {
-                write!(line, "destroy *{} with {dtor:#x}", ebp(disp))
-            }
-        };
+        line.push_str(&action(&step.action));
         line.push_str(". */\n");
         p.write(&line);
     }
@@ -110,9 +169,73 @@ pub(super) fn emit(p: &mut Printer<'_>, proven: &CEhProven) {
     }
 }
 
+/// What one unwind action does, as the table says it.
+fn action(action: &CUnwindAction) -> String {
+    match action {
+        CUnwindAction::Nothing => "nothing".to_owned(),
+        CUnwindAction::Destroy { disp, dtor } => format!("destroy {} with {dtor:#x}", ebp(*disp)),
+        CUnwindAction::DestroyThrough { disp, dtor } => {
+            format!("destroy *{} with {dtor:#x}", ebp(*disp))
+        }
+        CUnwindAction::Call { this, target } => format!("call {target}({this})"),
+        CUnwindAction::Delete { disp, size: Some(size), target } => {
+            format!("delete {} (size {size:#x}) via {target}", ebp(*disp))
+        }
+        CUnwindAction::Delete { disp, size: None, target } => {
+            format!("delete {} via {target}", ebp(*disp))
+        }
+        CUnwindAction::ConditionalCall { flag_disp, mask, this, target } => {
+            format!("if ({} & {mask:#x}) {{ clear it; call {target}({this}) }}", ebp(*flag_disp))
+        }
+        CUnwindAction::CallThenReturn { target } => format!("call {target}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_unwind_action_says_what_the_funclet_does() {
+        let at = |va| CTarget { va, name: None };
+        let named = CTarget { va: 0x7700_1000, name: Some("msvcp140.dll!f".to_owned()) };
+        let member = CThis::Member { disp: -0x10, offset: 0x84 };
+        let cases = [
+            (
+                CUnwindAction::Call { this: CThis::At(-0x1c), target: at(0x1500_f1b0) },
+                "call 0x1500f1b0(&[ebp-0x1c])",
+            ),
+            (
+                CUnwindAction::Call { this: CThis::ByPointer(-0x10), target: named },
+                "call 0x77001000 (msvcp140.dll!f)([ebp-0x10])",
+            ),
+            (
+                CUnwindAction::Call { this: member, target: at(0x1500_f1b0) },
+                "call 0x1500f1b0([ebp-0x10]+0x84)",
+            ),
+            (
+                CUnwindAction::Delete { disp: -0x1c, size: Some(0x10), target: at(0x2067_9110) },
+                "delete [ebp-0x1c] (size 0x10) via 0x20679110",
+            ),
+            (
+                CUnwindAction::Delete { disp: -0x1c, size: None, target: at(0x2067_9110) },
+                "delete [ebp-0x1c] via 0x20679110",
+            ),
+            (
+                CUnwindAction::ConditionalCall {
+                    flag_disp: -0x18,
+                    mask: 0x80,
+                    this: CThis::At(-0x88),
+                    target: at(0x1000),
+                },
+                "if ([ebp-0x18] & 0x80) { clear it; call 0x1000(&[ebp-0x88]) }",
+            ),
+            (CUnwindAction::CallThenReturn { target: at(0x1000) }, "call 0x1000"),
+        ];
+        for (a, want) in cases {
+            assert_eq!(action(&a), want);
+        }
+    }
 
     #[test]
     fn ebp_displacements_print_with_their_sign() {

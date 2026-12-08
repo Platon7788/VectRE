@@ -2,14 +2,20 @@
 //! state proof (E2) names per instruction: the inline registration (the head
 //! read, the three words, the publish), each restore with its load of
 //! `next`, and each state store. Nothing else; all or none.
+//!
+//! A kept access through a pointer cancels the projection unless E2 claims
+//! its instruction cannot touch the record (`EhStates::disjoint`): a
+//! pointer that holds no stack address is claimed, an index on a stack
+//! address is not.
 
+use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use vect_db::queries::Function;
-use vect_db::{BookkeepingGap, EhStates, RegistrationForm, eh_states};
+use vect_db::{BookkeepingGap, EhStates, RecordDisjoint, RegistrationForm, eh_states};
 use vect_decomp::c_print::{CBookkeeping, CBookkeepingAccess as Access};
 use vect_image::Image;
 
 use super::eh_states::state_writes;
-use super::eh_states_neg::patch;
+use super::eh_states_neg::{code, patch};
 use super::{build, entry};
 
 const O2: [&str; 5] = ["/O2", "/GS-", "/Oy-", "/EHsc", "/MT"];
@@ -106,4 +112,63 @@ fn a_store_e2_did_not_prove_stays_visible() {
     assert!(c.contains("C++ EH: exception path proven"), "{c}");
     assert!(!c.contains("__vect_fs_base"), "{c}");
     assert!(c.contains("s4 = 0;"), "the moved store is printed:\n{c}");
+}
+
+/// `eh_loop`'s `mov [ebp+8], esi` (3 bytes): the loop's store of its object.
+fn object_store(bytes: &[u8], va: u64) -> Instruction {
+    code(bytes, va)
+        .into_iter()
+        .find(|i| {
+            i.mnemonic() == Mnemonic::Mov
+                && i.len() == 3
+                && i.op0_kind() == OpKind::Memory
+                && i.memory_base() == Register::EBP
+                && i.memory_index() == Register::None
+                && i.memory_displacement32() == 8
+                && i.op1_kind() == OpKind::Register
+                && i.op1_register() == Register::ESI
+        })
+        .expect("`mov dword ptr [ebp+8], esi` in the loop")
+}
+
+/// The store patched to `bytes` (3, NOP-padded); its E2 claim, the C.
+fn patched(code: &[u8]) -> Option<(Option<RecordDisjoint>, String)> {
+    let (bytes, symbols) = build("eh_flow", 32, &O2)?;
+    let va = entry(&symbols, "eh_loop");
+    let store = object_store(&bytes, va);
+    let (db, img) = vect_db::open(&bytes).expect("open fixture");
+    let variant = patch(&bytes, img.parsed(&db), store.ip(), store.next_ip(), code);
+    let states = proven(&variant, va);
+    assert!(states.bookkeeping.is_ok(), "{:?}", states.bookkeeping);
+    let claim = states.disjoint.get(&store.ip()).copied();
+    let (db, img) = vect_db::open(&variant).expect("open variant");
+    let printed = vect_db::decompile(&db, img, Function::new(&db, va));
+    let c = printed.value.text.clone();
+    assert!(c.contains("C++ EH: exception path proven"), "{c}");
+    Some((claim, c))
+}
+
+/// `mov [eax], esi`: `EAX` holds `eh_trace`'s value, no stack address. E2
+/// claims the store, and the C hides the bookkeeping around it.
+#[test]
+fn a_store_through_a_non_stack_pointer_keeps_the_bookkeeping_hidden() {
+    let Some((claim, c)) = patched(&[0x89, 0x30]) else { return };
+    assert_eq!(claim, Some(RecordDisjoint::NonStack));
+    assert!(!c.contains("__vect_fs_base"), "{c}");
+    assert!(
+        c.contains("*(uint32_t *)"),
+        "the store through the pointer is printed:
+{c}"
+    );
+}
+
+/// `mov [esp+eax], esi`: an unknown index on a stack address can reach the
+/// record. E2 still proves the function (the index's constant part lies
+/// below the record) but does not claim the store, and the C keeps every
+/// bookkeeping access.
+#[test]
+fn a_store_that_can_reach_the_record_keeps_the_bookkeeping_visible() {
+    let Some((claim, c)) = patched(&[0x89, 0x34, 0x04]) else { return };
+    assert_eq!(claim, None);
+    assert!(c.contains("__vect_fs_base"), "{c}");
 }

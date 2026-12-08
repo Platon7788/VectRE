@@ -170,8 +170,11 @@
 // статический `_CxxThrowException` узнаётся по делу (тело поднимает
 // `RaiseException` C++ без продолжения): `FuncletExit::NoReturnCall` несёт
 // `basis: NoReturnBasis`; контекст процесса — `CxxContext::with_process`
-// (модули папки дампа и их экспорты).
-const _: () = assert!(rdex::facts::FACTS_VERSION == 50);
+// (модули папки дампа и их экспорты). 51: E.10 — виды фанклетов
+// раскрутки `TailCall`, `Delete`, `ConditionalTailCall`, `CallThenReturn`
+// (`FrameThis`, `FuncletTarget`: в образе или вне его); `TailToDtor*`
+// принимают один no-op.
+const _: () = assert!(rdex::facts::FACTS_VERSION == 51);
 
 mod cancel;
 mod crt;

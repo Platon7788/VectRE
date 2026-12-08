@@ -2,9 +2,9 @@
 //! ([`CEhProven`]), printed as a table with no diagnostic.
 
 use rdex::facts::{CatchHandler, CaughtType, FuncletExit, NoReturnBasis, X86CxxFrame};
-use vect_decomp::c_print::{CEhProven, CProvenCatch, CUnwindAction, CUnwindStep};
+use vect_decomp::c_print::{CEhProven, CProvenCatch, CTarget, CThis, CUnwindAction, CUnwindStep};
 
-use super::{EhSummary, OnUnwind};
+use super::{EhSummary, OnUnwind, UnwindTarget, UnwindThis};
 
 /// The note of `summary` when every part of it is proven, else `None` (the
 /// C view keeps its observed note and `ExceptionFlow`). `frame` is the frame
@@ -22,13 +22,7 @@ pub(in crate::exception_query) fn proven_note(
         .unwind
         .iter()
         .map(|step| {
-            let action = match step.action.as_ref().ok()? {
-                OnUnwind::Nothing => CUnwindAction::Nothing,
-                &OnUnwind::Destroy { disp, dtor, .. } => CUnwindAction::Destroy { disp, dtor },
-                &OnUnwind::DestroyThrough { disp, dtor, .. } => {
-                    CUnwindAction::DestroyThrough { disp, dtor }
-                }
-            };
+            let action = action(step.action.as_ref().ok()?);
             Some(CUnwindStep { state: step.state, to_state: step.to_state, action })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -50,6 +44,14 @@ pub(in crate::exception_query) fn proven_note(
         unwind,
         catches,
         bookkeeping: states.bookkeeping.clone().unwrap_or_default(),
+        record: Some((
+            i64::from(states.record),
+            i64::from(states.record) + i64::from(crate::exception_query::states::RECORD_SIZE),
+        )),
+        // Both grounds (E4b): an exact offset that misses the record, and a
+        // pointer the proof holds to be no stack address — the object-bounds
+        // assumption the proven state table already rests on.
+        disjoint: states.disjoint.keys().copied().collect(),
     })
 }
 
@@ -87,4 +89,41 @@ fn ends(handler: &CatchHandler) -> Vec<String> {
         }
     }
     out
+}
+
+/// One proven unwind action, as the table prints it.
+fn action(on: &OnUnwind) -> CUnwindAction {
+    let target = |t: &UnwindTarget| CTarget { va: t.va, name: t.name.clone() };
+    match on {
+        OnUnwind::Nothing => CUnwindAction::Nothing,
+        &OnUnwind::Destroy { disp, dtor, .. } => CUnwindAction::Destroy { disp, dtor },
+        &OnUnwind::DestroyThrough { disp, dtor, .. } => {
+            CUnwindAction::DestroyThrough { disp, dtor }
+        }
+        OnUnwind::Call { this, target: t } => {
+            CUnwindAction::Call { this: this_of(*this), target: target(t) }
+        }
+        OnUnwind::Delete { disp, size, target: t, .. } => {
+            CUnwindAction::Delete { disp: *disp, size: *size, target: target(t) }
+        }
+        OnUnwind::ConditionalCall { flag_disp, mask, this, target: t, .. } => {
+            CUnwindAction::ConditionalCall {
+                flag_disp: *flag_disp,
+                mask: *mask,
+                this: this_of(*this),
+                target: target(t),
+            }
+        }
+        OnUnwind::CallThenReturn { target: t } => {
+            CUnwindAction::CallThenReturn { target: target(t) }
+        }
+    }
+}
+
+fn this_of(this: UnwindThis) -> CThis {
+    match this {
+        UnwindThis::At { disp, .. } => CThis::At(disp),
+        UnwindThis::ByPointer { disp, .. } => CThis::ByPointer(disp),
+        UnwindThis::Member { disp, offset, .. } => CThis::Member { disp, offset },
+    }
 }

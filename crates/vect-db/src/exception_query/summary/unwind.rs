@@ -13,8 +13,17 @@
 //! incoming arguments (above the return address; /O2 reuses a dead
 //! argument's slot for an object). The saved `EBP`, the
 //! return address and the record itself are no object's.
+//!
+//! rdex E.10 (FACTS 51): a funclet that tail-calls with `ecx` from the
+//! frame, hands a pointer to one function (`Delete`), does either only when
+//! a flag's bits are set, or makes one call and returns, is an exact action
+//! too. Its target is named by address (and, outside the image, by the
+//! neighbour export at it); what the target is (a destructor, `operator
+//! delete`) is not claimed.
 
-use rdex::facts::{RecordBase, UnwindAction, UnwindFuncletKind, X86CxxFrame};
+use rdex::facts::{
+    FrameThis, FuncletTarget, RecordBase, UnwindAction, UnwindFuncletKind, X86CxxFrame,
+};
 use vect_image::Image;
 
 use crate::exception_query::EhStates;
@@ -33,7 +42,7 @@ pub struct UnwindStep {
 
 /// A proven unwind action. Places are `[ebp+disp]` of the function (and of
 /// the funclet) and, as `frame`, relative to `ESP` at entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OnUnwind {
     /// The state runs no funclet.
@@ -57,6 +66,60 @@ pub enum OnUnwind {
         /// The destructor's address.
         dtor: u64,
     },
+    /// A tail call with `ecx` = `this` (rdex `TailCall`).
+    Call { this: UnwindThis, target: UnwindTarget },
+    /// The pointer at `[ebp+disp]` (and `size`, pushed first) handed to
+    /// `target`, the arguments popped by the funclet (rdex `Delete`).
+    Delete { disp: i32, frame: i32, size: Option<u32>, target: UnwindTarget },
+    /// When the bits `mask` of the word at `[ebp+flag_disp]` are set: clear
+    /// them, then the tail call (rdex `ConditionalTailCall`).
+    ConditionalCall {
+        flag_disp: i32,
+        flag_frame: i32,
+        mask: u32,
+        this: UnwindThis,
+        target: UnwindTarget,
+    },
+    /// One call, then `ret` (rdex `CallThenReturn`).
+    CallThenReturn { target: UnwindTarget },
+}
+
+impl OnUnwind {
+    /// The variant's name, for counts.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Nothing => "Nothing",
+            Self::Destroy { .. } => "Destroy",
+            Self::DestroyThrough { .. } => "DestroyThrough",
+            Self::Call { .. } => "Call",
+            Self::Delete { .. } => "Delete",
+            Self::ConditionalCall { .. } => "ConditionalCall",
+            Self::CallThenReturn { .. } => "CallThenReturn",
+        }
+    }
+}
+
+/// What a funclet passes in `ecx`; `frame` is the word relative to `ESP` at
+/// entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UnwindThis {
+    /// `lea ecx, [ebp+disp]`: the object there.
+    At { disp: i32, frame: i32 },
+    /// `mov ecx, [ebp+disp]`: the pointer there.
+    ByPointer { disp: i32, frame: i32 },
+    /// `mov ecx, [ebp+disp]; add ecx, offset`: a member of what it points at.
+    Member { disp: i32, frame: i32, offset: i32 },
+}
+
+/// Where a funclet's call or jump leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnwindTarget {
+    /// The address.
+    pub va: u64,
+    /// Outside the image: `module!export` when a neighbour module of the
+    /// dump exports the address (or a stub there lands on such an export).
+    pub name: Option<String>,
 }
 
 /// Why an unwind step is not proven.
@@ -87,6 +150,8 @@ pub enum UnwindRefusal {
     OutsideFrame { disp: i32 },
     /// The destructor is not in the image's code.
     DtorNotCode { dtor_rva: u32 },
+    /// A call's or jump's target in the image is not in its code.
+    TargetNotCode { target_rva: u32 },
 }
 
 impl UnwindRefusal {
@@ -102,6 +167,7 @@ impl UnwindRefusal {
             Self::StackUnknown => "StackUnknown",
             Self::OutsideFrame { .. } => "OutsideFrame",
             Self::DtorNotCode { .. } => "DtorNotCode",
+            Self::TargetNotCode { .. } => "TargetNotCode",
         }
     }
 }
@@ -156,7 +222,7 @@ fn action(
         UnwindFuncletKind::TailToDtorByPointer { pointer_disp, dtor_rva, .. } => {
             (pointer_disp, dtor_rva, true)
         }
-        _ => return Err(R::UnwindBody { funclet }),
+        ref other => return called(image, states, funclet, other),
     };
     if !image.pe().is_some_and(|pe| pe.is_code_rva(dtor_rva)) {
         return Err(R::DtorNotCode { dtor_rva });
@@ -189,4 +255,75 @@ fn place(states: &EhStates, disp: i32) -> Result<i32, UnwindRefusal> {
     // Above the return address (at 0..4): the incoming arguments.
     let argument = at >= 4;
     if local || argument { Ok(at) } else { Err(R::OutsideFrame { disp }) }
+}
+
+/// The E.10 kinds: a call or jump to a target, with what it is handed.
+fn called(
+    image: &Image,
+    states: Option<&EhStates>,
+    funclet: u64,
+    kind: &UnwindFuncletKind,
+) -> Result<OnUnwind, UnwindRefusal> {
+    let states = || states.ok_or(R::StatesUnproven);
+    Ok(match *kind {
+        UnwindFuncletKind::TailCall { this, target, .. } => {
+            let target = callee(image, target)?;
+            OnUnwind::Call { this: this_of(states()?, this, funclet)?, target }
+        }
+        UnwindFuncletKind::Delete { pointer_disp, size, target, .. } => {
+            let target = callee(image, target)?;
+            let frame = place(states()?, pointer_disp)?;
+            OnUnwind::Delete { disp: pointer_disp, frame, size, target }
+        }
+        UnwindFuncletKind::ConditionalTailCall { flag_disp, mask, this, target, .. } => {
+            let target = callee(image, target)?;
+            let flag_frame = place(states()?, flag_disp)?;
+            let this = this_of(states()?, this, funclet)?;
+            OnUnwind::ConditionalCall { flag_disp, flag_frame, mask, this, target }
+        }
+        UnwindFuncletKind::CallThenReturn { target, .. } => {
+            OnUnwind::CallThenReturn { target: callee(image, target)? }
+        }
+        _ => return Err(R::UnwindBody { funclet }),
+    })
+}
+
+/// `ecx` of a funclet, its word placed in the frame.
+fn this_of(states: &EhStates, this: FrameThis, funclet: u64) -> Result<UnwindThis, UnwindRefusal> {
+    Ok(match this {
+        FrameThis::At { object_disp: disp, .. } => {
+            UnwindThis::At { disp, frame: place(states, disp)? }
+        }
+        FrameThis::ByPointer { pointer_disp: disp, .. } => {
+            UnwindThis::ByPointer { disp, frame: place(states, disp)? }
+        }
+        FrameThis::Member { pointer_disp: disp, offset, .. } => {
+            UnwindThis::Member { disp, frame: place(states, disp)?, offset }
+        }
+        _ => return Err(R::UnwindBody { funclet }),
+    })
+}
+
+/// A target in the image's code, or outside the image (named when a
+/// neighbour exports it).
+fn callee(image: &Image, target: FuncletTarget) -> Result<UnwindTarget, UnwindRefusal> {
+    match target {
+        FuncletTarget::Rva(rva) => {
+            if !image.pe().is_some_and(|pe| pe.is_code_rva(rva)) {
+                return Err(R::TargetNotCode { target_rva: rva });
+            }
+            Ok(UnwindTarget { va: image.base() + u64::from(rva), name: None })
+        }
+        FuncletTarget::Outside(va) => Ok(UnwindTarget { va, name: export_name(image, va) }),
+        _ => Err(R::TargetNotCode { target_rva: u32::MAX }),
+    }
+}
+
+/// `module!export` at `va` among the image's neighbours, through a stub
+/// outside every module when one lands there.
+fn export_name(image: &Image, va: u64) -> Option<String> {
+    let neighbours = image.neighbours();
+    let at = neighbours.export_at(va).or_else(|| neighbours.export_at(neighbours.stub_at(va)?));
+    let (module, export) = at?;
+    Some(format!("{}!{}", module.name, export.names.first()?))
 }

@@ -14,12 +14,12 @@ mod summary;
 
 pub use inline_cleanup::CleanupRefusal;
 pub use states::{
-    BookkeepingGap, EhRefusal, EhStates, RecordPlace, RegistrationFault, RegistrationForm, Slot,
-    ThrowPoints,
+    BookkeepingGap, EhRefusal, EhStates, RecordDisjoint, RecordPlace, RegistrationFault,
+    RegistrationForm, Slot, ThrowPoints,
 };
 pub use summary::{
     CatchPartial, CatchVerdict, EhSummary, ExitKind, OnUnwind, UnwindRefusal, UnwindStep,
-    eh_summary,
+    UnwindTarget, UnwindThis, eh_summary,
 };
 
 const SHOW_TRY: usize = 8;
