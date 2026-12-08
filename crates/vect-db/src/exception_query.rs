@@ -172,10 +172,18 @@ pub(crate) fn c_exception_notes(
             return Some(CExceptionNotes::Unreadable);
         }
         let total = actions().count();
-        return (total != 0).then(|| CExceptionNotes::Cleanup {
+        if total == 0 {
+            return None;
+        }
+        let bookkeeping = inline_cleanup::prove(image, cfg(db, img, f), &frame).unwrap_or_default();
+        let summary = summary::of_frame(db, img, f, &frame);
+        if let Some(proven) = summary::proven_note(&summary, &frame, bookkeeping.clone()) {
+            return Some(CExceptionNotes::Proven(proven));
+        }
+        return Some(CExceptionNotes::Cleanup {
             entries: actions().take(SHOW_CLEANUP).map(|rva| base + u64::from(rva)).collect(),
             omitted: total.saturating_sub(SHOW_CLEANUP),
-            bookkeeping: inline_cleanup::prove(image, cfg(db, img, f), &frame).unwrap_or_default(),
+            bookkeeping,
         });
     }
     // The v3 reader validates pointer representation; it does not require the
@@ -187,6 +195,10 @@ pub(crate) fn c_exception_notes(
         .any(|h| h.handler_rva == 0 || !pe.is_code_rva(h.handler_rva))
     {
         return Some(CExceptionNotes::Unreadable);
+    }
+    let summary = summary::of_frame(db, img, f, &frame);
+    if let Some(proven) = summary::proven_note(&summary, &frame, Vec::new()) {
+        return Some(CExceptionNotes::Proven(proven));
     }
     Some(CExceptionNotes::Try {
         omitted: frame.try_blocks.len().saturating_sub(SHOW_TRY),
@@ -228,13 +240,12 @@ pub(crate) fn c_exception_notes(
     })
 }
 
-/// Whether the `catch` clause never resumes normal flow: rdex's
-/// `Continuations::NeverReturns`, the one answer that proves it (E.2). An
-/// `Exact` list is an upper bound and never proves that the clause returns,
-/// nor its absence that it does not; E3 counts a catch as non-returning only
-/// here.
+/// Whether the `catch` clause is proven never to resume normal flow: E3's
+/// verdict ([`CatchVerdict`]): rdex's continuations are `NeverReturns` (the
+/// one answer that can prove it; an `Exact` list is an upper bound) and every
+/// path of its walk ends at a call that does not return or a trap.
 pub fn catch_never_returns(handler: &CatchHandler) -> bool {
-    matches!(handler.continuations, Continuations::NeverReturns)
+    summary::clause_verdict(0, handler).is_ok()
 }
 
 /// What the C view says of a clause's resumption, and its addresses (RVAs).
@@ -246,6 +257,16 @@ fn resume(handler: &CatchHandler) -> (CResume, Vec<u32>) {
         return (CResume::Never, ends);
     }
     match &handler.continuations {
+        // rdex says it does not return, but a path of the walk ends otherwise.
+        Continuations::NeverReturns => {
+            let why = summary::clause_verdict(0, handler).err();
+            let reason = why.as_ref().map_or("not proven", |p| p.reason()).to_owned();
+            let at = match why {
+                Some(CatchPartial::Exit { at, .. }) => u32::try_from(at).ok().into_iter().collect(),
+                _ => Vec::new(),
+            };
+            (CResume::Unknown { reason }, at)
+        }
         Continuations::Exact(addresses) => (CResume::UpperBound, addresses.clone()),
         Continuations::Unknown { reason, found, .. } => {
             (CResume::Unknown { reason: format!("{reason:?}") }, found.clone())

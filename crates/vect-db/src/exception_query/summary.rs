@@ -22,12 +22,17 @@
 //! reads them as disjoint (only each clause's own exits are used).
 
 mod catches;
+mod notes;
 mod unwind;
 
 use crate::queries::Function;
 use crate::{Db, ImageInput};
 
+use rdex::facts::{CatchHandler, X86CxxFrame};
+
 use super::{EhRefusal, EhStates, frame_of, prove_states};
+
+pub(super) use notes::proven_note;
 
 pub use catches::{CatchPartial, CatchVerdict, ExitKind};
 pub use unwind::{OnUnwind, UnwindRefusal, UnwindStep};
@@ -67,9 +72,24 @@ pub fn eh_summary(db: &dyn Db, img: ImageInput, f: Function<'_>) -> Option<EhSum
             });
         }
     };
+    Some(of_frame(db, img, f, &frame))
+}
+
+/// The [`EhSummary`] of `f`, whose frame rdex read as `frame`.
+pub(super) fn of_frame(
+    db: &dyn Db,
+    img: ImageInput,
+    f: Function<'_>,
+    frame: &X86CxxFrame,
+) -> EhSummary {
     let image = img.parsed(db);
-    let states = prove_states(db, img, f, &frame);
-    let unwind = unwind::steps(image, &frame, states.as_ref().ok());
-    let catches = catches::verdicts(image.base(), &frame);
-    Some(EhSummary { states, unwind, catches })
+    let states = prove_states(db, img, f, frame);
+    let unwind = unwind::steps(image, frame, states.as_ref().ok());
+    let catches = catches::verdicts(image.base(), frame);
+    EhSummary { states, unwind, catches }
+}
+
+/// E3.2's verdict on one clause, its addresses `base` + RVA.
+pub(super) fn clause_verdict(base: u64, handler: &CatchHandler) -> Result<(), CatchPartial> {
+    catches::verdict(base, handler)
 }

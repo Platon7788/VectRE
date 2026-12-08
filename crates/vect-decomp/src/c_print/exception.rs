@@ -3,6 +3,9 @@
 use super::{Diagnostic, DiagnosticKind, Printer};
 
 pub(super) mod projection;
+mod proven;
+
+pub use proven::{CEhProven, CProvenCatch, CUnwindAction, CUnwindStep};
 
 /// One memory operation of an independently proved x86 EH registration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +50,9 @@ pub enum CExceptionNotes {
     },
     /// An identified metadata table could not be read.
     Unreadable,
+    /// EH-FLOW E4: the exception path is proven; printed as a table, with
+    /// no diagnostic.
+    Proven(CEhProven),
 }
 
 /// One v3 try interval. These are state numbers, not code ranges.
@@ -99,6 +105,10 @@ pub enum CResume {
 
 pub(super) fn emit(p: &mut Printer<'_>, notes: &CExceptionNotes, addr: u64) {
     let message = match notes {
+        CExceptionNotes::Proven(proven) => {
+            proven::emit(p, proven);
+            return;
+        }
         CExceptionNotes::Try { blocks, omitted } => {
             p.write(
                 "/* C++ EH: try/catch is not reconstructed; the C below follows normal flow. */\n",

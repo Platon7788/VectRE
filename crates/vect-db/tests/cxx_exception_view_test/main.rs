@@ -1,5 +1,7 @@
 //! E1–E3: link-map evidence and the real common C view of MSVC x86 PE.
 
+#[path = "../helpers/cxx_fixture.rs"]
+mod cxx_fixture;
 mod eh_flow;
 mod eh_states;
 mod eh_states_neg;
@@ -9,79 +11,15 @@ mod normal_run;
 mod oracle3;
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
 use vect_db::queries::Function;
 use vect_decomp::DiagnosticKind;
 
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use cxx_fixture::{build, entry};
 
 fn fixture(stem: &str, eh: &str, runtime: &str) -> Option<(Vec<u8>, BTreeMap<String, u64>)> {
     build(stem, 32, &["/O2", "/GS-", "/Oy-", eh, runtime])
-}
-
-/// Compile and link `tests/fixtures/<stem>.cpp` with MSVC for `bits` and
-/// `flags`; the linked image and its link map (symbol → VA).
-fn build(stem: &str, bits: u32, flags: &[&str]) -> Option<(Vec<u8>, BTreeMap<String, u64>)> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let Some(msvc) = oracle3::find_msvc(bits) else {
-        vect_image::test_input::missing(format_args!("x{bits} MSVC for the C++ EH fixture"));
-        return None;
-    };
-    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-    let path =
-        std::env::temp_dir().join(format!("vectre-{stem}-{bits}-{}-{serial}", std::process::id()));
-    fs::create_dir(&path).expect("create private compiler scratch directory");
-    let dir = Scratch(path);
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{stem}.cpp"));
-    let compiled = Command::new(&msvc.cl)
-        .env_clear()
-        .envs(&msvc.env)
-        .env("TMP", &dir.0)
-        .env("TEMP", &dir.0)
-        .current_dir(&dir.0)
-        .args(["/nologo", "/W4", "/WX", "/TP"])
-        .args(flags)
-        .args(["/Foeh.obj", "/Feeh.exe"])
-        .arg(source)
-        .args(["/link", "/MAP:eh.map", "/INCREMENTAL:NO", "/OPT:NOICF"])
-        .output()
-        .expect("run x86 MSVC");
-    assert!(
-        compiled.status.success(),
-        "compile x{bits} C++ fixture {stem} {flags:?}:\n{}\n{}",
-        String::from_utf8_lossy(&compiled.stdout),
-        String::from_utf8_lossy(&compiled.stderr),
-    );
-    let map = fs::read_to_string(dir.0.join("eh.map")).expect("compiler link map");
-    let symbols = map
-        .lines()
-        .filter_map(|line| {
-            let mut columns = line.split_whitespace();
-            let (section, name, addr) = (columns.next()?, columns.next()?, columns.next()?);
-            section.split_once(':')?;
-            Some((name.to_owned(), u64::from_str_radix(addr, 16).ok()?))
-        })
-        .collect();
-    Some((fs::read(dir.0.join("eh.exe")).expect("compiled fixture"), symbols))
-}
-
-fn entry(symbols: &BTreeMap<String, u64>, name: &str) -> u64 {
-    let prefix = format!("?{name}@@");
-    symbols
-        .iter()
-        .find_map(|(symbol, &addr)| symbol.starts_with(&prefix).then_some(addr))
-        .unwrap_or_else(|| panic!("{name} in the link map"))
 }
 
 #[test]
@@ -180,12 +118,15 @@ fn x86_cleanup_hides_only_certified_bookkeeping_in_c() {
     assert!(function.iter().all(|i| !i.contains("call ")), "{function:#?}");
     let cleanup = disassemble(image, actual[0]);
     let printed = vect_db::decompile(&db, img, f);
+    // E4: the cleanup is proven and printed as the table, with no
+    // ExceptionFlow; its one funclet is a destructor tail call.
     assert!(
-        printed.value.text.contains("C++ EH: on exception, cleanup"),
-        "missing cleanup summary:\n{}\nnormal VA {func:#x}: {function:#?}\nfunclet: {cleanup:#?}",
+        printed.value.text.contains("C++ EH: exception path proven")
+            && printed.value.text.contains("C++ EH: unwind state 0 -> -1: destroy "),
+        "missing proven cleanup table:\n{}\nnormal VA {func:#x}: {function:#?}\nfunclet: {cleanup:#?}",
         printed.value.text
     );
-    assert!(printed.value.text.contains(&format!("{:#x}", actual[0])));
+    assert!(!printed.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ExceptionFlow));
     let handler = base + u64::from(frame.handler_rva);
     let mut loader = instruction(image, handler).unwrap();
     for _ in 0..8 {
@@ -226,7 +167,7 @@ fn x86_cleanup_hides_registration_for_a_static_runtime_forwarder() {
     let f = Function::new(&db, virt);
     assert_eq!(vect_db::cleanup_certificate(&db, img, f), Some(Ok(())));
     let printed = vect_db::decompile(&db, img, f);
-    assert!(printed.value.text.contains("C++ EH: on exception, cleanup"));
+    assert!(printed.value.text.contains("C++ EH: exception path proven"), "{}", printed.value.text);
     assert!(!printed.value.text.contains("__vect_fs_base"), "{}", printed.value.text);
 }
 

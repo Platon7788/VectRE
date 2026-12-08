@@ -104,7 +104,8 @@ pub(super) fn verdicts(base: u64, frame: &X86CxxFrame) -> Vec<CatchVerdict> {
     out
 }
 
-fn verdict(base: u64, handler: &CatchHandler) -> Result<(), CatchPartial> {
+/// The verdict of one clause; its addresses are `base` + RVA.
+pub(super) fn verdict(base: u64, handler: &CatchHandler) -> Result<(), CatchPartial> {
     let va = |rva: u32| base + u64::from(rva);
     match &handler.continuations {
         Continuations::NeverReturns => {}

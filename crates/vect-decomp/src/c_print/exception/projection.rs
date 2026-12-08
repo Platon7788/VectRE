@@ -18,7 +18,11 @@ pub(in crate::c_print) fn project(
     st: &Structured,
     notes: &CExceptionNotes,
 ) {
-    let CExceptionNotes::Cleanup { bookkeeping, .. } = notes else { return };
+    let bookkeeping = match notes {
+        CExceptionNotes::Cleanup { bookkeeping, .. } => bookkeeping,
+        CExceptionNotes::Proven(proven) => &proven.bookkeeping,
+        _ => return,
+    };
     if let Some(remove) = removable(lowered, st, bookkeeping) {
         for index in remove.into_iter().rev() {
             lowered.high.blocks[0].stmts.remove(index);

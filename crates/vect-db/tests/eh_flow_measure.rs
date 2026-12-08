@@ -28,7 +28,17 @@
 //! - every function whose record place rdex left unknown, with what rdex
 //!   read of its frame through `x86_cxx_frame_in` (handler, `FuncInfo`,
 //!   handler target, prologue), the function map's evidence for its start,
-//!   our CFG's blocks and its first 32 bytes.
+//!   our CFG's blocks and its first 32 bytes;
+//! - the unwind funclets rdex reads as `Body` (distinct funclets), grouped by
+//!   shape: their first 24 bytes up to the first `jmp`/`ret` with every
+//!   32-bit displacement, immediate and branch offset masked. The top 15
+//!   shapes, with counts, two example RVAs and the first one's instructions
+//!   (at most 12): what rdex could learn to classify;
+//! - the calls a catch clause's path runs on past into another clause (rdex
+//!   `FuncletExit::IntoClause`, every such exit of every clause): their
+//!   targets with counts, and for the top 3 the target's first 96 bytes and
+//!   instructions up to the first `ret` (at most 40): the throw the walk
+//!   does not know as one that does not return.
 //!
 //! Inputs, `vect_image::test_input::local_input` keys:
 //!
@@ -48,10 +58,11 @@
 //! VECTRE_EH_BASE=<before.tsv> cargo xtask measure eh_flow_measure   # on the branch
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Instant;
 
+use iced_x86::{Decoder, DecoderOptions, FlowControl};
 use vect_db::queries::{Function, cfg, functions};
 use vect_decomp::DiagnosticKind;
 
@@ -66,9 +77,12 @@ fn eh_flow_measure() {
         .unwrap();
 }
 
-/// EH note kind, from the stable comment the C view prints.
+/// EH note kind, from the stable comment the C view prints. A proven note
+/// (E4) is `Try` when it lists catch clauses, else `Cleanup`.
 fn eh_kind(text: &str) -> &'static str {
-    if text.contains("C++ EH: try/catch is not reconstructed") {
+    if text.contains("C++ EH: exception path proven") {
+        if text.contains("C++ EH: catch (") { "Try" } else { "Cleanup" }
+    } else if text.contains("C++ EH: try/catch is not reconstructed") {
         "Try"
     } else if text.contains("C++ EH: on exception, cleanup") {
         "Cleanup"
@@ -123,6 +137,8 @@ fn run() {
     let mut rows: BTreeMap<u64, Row> = BTreeMap::new();
     let mut examples: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     let mut unplaced: Vec<u64> = Vec::new();
+    let mut bodies: BTreeSet<u64> = BTreeSet::new();
+    let mut into_clause: Vec<u64> = Vec::new();
     for (i, &addr) in all.iter().enumerate() {
         {
             let f = Function::new(&db, addr);
@@ -145,7 +161,9 @@ fn run() {
             diags.dedup();
             let kind = eh_kind(text);
             if kind != "-" {
-                if !p.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ExceptionFlow) {
+                let proven = text.contains("C++ EH: exception path proven");
+                if !proven && !p.diagnostics.iter().any(|d| d.kind == DiagnosticKind::ExceptionFlow)
+                {
                     println!("EH note without ExceptionFlow {addr:#x}");
                 }
                 let k = kinds.entry(kind).or_default();
@@ -179,11 +197,26 @@ fn run() {
                             Err(r) => r.reason(),
                         };
                         *k.unwind.entry(outcome).or_default() += 1;
+                        if let Err(vect_db::UnwindRefusal::UnwindBody { funclet }) = step.action {
+                            bodies.insert(funclet);
+                        }
                     }
                     for c in &s.catches {
                         let verdict =
                             c.verdict.as_ref().map_or_else(|p| p.reason(), |_| "NeverResumes");
                         *k.catches.entry(verdict).or_default() += 1;
+                    }
+                    let into = |c: &vect_db::CatchVerdict| {
+                        matches!(
+                            c.verdict,
+                            Err(vect_db::CatchPartial::Exit {
+                                exit: vect_db::ExitKind::IntoClause,
+                                ..
+                            })
+                        )
+                    };
+                    if s.catches.iter().any(into) {
+                        into_clause.push(addr);
                     }
                 }
                 if matches!(states, Some(Err(vect_db::EhRefusal::RecordPlaceUnknown { .. }))) {
@@ -266,6 +299,8 @@ fn run() {
         }
     }
     dump_unplaced(&db, img, &unplaced);
+    dump_bodies(&db, img, &bodies);
+    dump_throws(&db, img, &into_clause);
 
     if let Some(out) = vect_image::test_input::local_input("VECTRE_EH_LIST") {
         let mut tsv = String::from("va\tdone\teh\tdiagnostics\n");
@@ -324,6 +359,157 @@ fn dump_unplaced(db: &vect_db::Database, img: vect_db::ImageInput, unplaced: &[u
             .bytes_at(va, 32)
             .map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" "));
         println!("    bytes {}", bytes.as_deref().unwrap_or("unreadable"));
+    }
+}
+
+/// The calls before the `IntoClause` exits (see the module docs).
+fn dump_throws(db: &vect_db::Database, img: vect_db::ImageInput, functions: &[u64]) {
+    use rdex::facts::FuncletExit;
+    const TOP: usize = 3;
+    const BYTES: usize = 96;
+    const LISTED: usize = 40;
+    let image = img.parsed(db);
+    let Some(pe) = image.pe() else { return };
+    let base = image.base();
+    let helpers = vect_db::crt_helpers(db, img);
+    let context = rdex::facts::CxxContext::new(pe, helpers.as_deref());
+    let decode = |va: u64| -> Option<iced_x86::Instruction> {
+        let code = image.bytes_at(va, 15)?;
+        let i = Decoder::with_ip(32, &code[..], va, DecoderOptions::NONE).decode();
+        (!i.is_invalid()).then_some(i)
+    };
+    // Target ("rva 0x…", or the slot of `call [slot]`) -> exits.
+    let mut targets: BTreeMap<String, (usize, Option<u64>)> = BTreeMap::new();
+    let (mut exits, mut no_call) = (0usize, 0usize);
+    for &va in functions {
+        let rva = u32::try_from(va - base).unwrap_or(u32::MAX);
+        let Ok(Some(frame)) = rdex::facts::x86_cxx_frame_in(pe, rva, &context) else { continue };
+        for handler in frame.try_blocks.iter().flat_map(|b| &b.handlers) {
+            let Some(walk) = &handler.funclet else { continue };
+            for exit in &walk.exits {
+                let FuncletExit::IntoClause { at, .. } = exit else { continue };
+                exits += 1;
+                // The instruction ending at `at`, read from the start of the
+                // walked range that ends there.
+                let Some(&(start, _)) = walk.extent.iter().find(|(s, e)| s < at && e >= at) else {
+                    no_call += 1;
+                    continue;
+                };
+                let (mut pc, end) = (base + u64::from(start), base + u64::from(*at));
+                let mut last = None;
+                while pc < end {
+                    let Some(i) = decode(pc) else { break };
+                    pc = i.next_ip();
+                    last = Some(i);
+                }
+                let call = last.filter(|i| pc == end && i.flow_control() == FlowControl::Call);
+                let Some(call) = call else {
+                    no_call += 1;
+                    continue;
+                };
+                let (key, body) = if call.op0_kind() == iced_x86::OpKind::Memory {
+                    (format!("[{:#x}]", call.memory_displacement32()), None)
+                } else {
+                    let t = call.near_branch_target();
+                    (format!("rva {:#x}", t - base), Some(t))
+                };
+                let slot = targets.entry(key).or_insert((0, body));
+                slot.0 += 1;
+            }
+        }
+    }
+    let mut ranked: Vec<_> = targets.iter().collect();
+    ranked.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
+    println!(
+        "IntoClause exits: {exits} in {} functions, {no_call} not after a call; call targets {}",
+        functions.len(),
+        targets.len()
+    );
+    for (key, (n, _)) in &ranked {
+        println!("  {n:>7}  {key}");
+    }
+    for (key, (n, body)) in ranked.iter().take(TOP) {
+        println!("  target {key} ({n} exits)");
+        let Some(va) = *body else { continue };
+        if let Some(bytes) = image.bytes_at(va, BYTES) {
+            let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            for row in hex.chunks(32) {
+                println!("    {}", row.join(" "));
+            }
+        }
+        let mut pc = va;
+        for _ in 0..LISTED {
+            let Some(i) = decode(pc) else {
+                println!("    {pc:#x}: (undecodable)");
+                break;
+            };
+            println!("    {pc:#x}: {i}");
+            pc = i.next_ip();
+            if i.flow_control() == FlowControl::Return {
+                break;
+            }
+        }
+    }
+}
+
+/// Shapes of the `Body` unwind funclets (see the module docs).
+fn dump_bodies(db: &vect_db::Database, img: vect_db::ImageInput, bodies: &BTreeSet<u64>) {
+    const KEY: usize = 24;
+    const SHOWN: usize = 15;
+    const LISTED: usize = 12;
+    let image = img.parsed(db);
+    let base = image.base();
+    // Shape -> funclets with it.
+    let mut shapes: BTreeMap<Vec<Option<u8>>, Vec<u64>> = BTreeMap::new();
+    let mut listing: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for &va in bodies {
+        let Some(code) = image.bytes_at(va, 64) else { continue };
+        let mut decoder = Decoder::with_ip(32, &code[..], va, DecoderOptions::NONE);
+        let mut key: Vec<Option<u8>> = Vec::new();
+        let mut text = Vec::new();
+        while decoder.can_decode() && text.len() < LISTED {
+            let start = decoder.position();
+            let i = decoder.decode();
+            if i.is_invalid() {
+                text.push("(undecodable)".to_owned());
+                break;
+            }
+            let offsets = decoder.get_constant_offsets(&i);
+            let mut masked: Vec<Option<u8>> =
+                code[start..start + i.len()].iter().map(|&b| Some(b)).collect();
+            let mut mask = |at: usize, size: usize| {
+                if size == 4 {
+                    masked[at..at + 4].fill(None);
+                }
+            };
+            if offsets.has_displacement() {
+                mask(offsets.displacement_offset(), offsets.displacement_size());
+            }
+            if offsets.has_immediate() {
+                mask(offsets.immediate_offset(), offsets.immediate_size());
+            }
+            key.extend(masked);
+            text.push(format!("{:#x}: {i}", i.ip()));
+            if matches!(i.flow_control(), FlowControl::UnconditionalBranch | FlowControl::Return) {
+                break;
+            }
+        }
+        key.truncate(KEY);
+        shapes.entry(key).or_default().push(va);
+        listing.insert(va, text);
+    }
+    let mut ranked: Vec<_> = shapes.iter().collect();
+    ranked.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(b.0)));
+    println!("Body unwind funclets: {} distinct, {} shapes", bodies.len(), shapes.len());
+    for (key, funclets) in ranked.into_iter().take(SHOWN) {
+        let hex: Vec<String> =
+            key.iter().map(|b| b.map_or_else(|| "??".to_owned(), |b| format!("{b:02x}"))).collect();
+        let examples: Vec<String> =
+            funclets.iter().take(2).map(|va| format!("rva {:#x}", va - base)).collect();
+        println!("  {:>6}  {}  e.g. {}", funclets.len(), hex.join(" "), examples.join(", "));
+        for line in &listing[&funclets[0]] {
+            println!("          {line}");
+        }
     }
 }
 

@@ -7,14 +7,17 @@
 //!   intervals, the continuations of each catch from the walk of its clause,
 //!   the prologue's form, the record's place and the handler's target). These are ground truth for the state dataflow of E2
 //!   and do not depend on the decompiler;
-//! - today's C view: the function decompiles, its EH note has the expected
-//!   kind, `ExceptionFlow` is reported and the function is not `done`.
+//! - today's C view: the function decompiles and its EH note has the
+//!   expected kind. An observed note (`Cleanup`, `Try`) reports
+//!   `ExceptionFlow` and the function is not `done`; a proven one (E4) reports
+//!   none, and `done` is then the normal path's alone.
 //!
-//! Nothing here asserts a wanted future. E4 flips the expected `done` of the
-//! proved cases (cleanup, branch, loop, prolog helper, guard, noexcept);
-//! `eh_catch_returns` (6) and `eh_catch_select` (7) continue into the
-//! function and must stay PARTIAL. x64 carries no EH note today (a false
-//! complete that E6 fixes); its twins pin that.
+//! Since E4 every cleanup shape is proven (cleanup, branch, loop, prolog
+//! helper, noexcept under /EHa). `eh_guard` waits on rdex knowing the static
+//! `_CxxThrowException` does not return (/O2), or proves nothing (/Od: each
+//! clause has a continuation); `eh_catch_returns` (6) and `eh_catch_select`
+//! (7) continue into the function and must stay PARTIAL. x64 carries no EH
+//! note today (a false complete that E6 fixes); its twins pin that.
 
 use std::collections::BTreeMap;
 
@@ -24,7 +27,7 @@ use vect_db::queries::Function;
 use vect_decomp::DiagnosticKind;
 
 use super::{build, entry};
-use Note::{Absent, Cleanup, Try};
+use Note::{Absent, Proven, Try};
 
 const FIXTURE: &str = "eh_flow";
 
@@ -34,11 +37,15 @@ enum Note {
     Cleanup,
     Try,
     Unreadable,
+    /// E4: the exception path is proven and printed as a table.
+    Proven,
     Absent,
 }
 
 fn note(text: &str) -> Note {
-    if text.contains("C++ EH: try/catch is not reconstructed") {
+    if text.contains("C++ EH: exception path proven") {
+        Note::Proven
+    } else if text.contains("C++ EH: try/catch is not reconstructed") {
         Note::Try
     } else if text.contains("C++ EH: on exception, cleanup") {
         Note::Cleanup
@@ -143,11 +150,11 @@ fn check_build(bits: u32, flags: &[&str], cases: &[Case]) -> Option<Built> {
         } else {
             None
         };
-        // Today: an EH note always carries ExceptionFlow and blocks `done`.
-        // x64 has no note at all, and these twins come out `done` (E6).
-        let today = (seen != Note::Absent) == flow
-            && (!flow || !printed.done)
-            && (bits == 32 || printed.done);
+        // An observed note carries ExceptionFlow and blocks `done`; a proven
+        // one (E4) carries none. x64 has no note at all, and these twins
+        // come out `done` (E6).
+        let flagged = !matches!(seen, Note::Absent | Note::Proven);
+        let today = flagged == flow && (!flow || !printed.done) && (bits == 32 || printed.done);
         if seen != c.note || got_facts.as_deref() != c.facts || !today {
             wrong.push(format!(
                 "{}: note {seen:?} (want {:?}), flow {flow}, done {}, facts {got_facts:?} (want {:?})",
@@ -179,10 +186,10 @@ fn prologue_calls(image: &vect_image::Image, va: u64, target: u64) -> bool {
 // Facts shared by the /O2 builds (and /O1 /GS). At /O2 the guard's three
 // catches end in `throw;` or the noreturn call: rdex says they never return.
 const O2: [Case; 7] = [
-    case("eh_multi_cleanup", Cleanup, "states 3 [-1 0 1]"),
-    case("eh_branch_state", Cleanup, "states 1 [-1]"),
-    case("eh_loop", Cleanup, "states 1 [-1]"),
-    case("eh_prolog_helper", Cleanup, "states 2 [-1 0]"),
+    case("eh_multi_cleanup", Proven, "states 3 [-1 0 1]"),
+    case("eh_branch_state", Proven, "states 1 [-1]"),
+    case("eh_loop", Proven, "states 1 [-1]"),
+    case("eh_prolog_helper", Proven, "states 2 [-1 0]"),
     case("eh_guard", Try, "states 3 [-1 0 -1]; try 0..=1/2 [N N N]"),
     // Must stay PARTIAL after E4: the catch continues in the function.
     case("eh_catch_returns", Try, "states 2 [-1 -1]; try 0..=0/1 [E1]"),
@@ -194,19 +201,19 @@ const O2: [Case; 7] = [
 // out, so rdex reports one (unreachable) continuation per guard catch as
 // `Exact`: an upper bound, not "returns". E3 proves that itself.
 const OD: [Case; 7] = [
-    case("eh_multi_cleanup", Cleanup, "states 3 [-1 0 1]"),
-    case("eh_branch_state", Cleanup, "states 1 [-1]"),
-    case("eh_loop", Cleanup, "states 1 [-1]"),
-    case("eh_prolog_helper", Cleanup, "states 2 [-1 0]"),
+    case("eh_multi_cleanup", Proven, "states 3 [-1 0 1]"),
+    case("eh_branch_state", Proven, "states 1 [-1]"),
+    case("eh_loop", Proven, "states 1 [-1]"),
+    case("eh_prolog_helper", Proven, "states 2 [-1 0]"),
     case("eh_guard", Try, "states 3 [-1 0 -1]; try 0..=1/2 [E1 E1 E1]"),
     case("eh_catch_returns", Try, "states 2 [-1 -1]; try 0..=0/1 [E1]"),
     case("eh_catch_select", Try, "states 2 [-1 -1]; try 0..=0/1 [E2]"),
 ];
 
 // `noexcept` under /EHsc registers a frame with no states: no note, as for a
-// function without EH. Under /EHa it gets one state and a cleanup note.
+// function without EH. Under /EHa it gets one state, proven.
 const NOEXCEPT_SC: Case = case("eh_noexcept", Absent, "states 0 []");
-const NOEXCEPT_A: Case = case("eh_noexcept", Cleanup, "states 1 [-1]");
+const NOEXCEPT_A: Case = case("eh_noexcept", Proven, "states 1 [-1]");
 
 fn check(flags: &[&str], cases: &[Case], noexcept: Case) -> Option<Built> {
     let mut all = cases.to_vec();

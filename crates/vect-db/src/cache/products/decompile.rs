@@ -334,7 +334,9 @@ impl Product for Decompile {
     /// 139 — F2: a variadic call's optional words end at its cleanup.
     /// 140 — F5: the version gate also decompiles witnesses (jump tables, a
     /// lent stack slot, PSRAD): the corpus digest grew, as at `Strings` 3.
-    const VERSION: u32 = 140;
+    /// 141 — EH-FLOW E4: a proven x86 C++ exception path is a comment table
+    /// with no `ExceptionFlow`; "never resumes" only on E3's verdict.
+    const VERSION: u32 = 141;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;
