@@ -76,8 +76,8 @@ pub enum RecordDisjoint {
     /// Some access goes through registers that hold no stack address on any
     /// path (the proof's `Foreign`): a pointer from an argument, a load, a
     /// call's result, a constant. That it misses the record is the C++
-    /// object-bounds assumption the state proof already rests on (see
-    /// [`super`]): such an access stays in the object its pointer names, and
+    /// object-bounds assumption the state proof already rests on (see the
+    /// `states` module): such an access stays in the object its pointer names, and
     /// no object of the program is the record. A stack address carried
     /// through memory is not followed by the dataflow, so this ground is
     /// that assumption, not the dataflow.
