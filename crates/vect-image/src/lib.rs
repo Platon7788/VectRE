@@ -174,8 +174,10 @@
 // раскрутки `TailCall`, `Delete`, `ConditionalTailCall`, `CallThenReturn`
 // (`FrameThis`, `FuncletTarget`: в образе или вне его); `TailToDtor*`
 // принимают один no-op. 52: E.11 — общий вид `Call` (аргументы
-// `FuncletArg`, `ecx` — `FuncletThis`, конец — `CallEnd`).
-const _: () = assert!(rdex::facts::FACTS_VERSION == 52);
+// `FuncletArg`, `ecx` — `FuncletThis`, конец — `CallEnd`). 53: диагностика
+// прогона эмуляции (`Emulated::stats`, `HandlerEnd`, `last_measured`) и
+// флаги `FI_*` / `EH_MAGIC_NUMBER*` в фасаде.
+const _: () = assert!(rdex::facts::FACTS_VERSION == 53);
 
 mod cancel;
 mod crt;
