@@ -2,13 +2,14 @@
 //!
 //! First supported form: one straight-line normal block, a three-word
 //! registration anchored at EBP, and a leaf unwind action. Unknown control
-//! flow, indirect accesses, and other frame layouts do not get a certificate.
+//! flow, indirect accesses, and other frame layouts do not get a certificate;
+//! each refusal names its reason ([`CleanupRefusal`]).
 
 use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
     OpKind, Register,
 };
-use rdex::facts::{UnwindAction, X86CxxFrame};
+use rdex::facts::{PrologForm, RecordAt, RecordBase, RecordGap, UnwindAction, X86CxxFrame};
 use vect_decomp::c_print::{CBookkeeping, CBookkeepingAccess as Access};
 use vect_image::Image;
 use vect_ir::Cfg;
@@ -16,74 +17,169 @@ use vect_ir::Cfg;
 const MAX_INSTRUCTIONS: usize = 96;
 const MAX_ACTIONS: usize = 16;
 const OLD_FP: i32 = -4; // EBP relative to entry ESP, after push EBP.
-const HEAD: i32 = -12; // saved FS:[0], relative to the new EBP.
-const HANDLER: i32 = -8;
-const STATE: i32 = -4;
 const RET_ADDR: i32 = 4;
 
-pub(super) fn prove(image: &Image, cfg: &Cfg, frame: &X86CxxFrame) -> Option<Vec<CBookkeeping>> {
-    let codes = normal_block(image, cfg)?;
-    let (setup, body, end) = split(&codes)?;
-    let [save_bp, set_bp, a, b, c, save_head, publish]: &[Instruction; 7] =
-        setup.try_into().ok()?;
-    let [load_head, unpublish, set_sp, restore_bp, ret]: &[Instruction; 5] = end.try_into().ok()?;
-    if push_reg(save_bp) != Some(Register::EBP)
-        || !mov_reg(set_bp, Register::EBP, Register::ESP)
-        || !mov_reg(set_sp, Register::ESP, Register::EBP)
-        || !matches!(restore_bp.mnemonic(), Mnemonic::Pop)
-        || !reg_op(restore_bp, 0, Register::EBP)
-        || !near_return(ret)
-        || !register_to_head(publish, Register::ESP)
-        || !head_to_register_from_frame(load_head)
-        || !register_to_head(unpublish, Register::ECX)
-    {
-        return None;
+/// Why the inline cleanup certificate refused a function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CleanupRefusal {
+    /// The CFG is not one block without successors.
+    NotOneBlock,
+    /// The block is empty, too long, undecodable or leaves code.
+    BlockShape,
+    /// Fewer instructions than the prologue and epilogue need.
+    TooShort,
+    /// The prologue is not `push ebp; mov ebp, esp; …; mov fs:[0], esp`,
+    /// or rdex does not report the inline form.
+    Prologue,
+    /// rdex did not measure where the record is (`RecordAt::Unknown`).
+    RecordPlaceUnknown {
+        /// Why.
+        reason: RecordGap,
+    },
+    /// The epilogue is not `mov ecx, [ebp-12]; mov fs:[0], ecx; mov esp,
+    /// ebp; pop ebp; ret`.
+    Epilogue,
+    /// The three setup words are not the head read, `-1` and the handler.
+    SetupWords,
+    /// The pushed handler is not the frame's.
+    Handler,
+    /// rdex does not report the handler's thunk going to the C++ frame
+    /// handler, or the `FuncInfo` magic is unknown (E.4).
+    HandlerThunk,
+    /// The `FuncInfo` header or unwind map is writable or too large.
+    WritableMetadata,
+    /// The frame has try blocks.
+    HasTry,
+    /// An unwind action is not a leaf destructor funclet, or a state is bad.
+    Unwind,
+    /// A state store names a state that does not exist.
+    StateOutOfRange {
+        /// The store.
+        pc: u64,
+    },
+    /// A body instruction is outside the supported plain set.
+    BodyInstruction {
+        /// The instruction.
+        pc: u64,
+    },
+    /// The saved head reaches ordinary code.
+    ChainValueUse {
+        /// The instruction that reads it.
+        pc: u64,
+    },
+    /// The saved head is still in its register at the end (it could be the
+    /// return value).
+    ChainValueLive,
+}
+
+impl CleanupRefusal {
+    /// The reason's name, without its address.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::NotOneBlock => "NotOneBlock",
+            Self::BlockShape => "BlockShape",
+            Self::TooShort => "TooShort",
+            Self::Prologue => "Prologue",
+            Self::RecordPlaceUnknown { .. } => "RecordPlaceUnknown",
+            Self::Epilogue => "Epilogue",
+            Self::SetupWords => "SetupWords",
+            Self::Handler => "Handler",
+            Self::HandlerThunk => "HandlerThunk",
+            Self::WritableMetadata => "WritableMetadata",
+            Self::HasTry => "HasTry",
+            Self::Unwind => "Unwind",
+            Self::StateOutOfRange { .. } => "StateOutOfRange",
+            Self::BodyInstruction { .. } => "BodyInstruction",
+            Self::ChainValueUse { .. } => "ChainValueUse",
+            Self::ChainValueLive => "ChainValueLive",
+        }
     }
+}
+
+type Proof<T> = Result<T, CleanupRefusal>;
+
+fn need(ok: bool, refusal: CleanupRefusal) -> Proof<()> {
+    if ok { Ok(()) } else { Err(refusal) }
+}
+
+pub(super) fn prove(image: &Image, cfg: &Cfg, frame: &X86CxxFrame) -> Proof<Vec<CBookkeeping>> {
+    use CleanupRefusal as R;
+    // Where the record's words are, by displacement from the new EBP: the
+    // rdex fact of the inline prologue (E.3).
+    need(frame.prolog.form == PrologForm::Inline, R::Prologue)?;
+    let place = match &frame.prolog.record {
+        // The certificate reads an `EBP` frame; a record from entry `ESP` is not one.
+        RecordAt::Known(place) if place.base == RecordBase::Ebp => *place,
+        RecordAt::Unknown { reason, .. } => return Err(R::RecordPlaceUnknown { reason: *reason }),
+        _ => return Err(R::Prologue),
+    };
+    let (head, handler_disp, state) = (place.next_disp, place.handler_disp, place.state_disp);
+    let codes = normal_block(image, cfg)?;
+    let (setup, body, end) = split(&codes).ok_or(R::TooShort)?;
+    let [save_bp, set_bp, a, b, c, save_head, publish]: &[Instruction; 7] =
+        setup.try_into().map_err(|_| R::TooShort)?;
+    let [load_head, unpublish, set_sp, restore_bp, ret]: &[Instruction; 5] =
+        end.try_into().map_err(|_| R::TooShort)?;
+    need(
+        push_reg(save_bp) == Some(Register::EBP)
+            && mov_reg(set_bp, Register::EBP, Register::ESP)
+            && register_to_head(publish, Register::ESP),
+        R::Prologue,
+    )?;
+    need(
+        mov_reg(set_sp, Register::ESP, Register::EBP)
+            && matches!(restore_bp.mnemonic(), Mnemonic::Pop)
+            && reg_op(restore_bp, 0, Register::EBP)
+            && near_return(ret)
+            && head_to_register_from_frame(load_head, head)
+            && register_to_head(unpublish, Register::ECX),
+        R::Epilogue,
+    )?;
 
     // Both observed compiler orders read the old head and push -1 and the
     // handler. The pushes keep their relative order; none can be substituted.
     let setup_words = [a, b, c];
-    let old = setup_words.iter().copied().find(|i| last_head_read(i).is_some())?;
-    let scratch = last_head_read(old)?;
+    let old =
+        setup_words.iter().copied().find(|i| last_head_read(i).is_some()).ok_or(R::SetupWords)?;
+    let scratch = last_head_read(old).ok_or(R::SetupWords)?;
     let [initial, handler]: [&Instruction; 2] = setup_words
         .into_iter()
         .filter(|i| i.ip() != old.ip())
         .collect::<Vec<_>>()
         .try_into()
-        .ok()?;
-    let handler_at = image.base().checked_add(u64::from(frame.handler_rva))?;
-    if push_reg(save_head) != Some(scratch)
-        || push_imm(initial) != Some(u32::MAX)
-        || push_imm(handler).map(u64::from) != Some(handler_at)
-        || !known_handler(image, frame, handler_at)
-        || !readonly_metadata(image, frame)
-        || !frame.try_blocks.is_empty()
-        || !valid_unwind(image, frame)
-    {
-        return None;
-    }
+        .map_err(|_| R::SetupWords)?;
+    let handler_at = image.base().checked_add(u64::from(frame.handler_rva)).ok_or(R::Handler)?;
+    need(
+        push_reg(save_head) == Some(scratch) && push_imm(initial) == Some(u32::MAX),
+        R::SetupWords,
+    )?;
+    need(push_imm(handler).map(u64::from) == Some(handler_at), R::Handler)?;
+    // E.4: the thunk goes to the C++ frame handler and the magic is known.
+    need(super::cxx_handler(frame).is_ok(), R::HandlerThunk)?;
+    need(readonly_metadata(image, frame), R::WritableMetadata)?;
+    need(frame.try_blocks.is_empty(), R::HasTry)?;
+    need(valid_unwind(image, frame), R::Unwind)?;
 
     let tag = |i: &Instruction, access| CBookkeeping { pc: i.ip(), access };
     let frame_off = |offset| i64::from(OLD_FP + offset);
     let mut keys = vec![
         tag(old, Access::HeadLoad),
-        tag(initial, Access::FrameStore(frame_off(STATE))),
-        tag(handler, Access::FrameStore(frame_off(HANDLER))),
-        tag(save_head, Access::FrameStore(frame_off(HEAD))),
+        tag(initial, Access::FrameStore(frame_off(state))),
+        tag(handler, Access::FrameStore(frame_off(handler_disp))),
+        tag(save_head, Access::FrameStore(frame_off(head))),
         tag(publish, Access::HeadStore),
-        tag(load_head, Access::FrameLoad(frame_off(HEAD))),
+        tag(load_head, Access::FrameLoad(frame_off(head))),
         tag(unpublish, Access::HeadStore),
     ];
     let mut initial_head_live = true;
     let mut info = InstructionInfoFactory::new();
     for inst in body {
-        if let Some(state) = state_write(inst) {
-            if !valid_state(state, frame.unwind_map.len()) {
-                return None;
-            }
-            keys.push(tag(inst, Access::FrameStore(frame_off(STATE))));
-        } else if !plain_op(image, inst) {
-            return None;
+        if let Some(value) = state_write(inst, state) {
+            need(valid_state(value, frame.unwind_map.len()), R::StateOutOfRange { pc: inst.ip() })?;
+            keys.push(tag(inst, Access::FrameStore(frame_off(state))));
+        } else {
+            need(plain_op(image, inst), R::BodyInstruction { pc: inst.ip() })?;
         }
         if initial_head_live {
             for r in info.info(inst).used_registers() {
@@ -91,14 +187,16 @@ pub(super) fn prove(image: &Image, cfg: &Cfg, frame: &X86CxxFrame) -> Option<Vec
                     continue;
                 }
                 if r.register() != scratch || r.access() != OpAccess::Write {
-                    return None; // A chain value reaches ordinary code.
+                    // A chain value reaches ordinary code.
+                    return Err(R::ChainValueUse { pc: inst.ip() });
                 }
                 initial_head_live = false;
             }
         }
     }
     // In particular, do not erase a saved head that could be the EAX return.
-    (!initial_head_live).then_some(keys)
+    need(!initial_head_live, R::ChainValueLive)?;
+    Ok(keys)
 }
 
 fn split(codes: &[Instruction]) -> Option<(&[Instruction], &[Instruction], &[Instruction])> {
@@ -107,20 +205,20 @@ fn split(codes: &[Instruction]) -> Option<(&[Instruction], &[Instruction], &[Ins
     Some((setup, body, end))
 }
 
-fn normal_block(image: &Image, cfg: &Cfg) -> Option<Vec<Instruction>> {
-    if cfg.len() != 1 {
-        return None;
-    }
-    let block = cfg.block(cfg.entry()?);
-    if !block.succs.is_empty() {
-        return None;
-    }
-    let len = usize::try_from(block.end.checked_sub(block.start)?).ok()?;
+fn normal_block(image: &Image, cfg: &Cfg) -> Proof<Vec<Instruction>> {
+    let entry = cfg.entry().filter(|_| cfg.len() == 1).ok_or(CleanupRefusal::NotOneBlock)?;
+    let block = cfg.block(entry);
+    need(block.succs.is_empty(), CleanupRefusal::NotOneBlock)?;
+    block_codes(image, block.start, block.end).ok_or(CleanupRefusal::BlockShape)
+}
+
+fn block_codes(image: &Image, start: u64, end: u64) -> Option<Vec<Instruction>> {
+    let len = usize::try_from(end.checked_sub(start)?).ok()?;
     if len == 0 || len > MAX_INSTRUCTIONS * 15 {
         return None;
     }
-    let bytes = image.bytes_at(block.start, len)?;
-    let decoder = Decoder::with_ip(32, &bytes, block.start, DecoderOptions::NONE);
+    let bytes = image.bytes_at(start, len)?;
+    let decoder = Decoder::with_ip(32, &bytes, start, DecoderOptions::NONE);
     let mut codes = Vec::new();
     for i in decoder {
         if codes.len() >= MAX_INSTRUCTIONS || !in_code(image, &i) {
@@ -128,10 +226,10 @@ fn normal_block(image: &Image, cfg: &Cfg) -> Option<Vec<Instruction>> {
         }
         codes.push(i);
     }
-    (codes.last()?.next_ip() == block.end).then_some(codes)
+    (codes.last()?.next_ip() == end).then_some(codes)
 }
 
-fn in_code(image: &Image, i: &Instruction) -> bool {
+pub(super) fn in_code(image: &Image, i: &Instruction) -> bool {
     !i.is_invalid()
         && image
             .sections()
@@ -208,14 +306,14 @@ fn register_to_head(i: &Instruction, r: Register) -> bool {
     i.mnemonic() == Mnemonic::Mov && head(i, 0) && reg_op(i, 1, r)
 }
 
-fn head_to_register_from_frame(i: &Instruction) -> bool {
+fn head_to_register_from_frame(i: &Instruction, head: i32) -> bool {
     i.mnemonic() == Mnemonic::Mov
         && reg_op(i, 0, Register::ECX)
-        && base_offset(i, 1, Register::EBP) == Some(HEAD)
+        && base_offset(i, 1, Register::EBP) == Some(head)
 }
 
-fn state_write(i: &Instruction) -> Option<i32> {
-    if i.mnemonic() != Mnemonic::Mov || base_offset(i, 0, Register::EBP) != Some(STATE) {
+fn state_write(i: &Instruction, state: i32) -> Option<i32> {
+    if i.mnemonic() != Mnemonic::Mov || base_offset(i, 0, Register::EBP) != Some(state) {
         return None;
     }
     imm(i, 1).map(|state| state as i32)
@@ -293,46 +391,6 @@ fn readonly_metadata(image: &Image, frame: &X86CxxFrame) -> bool {
     let Ok(ptr) = ptr.as_ref().try_into() else { return false };
     let unwind = u64::from(u32::from_le_bytes(ptr));
     image.is_read_only(unwind, frame.unwind_map.len() as u64 * 8)
-}
-
-fn known_handler(image: &Image, frame: &X86CxxFrame, addr: u64) -> bool {
-    // Finding FuncInfo does not identify the thunk's destination. Require
-    // this actual entry to route to the ordinary VCRuntime import.
-    let Some(mut load) = decode(image, addr) else { return false };
-    for _ in 0..8 {
-        if load.mnemonic() != Mnemonic::Nop || load.len() != 1 {
-            break;
-        }
-        let Some(next) = decode(image, load.next_ip()) else { return false };
-        load = next;
-    }
-    if load.mnemonic() != Mnemonic::Mov
-        || !reg_op(&load, 0, Register::EAX)
-        || imm(&load, 1).map(u64::from) != Some(image.base() + u64::from(frame.func_info_rva))
-    {
-        return false;
-    }
-    let Some(mut jump) = decode(image, load.next_ip()) else { return false };
-    if jump.mnemonic() != Mnemonic::Jmp {
-        return false;
-    }
-    if jump.op0_kind() == OpKind::NearBranch32 {
-        let Some(thunk) = decode(image, jump.near_branch_target()) else { return false };
-        jump = thunk;
-    }
-    if jump.mnemonic() != Mnemonic::Jmp
-        || !mem(&jump, 0, Register::DS, Register::None)
-        || jump.memory_displ_size() != 4
-    {
-        return false;
-    }
-    let slot = jump.memory_displacement64();
-    let mut imports = image.imports_slice().iter().filter(|i| i.iat_addr == slot);
-    imports.next().is_some_and(|i| {
-        !i.delay
-            && i.dll.eq_ignore_ascii_case("vcruntime140.dll")
-            && i.name.as_deref() == Some("__CxxFrameHandler3")
-    }) && imports.next().is_none()
 }
 
 fn valid_unwind(image: &Image, frame: &X86CxxFrame) -> bool {

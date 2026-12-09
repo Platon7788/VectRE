@@ -54,6 +54,7 @@ impl<'a> Builder<'a> {
             silent_stores: Vec::new(),
             indexed_loads: Vec::new(),
             indexed_stores: Vec::new(),
+            load_insns: Vec::new(),
             param_slots: ParamSlots::new(ssa, frame, abi, self_sig),
         }
     }
@@ -445,6 +446,7 @@ impl<'a> Builder<'a> {
                 let size = op.output.map(|o| self.ssa.values[o.index()].size).unwrap_or(0);
                 let class = alias_of(self.frame, op.inputs.first());
                 let load = self.intern(ExprKind::Load { addr, size, class });
+                self.load_insns.push((load, op.addr));
                 if let Some(o) = self.indexed_object(op.inputs.first()) {
                     self.indexed_loads.push((load, o));
                 }

@@ -155,7 +155,27 @@
 // файл программы и потоки; в 38 — кадры исключений x86 и данные C++ EH.
 // 41: директория отображённого PE и границы чтения имён экспортов — через фасад.
 // 42: общий бюджет запуска и ресурс типизированной остановки.
-const _: () = assert!(rdex::facts::FACTS_VERSION == 42);
+// 43–44 (2026-12-07): E.2 — продолжения catch как `Continuations`
+// (точные / не возвращаются / неизвестны с причиной); E.3 — пролог кадра
+// C++ EH x86 (`X86EhProlog`: форма и место записи). 45–46: E.4 — цель
+// переходника обработчика (`handler_target`, `X86CxxContext` читает импорты
+// один раз на образ); E.5 — разбор catch-фанклетов (протяжённость и выходы),
+// продолжения из того же обхода, импорт `_CxxThrowException` не возвращается.
+// 47–48: E.6 — место записи кадра без указателя кадра (`RecordBase`: от
+// `EBP` или от `ESP` на входе); контекст — `CxxContext` (и x64-дверь
+// `x64_cxx_func_info_in`), `CatchHandler::funclet`, выход `PastEnd`,
+// `CatchFunclet::unreached`, разрыв `IndexOutOfRange`. 49: тип, который
+// ловит catch (`CatchHandler::caught`: `CaughtType`), и
+// `adjectives_decoded()`; пока не читаются (их печатает E4). 50: E.9 —
+// статический `_CxxThrowException` узнаётся по делу (тело поднимает
+// `RaiseException` C++ без продолжения): `FuncletExit::NoReturnCall` несёт
+// `basis: NoReturnBasis`; контекст процесса — `CxxContext::with_process`
+// (модули папки дампа и их экспорты). 51: E.10 — виды фанклетов
+// раскрутки `TailCall`, `Delete`, `ConditionalTailCall`, `CallThenReturn`
+// (`FrameThis`, `FuncletTarget`: в образе или вне его); `TailToDtor*`
+// принимают один no-op. 52: E.11 — общий вид `Call` (аргументы
+// `FuncletArg`, `ecx` — `FuncletThis`, конец — `CallEnd`).
+const _: () = assert!(rdex::facts::FACTS_VERSION == 52);
 
 mod cancel;
 mod crt;

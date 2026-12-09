@@ -1,7 +1,10 @@
 //! Original machine code versus compiled emitted C on permanent audit witnesses.
 //! Synthetic PE bytes are self-contained; both /Od and /O2 must agree.
 mod calls;
+#[path = "../helpers/cxx_fixture.rs"]
+mod cxx_fixture;
 mod division_trap;
+mod eh_proven;
 mod guard_calls;
 mod indexed_frame;
 mod operations;

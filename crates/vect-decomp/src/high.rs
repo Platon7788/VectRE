@@ -331,6 +331,12 @@ pub struct HighFunc {
     /// The same for each indexed frame `Store`, by its instruction
     /// ([`Stmt::Store`] `addr_insn`), ascending.
     pub indexed_stores: Vec<(u64, IndexedObject)>,
+    /// The machine instruction of each `Load` the builder made from an SSA
+    /// load, by the load expression (a leaf the simplifier keeps by id, as
+    /// [`Self::indexed_loads`]), ascending. A load without an entry — a High
+    /// built by hand, an expression a later pass made — has no instruction:
+    /// a check that needs one fails for it (EH-FLOW E4b).
+    pub load_insns: Vec<(ExprId, u64)>,
     /// Single-width divisions the printer's narrowing built from x86
     /// double-width ones whose operands it proved extensions (`c_print`'s
     /// `narrow_divisions`), ascending: the C operation of the single width,
@@ -366,6 +372,7 @@ impl HighFunc {
             aligned_end: None,
             indexed_loads: Vec::new(),
             indexed_stores: Vec::new(),
+            load_insns: Vec::new(),
             narrow_divisions: Vec::new(),
         }
     }
@@ -415,9 +422,21 @@ impl HighFunc {
 
     /// Узел `dst` становится копией узла `src` — с тем, что о нём известно
     /// вне `exprs`: копия суженного деления ([`Self::narrow_divisions`])
-    /// тоже суженная. Единственный способ скопировать узел на месте.
+    /// тоже суженная, инструкция загрузки ([`Self::load_insns`]) — та же,
+    /// что у `src` (или никакой). Единственный способ скопировать узел на
+    /// месте.
     pub fn copy_expr(&mut self, dst: ExprId, src: ExprId) {
         self.exprs[dst.index()] = self.exprs[src.index()].clone();
+        let insn = self.load_insns.binary_search_by_key(&src.0, |(l, _)| l.0).ok();
+        let insn = insn.map(|at| self.load_insns[at].1);
+        match (self.load_insns.binary_search_by_key(&dst.0, |(l, _)| l.0), insn) {
+            (Ok(at), Some(pc)) => self.load_insns[at].1 = pc,
+            (Ok(at), None) => {
+                self.load_insns.remove(at);
+            }
+            (Err(at), Some(pc)) => self.load_insns.insert(at, (dst, pc)),
+            (Err(_), None) => {}
+        }
         let narrow = self.narrow_divisions.binary_search_by_key(&src.0, |d| d.0).is_ok();
         if narrow {
             self.mark_narrow_division(dst);
@@ -652,6 +671,7 @@ pub fn build_high_with_prototypes(
             v.dedup();
             v
         },
+        load_insns: b.load_insns,
         narrow_divisions: Vec::new(),
     };
     // Без сведений кадра печать судит по имени регистра — не смешивать.
@@ -710,6 +730,8 @@ struct Builder<'a> {
     /// [`HighFunc::indexed_loads`], [`HighFunc::indexed_stores`].
     indexed_loads: Vec<(ExprId, IndexedObject)>,
     indexed_stores: Vec<(u64, IndexedObject)>,
+    /// [`HighFunc::load_insns`].
+    load_insns: Vec<(ExprId, u64)>,
     /// Stack parameter slots and the writes reaching them: which loads are
     /// the parameter ([`ParamSlots`]).
     param_slots: ParamSlots,

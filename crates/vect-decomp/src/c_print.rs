@@ -48,7 +48,10 @@ mod defined;
 mod dispatch;
 mod environment;
 mod exception;
-pub use exception::{CBookkeeping, CBookkeepingAccess, CCatch, CExceptionNotes, CTryBlock};
+pub use exception::{
+    CArg, CBookkeeping, CBookkeepingAccess, CCallThis, CCatch, CEhProven, CExceptionNotes,
+    CProvenCatch, CResume, CTarget, CThis, CTryBlock, CUnwindAction, CUnwindStep,
+};
 mod expr;
 mod fp;
 use expr::*;
@@ -412,9 +415,7 @@ fn emit_c_impl(
     let (mut lowered, wide_ret) = lanes::lower(high, st, sig, &abi, addr);
     return_bits::project(&mut lowered.high, &lowered.returns, sig, st);
     return_bits::store_slice::fold(&mut lowered.high, st, &lowered.returns, &lowered.prologue);
-    if let Some(notes) = exception_notes {
-        exception::projection::project(&mut lowered, st, notes);
-    }
+    let shown = exception_notes.and_then(|n| exception::projection::project(&mut lowered, st, n));
     let high = &lowered.high;
     let mut p = Printer::new(abi, types, names);
     p.cap = max_bytes;
@@ -432,7 +433,7 @@ fn emit_c_impl(
     }
     p.write(crate::c_preamble::preamble(high, bits));
     if let Some(notes) = exception_notes {
-        exception::emit(&mut p, notes, addr);
+        exception::emit(&mut p, notes, addr, shown);
     }
     if let Some(data) = data.filter(|d| !d.is_empty()) {
         p.data = Some(data);

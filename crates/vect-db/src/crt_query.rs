@@ -35,6 +35,9 @@ use rdex::facts::{
     CrtHelperKind, CrtHelpers, FrameEffect, HelperBody, HelperExit, MismatchPath, SpEffect,
     X87Effect, X87Role,
 };
+// rdex names it `CxxContext`; ours below owns it with the helpers it borrows.
+use rdex::facts::CxxContext as RdexCxxContext;
+use rdex::facts::ModuleInfo;
 use vect_analysis::{CallSpEffects, FrameCallEffect, SpShift};
 use vect_ir::ImageHashMap;
 
@@ -52,6 +55,52 @@ pub fn crt_helpers(db: &dyn Db, img: ImageInput) -> Option<Arc<CrtHelpers>> {
     let symbols: Vec<(u64, String)> =
         crate::pdb_function_symbols(db, img).iter().map(|f| (f.addr, f.name.clone())).collect();
     crate::cancel::rdex(db, |cancel| image.crt_helpers(&map, &symbols, cancel)).map(Arc::new)
+}
+
+self_cell::self_cell!(
+    /// The C++ EH reading context of an image (rdex `CxxContext`,
+    /// EH-FLOW E.3–E.6): its imports, read once, joined with the image's
+    /// measured CRT helpers ([`crt_helpers`]), which it borrows.
+    pub struct CxxContext {
+        owner: Option<Arc<CrtHelpers>>,
+        #[covariant]
+        dependent: RdexCxxContext,
+    }
+);
+
+/// [`CxxContext`] of an x86 PE file, once per image; `None` for x64 and dumps
+/// without a PE. A PE file taken from a dump folder is read in its process
+/// (rdex `with_process`, EH-FLOW E.9): a direct call to the process's
+/// `kernel32!RaiseException` (a protector's bound import) is a raise too.
+/// The modules and their export tables are the folder's neighbours
+/// ([`vect_image::Neighbours`]), read once with the image.
+#[salsa::tracked(returns(ref), no_eq)]
+pub fn cxx_context(db: &dyn Db, img: ImageInput) -> Option<Arc<CxxContext>> {
+    let image = img.parsed(db);
+    let pe = image.pe().filter(|pe| !pe.is_64_bit())?;
+    let helpers = crt_helpers(db, img).clone();
+    let neighbours = image.neighbours();
+    Some(Arc::new(CxxContext::new(helpers, |helpers| {
+        let context = RdexCxxContext::new(pe, helpers.as_deref());
+        if neighbours.is_empty() {
+            return context;
+        }
+        let modules: Vec<ModuleInfo> = neighbours
+            .modules()
+            .iter()
+            .map(|m| ModuleInfo {
+                name: m.name.clone(),
+                base_address: m.base,
+                size: m.size,
+                path: Some(m.name.clone()),
+            })
+            .collect();
+        let exports_of = |base: u64| {
+            let m = neighbours.modules().iter().find(|m| m.base == base)?;
+            (!m.table().is_empty()).then(|| m.table().to_vec())
+        };
+        context.with_process(&modules, &exports_of)
+    })))
 }
 
 /// Сдвиг стека вызовом пробы: `(цель, регистр, выравнивание)` — цель

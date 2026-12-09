@@ -334,7 +334,21 @@ impl Product for Decompile {
     /// 139 — F2: a variadic call's optional words end at its cleanup.
     /// 140 — F5: the version gate also decompiles witnesses (jump tables, a
     /// lent stack slot, PSRAD): the corpus digest grew, as at `Strings` 3.
-    const VERSION: u32 = 140;
+    /// 141 — EH-FLOW E4: a proven x86 C++ exception path is a comment table
+    /// with no `ExceptionFlow`; "never resumes" only on E3's verdict.
+    /// 142 — EH-FLOW E4b: a proven function's C hides the bookkeeping E2
+    /// names (registration, restores, state stores) across blocks.
+    /// 143 — FACTS 50 (rdex E.9): a static `_CxxThrowException` ends a clause;
+    /// the table prints how each never-resuming clause ends.
+    /// 144 — EH-FLOW E4b: an access through a pointer E2 found unable to
+    /// touch the record (per pc) no longer keeps the bookkeeping visible.
+    /// 145 — EH-FLOW E11: E2 follows a certified alloca probe of a known
+    /// size (`ESP` exact, or the frame's floor for an aligning one).
+    /// 146 — EH-FLOW E12: paths that join with different EH states are a
+    /// merged state, refused only at a throw point or a touch of the state
+    /// word; an unwind funclet's call with its arguments (rdex E.11 `Call`)
+    /// is a proven step.
+    const VERSION: u32 = 146;
     const CHECK: Check = Check::Now;
     const KEEP: bool = true;
     type Value = Partial<Decompiled>;

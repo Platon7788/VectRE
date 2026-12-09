@@ -246,6 +246,22 @@ const MEASURE: &[Step] = &[
             "--nocapture",
         ],
     ),
+    // EH-FLOW E0: функции с заметкой C++ EH на `Engine.dll` владельца — по
+    // видам заметки, только `ExceptionFlow` или с другими диагностиками;
+    // TSV по функциям и сравнение двух прогонов (`VECTRE_EH_LIST`/`_BASE`).
+    step(
+        "eh_flow_measure",
+        &[
+            "test",
+            "--workspace",
+            "--release",
+            "--test",
+            "eh_flow_measure",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
     // RGN-1: папка дампа регионов владельца (AdenLand, 1,2 ГБ) — открытие,
     // прочитанное при открытии, скан всех байт, ключ папки.
     step(

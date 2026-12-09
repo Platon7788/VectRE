@@ -589,7 +589,11 @@ plain!(RdexNamesOf, 12, "rdex_names", "rnames", 2, Later, true, RdexNames);
 // F25: версия 3 — то же, 24 -> 25. F30: 4 — 25 -> 30. F30c: 5 — корпус
 // (`frames-*`, см. `Strings`). 6 — 30 -> 32. 7 — 32 -> 40. 8 — 40 -> 41.
 // 9 — 41 -> 42 (публичный бюджет эмуляции, не результат discovery).
-plain!(DiscoveryFacts, 13, "discovery_facts", "dfacts", 9, Later, true, String);
+// 10 — 42 -> 49 (EH-FLOW E.2–E.7: факты C++ EH x86, версии фактов).
+// 11 — 49 -> 50 (EH-FLOW E.9: статический `_CxxThrowException`).
+// 12 — 50 -> 51 (EH-FLOW E.10: виды фанклетов раскрутки и их цели).
+// 13 — 51 -> 52 (EH-FLOW E.11: общий вид `Call` с аргументами).
+plain!(DiscoveryFacts, 13, "discovery_facts", "dfacts", 13, Later, true, String);
 // F30c: 2 — корпус (`frames-*`, см. `Strings`). SYNC-FIX: 3 — по строке на
 // диагностику и отказы scope/C++-читателей.
 plain!(SeedNotes, 14, "seed_diagnostics", "seednote", 3, Later, true, Vec<String>);
