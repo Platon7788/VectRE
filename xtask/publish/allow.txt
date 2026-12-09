@@ -1,0 +1,36 @@
+# Пути, которые `cargo xtask publish` переносит в публичный релиз.
+# Всё, чего здесь нет, в релиз не попадает. Синтаксис — как у gitignore,
+# но от корня: `dir/` — вся папка, `*` не переходит `/`, `**` переходит,
+# `!шаблон` снова исключает, решает последнее совпадение.
+# Новый путь сюда — только после просмотра: публичный репозиторий получает
+# всё, что совпало.
+
+# Корень
+.cargo/
+.gitignore
+.git-blame-ignore-revs
+Cargo.toml
+Cargo.lock
+README.md
+AGENTS.md
+CLAUDE.md
+deny.toml
+rust-toolchain.toml
+rustfmt.toml
+
+# Код, фикстуры, инструменты
+app/
+corpus/
+crates/
+tools/
+xtask/
+
+# Документация для пользователей и участников
+docs/contributing.md
+docs/deobf.md
+docs/emulate.md
+docs/files.md
+docs/ida.md
+docs/mcp.md
+docs/profiling.md
+docs/architecture/

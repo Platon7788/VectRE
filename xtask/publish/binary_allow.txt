@@ -1,0 +1,23 @@
+# Двоичные файлы, которые может нести публичный релиз (сканер текста их не
+# читает). Двоичный файл не из этого списка — отказ публикации.
+# Синтаксис — как у allow.txt.
+
+# Иконка и звуки приложения
+app/*.ico
+app/*.png
+app/*.mp3
+
+# Корпус: собранные из своих исходников образы и их PDB
+corpus/build/*.exe
+corpus/build/*.pdb
+corpus/packed/*.exe
+corpus/strings/build/*.exe
+corpus/strings/build/*.pdb
+corpus/x87/build/*.exe
+corpus/x87/build/*.pdb
+
+# Синтетические семена фаззинга минидампов
+crates/vect-image/fuzz/seeds/minidump_open/*.dmp
+
+# Шрифты Noto (OFL)
+crates/vect-theme/assets/fonts/*.ttf

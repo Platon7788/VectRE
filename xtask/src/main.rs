@@ -9,6 +9,7 @@
 
 mod app_dir;
 mod c_diff;
+mod check_stamp;
 mod checks;
 mod compare;
 mod corpus;
@@ -21,6 +22,7 @@ mod library_guard;
 mod msf;
 mod msvc;
 mod outdated;
+mod publish;
 mod q0_source;
 mod shots;
 mod size_guard;
@@ -44,6 +46,7 @@ fn main() -> anyhow::Result<()> {
         Some("compare-ida") => ida::compare_ida(&args[1..]),
         Some("functions-audit") => functions_audit::functions_audit(&args[1..]),
         Some("outdated") => outdated::outdated(&args[1..]),
+        Some("publish") => publish::publish(&args[1..]),
         Some("q0-source") => q0_source::run(&args[1..]),
         Some("size") => size_guard::size(&args[1..]),
         Some("shots") => shots::shots(&args[1..]),
@@ -54,6 +57,12 @@ fn main() -> anyhow::Result<()> {
             );
             eprintln!("       cargo xtask q0-source [--only <corpus-name>]");
             eprintln!("       cargo xtask c-diff --base <rev>");
+            eprintln!(
+                "       cargo xtask publish [--source <ref>] [--message <text>] [--push] [--allow-unpublished-deps]"
+            );
+            eprintln!(
+                "         (release a checked private master to the public repo; dry run unless --push)"
+            );
             std::process::exit(2);
         }
     }

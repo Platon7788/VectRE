@@ -1,0 +1,21 @@
+# Просмотренные исключения сканера `cargo xtask publish`.
+# Строка: <путь> <id правила> <первые 12 hex sha256 строки без перевода строки>
+# Исключение умирает, как только строка меняется. Хэш строки N:
+#   git show master:<путь> | sed -n '<N>p' | tr -d '\r\n' | sha256sum | cut -c1-12
+# Сухой прогон печатает готовые строки для находок; добавлять — после просмотра.
+
+# .gitignore называет локальные файлы, чтобы их не закоммитить.
+.gitignore private-file ef106ebc576f
+.gitignore private-file aed73f29648b
+.gitignore private-file c8d2ed942d8a
+# Имя игнорируемого файла локальных входов тестов (не содержимое).
+crates/vect-image/src/test_input.rs private-file e48740ee6536
+# Правило для участников: где держать личные заметки.
+docs/contributing.md private-file c20ff1218f13
+
+# Синтетические байты: кодировки инструкций, UTF-16 строк и заполнитель дампа.
+crates/vect-disasm/tests/decode_test.rs hex-bytes a82ac3fccdf0
+crates/vect-lift/tests/coverage/main.rs hex-bytes 7084639b76cc
+crates/vect-mcp/tests/dump_test.rs hex-bytes 13c289325c7a
+crates/vect-ui/src/strings_window/copy.rs hex-bytes 0c6baece9c72
+crates/vect-ui/src/strings_window/copy.rs hex-bytes 112fa00ec7f5

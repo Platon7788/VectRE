@@ -639,8 +639,17 @@ fn check_targets(root: &Path) -> anyhow::Result<BTreeSet<String>> {
     Ok(all)
 }
 
+/// Полный прогон (без фильтра шагов) при успехе пишет штамп для
+/// `cargo xtask publish` (см. `check_stamp.rs`).
 pub fn check(args: &[String]) -> anyhow::Result<()> {
-    run("check", CHECK, args)
+    let root = repo_root();
+    let start = args.is_empty().then(|| crate::check_stamp::begin(&root));
+    run("check", CHECK, args)?;
+    if let Some(start) = start {
+        let strict = std::env::var(STRICT_ENV).unwrap_or_else(|_| "1".into()) == "1";
+        crate::check_stamp::finish(&root, start, strict);
+    }
+    Ok(())
 }
 
 pub fn gates(args: &[String]) -> anyhow::Result<()> {

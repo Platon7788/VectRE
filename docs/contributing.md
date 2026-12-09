@@ -22,3 +22,31 @@ checkout alone.
 
 Visibility does not change the project's licensing terms. Preserve any
 third-party license or attribution shipped with a fixture.
+
+## Releases
+
+Day-to-day work happens in a private repository. The public repository
+receives only reviewed releases, and only through `cargo xtask publish`:
+
+- Each release is one new commit on top of the public `master`. Public
+  history is never rewritten and never force-pushed. The release is
+  tagged `vectre-vN`.
+- The released commit must already be in the private `master` and carry
+  the stamp of a green full `cargo xtask check` made on a clean tree.
+- The release tree is a curated export. Only paths listed in
+  `xtask/publish/allow.txt` are included, and the dry run lists every
+  excluded path by folder for review.
+- A leak scanner reads every file in that tree. It looks for e-mail
+  addresses, user-profile paths, private network addresses, token and
+  private-key shapes, names of private local files and runs of raw
+  hex bytes. Binary files must be listed in
+  `xtask/publish/binary_allow.txt`. Reviewed exceptions are listed in
+  `xtask/publish/scan_allow.txt`, keyed to a hash of the exact line, so
+  an exception expires when that line changes. Any finding stops the
+  release.
+- The sibling emulator dependency must be a published r-emu release.
+  The release commit records the private source commit, the emulator
+  source commit and release tag, and the facts version in its trailers.
+
+Without `--push`, the command is a dry run: it prints the plan and the
+findings and changes nothing.
