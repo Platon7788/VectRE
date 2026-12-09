@@ -302,7 +302,7 @@ fn a_plain_place_means_what_it_shows() {
     for plain in [
         r"D:\work\x.exe",
         r"\\nas\work\Проект\x.exe",
-        r"\\192.168.1.4\c$\x.exe",
+        r"\\192.0.2.4\c$\x.exe",
         r"\\?\UNC\nas\work\x.exe",
     ] {
         assert!(is_plain_place(Path::new(plain)), "{plain}");
