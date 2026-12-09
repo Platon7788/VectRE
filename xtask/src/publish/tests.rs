@@ -81,8 +81,11 @@ fn commit_all(g: &Git, msg: &str) -> String {
     g.out(&["rev-parse", "HEAD"]).unwrap()
 }
 
-fn stamp(repo: &Path, sha: &str) {
-    write(repo, "target/xtask-check-pass.txt", &format!("sha={sha}\nutc=2026-01-01T00:00:00Z\n"));
+/// Штамп проверки `sha` против текущего HEAD r-emu `remu`.
+fn stamp(repo: &Path, sha: &str, remu: &Git) {
+    let remu = remu.out(&["rev-parse", "HEAD"]).unwrap();
+    let text = format!("sha={sha}\nremu64={remu}\nutc=2026-01-01T00:00:00Z\n");
+    write(repo, "target/xtask-check-pass.txt", &text);
 }
 
 /// Всё окружение релиза: r-emu (приватный и публичный), remote-ы VectRE,
@@ -140,7 +143,7 @@ impl World {
     fn checked_commit(&self, msg: &str) -> String {
         let sha = commit_all(&self.work, msg);
         self.work.out(&["push", "-q", "private", "master"]).unwrap();
-        stamp(&self.work.dir, &sha);
+        stamp(&self.work.dir, &sha, &self.remu);
         sha
     }
 
@@ -267,7 +270,7 @@ fn unchecked_or_unpushed_source_is_refused() {
     assert!(text.contains(&format!("check stamp is for {first}")), "{text}");
 
     w.work.out(&["push", "-q", "private", "master"]).unwrap();
-    stamp(&w.work.dir, &second);
+    stamp(&w.work.dir, &second, &w.remu);
     assert!(make_plan(&w.cfg()).unwrap().refusals.is_empty());
     std::fs::remove_file(crate::check_stamp::path(&w.work.dir)).unwrap();
     assert!(refusals(&make_plan(&w.cfg()).unwrap()).contains("no check stamp"));
@@ -282,6 +285,14 @@ fn unpublished_remu64_needs_the_override() {
     assert!(text.contains(&private), "{text}");
     assert!(text.contains(&w.remu_sha), "names the released source too: {text}");
     assert!(text.contains("--allow-unpublished-deps"), "{text}");
+    // The stamp was written against the released r-emu: the moved HEAD
+    // needs a fresh check, which the override does not lift.
+    assert!(text.contains("run the full check again"), "{text}");
+    let mut cfg = w.cfg();
+    cfg.allow_unpublished_deps = true;
+    assert!(refusals(&make_plan(&cfg).unwrap()).contains("run the full check again"));
+    let source = w.work.out(&["rev-parse", "HEAD"]).unwrap();
+    stamp(&w.work.dir, &source, &w.remu);
 
     let mut cfg = w.cfg();
     cfg.allow_unpublished_deps = true;

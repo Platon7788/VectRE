@@ -179,5 +179,4 @@ pub fn mask(text: &str) -> String {
 }
 
 #[cfg(test)]
-#[path = "scan_tests.rs"]
 mod tests;

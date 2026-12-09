@@ -7366,6 +7366,7 @@ dependencies = [
  "anyhow",
  "proc-macro2",
  "quote",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

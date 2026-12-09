@@ -29,6 +29,8 @@ quote.workspace        = true
 proc-macro2.workspace  = true
 # DIFF-1: parse the existing workspace lock's TOML library without edit/display features.
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+# `xtask publish`: the leak scanner and the allow-list globs.
+regex.workspace        = true
 
 [target.'cfg(windows)'.dependencies]
 # Страж диска (`disk.rs`): `GetDiskFreeSpaceExW`. Фичи — подмножество тех,

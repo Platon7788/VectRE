@@ -132,7 +132,7 @@ pub fn facts_version(source: &str) -> Option<u32> {
 /// Сопоставить HEAD с релизами (чистая функция — для тестов).
 pub fn judge(dep: &mut DepCheck, releases: &[Release], source_facts: Option<u32>) {
     let head = dep.remu_sha.to_ascii_lowercase();
-    dep.release = releases.iter().find(|r| r.sources.iter().any(|s| *s == head)).cloned();
+    dep.release = releases.iter().find(|r| r.sources.contains(&head)).cloned();
     if dep.dirty {
         dep.unpublished.push(format!(
             "../remu64 has tracked changes: the build would not be {}",

@@ -59,7 +59,8 @@ pub fn make_plan(cfg: &Config) -> anyhow::Result<Plan> {
         )),
         None => refusals.push(format!("{private_ref} is unknown")),
     }
-    match crate::check_stamp::read(&cfg.repo) {
+    let stamp = crate::check_stamp::read(&cfg.repo);
+    match &stamp {
         Some(s) if s.sha == source_sha => {}
         Some(s) => refusals.push(format!(
             "check stamp is for {} ({}), not for {source_sha}: run a full `cargo xtask check` on it",
@@ -151,6 +152,15 @@ pub fn make_plan(cfg: &Config) -> anyhow::Result<Plan> {
     // 5. Зависимость.
     let dep = deps::check(&git, &git.at(&cfg.remu_dir), &cfg.remu_url);
     refusals.extend(dep.hard.iter().cloned());
+    if let Some(s) = stamp.as_ref().filter(|s| s.sha == source_sha)
+        && s.remu64 != dep.remu_trailer()
+    {
+        refusals.push(format!(
+            "the check ran against ../remu64 {:?}, it is now {}: run the full check again",
+            s.remu64,
+            dep.remu_trailer()
+        ));
+    }
     if cfg.allow_unpublished_deps {
         warnings.extend(
             dep.unpublished.iter().map(|w| format!("{w} (allowed by --allow-unpublished-deps)")),
