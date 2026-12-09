@@ -6,16 +6,13 @@
 //! state.
 
 use iced_x86::Instruction;
+use rdex::facts::FI_EHS_FLAG;
 use vect_db::queries::Function;
 use vect_db::{EhRefusal, EhStates};
 
 use super::eh_states_neg::{code, patch};
 use super::eh_summary::frame;
 use super::{build, entry};
-
-/// `FI_EHS_FLAG` of MSVC's `ehdata.h` (`/EHs`). The facade does not export
-/// rdex's constant yet; the test names the documented value itself.
-const FI_EHS_FLAG: u32 = 0x1;
 
 const O2: [&str; 5] = ["/O2", "/GS-", "/Oy-", "/EHsc", "/MT"];
 const O2_EHA: [&str; 5] = ["/O2", "/GS-", "/Oy-", "/EHa", "/MT"];

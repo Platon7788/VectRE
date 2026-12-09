@@ -89,11 +89,6 @@ pub(super) fn step(
     after(found, &before, m, i)
 }
 
-/// `FI_EHS_FLAG` of MSVC's `ehdata.h`: the function was compiled with
-/// `/EHs`. rdex defines it, but its facade (`rdex::facts`) does not export it
-/// yet. Replace this with the facade's constant once it does.
-const FI_EHS_FLAG: u32 = 0x1;
-
 /// Whether `i` may be a throw point, for a merged state ([`State`]).
 ///
 /// A call always is. Under `/EHs` (the frame's `FuncInfo` says
@@ -119,7 +114,7 @@ fn may_raise(
     if matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
         return true;
     }
-    let synchronous = ctx.frame.flags & FI_EHS_FLAG != 0;
+    let synchronous = ctx.frame.flags & rdex::facts::FI_EHS_FLAG != 0;
     if synchronous {
         return false;
     }
