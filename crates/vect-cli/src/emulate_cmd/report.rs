@@ -1,14 +1,16 @@
-//! Report typed outcomes without sending guest-controlled strings to stdout.
+//! Report typed outcomes. Guest names reach stdout only through the run
+//! report's filter (`GuestText`): a safe character set, cut and marked.
 
 use std::io::Write;
 
 use anyhow::Result;
-use rdex::facts::{BudgetResource, ProbeEnding};
-use vect_image::emulate::Outcome;
+use vect_image::emulate::report::{Quality, Row, Section, Stop};
+use vect_image::emulate::{Outcome, Returned};
 
 pub(super) fn write(out: &mut impl Write, observed: &Outcome) -> Result<()> {
-    let (ending, steps) = match observed {
-        Outcome::Returned { register, value, steps, buffers } => {
+    let steps = observed.steps();
+    match &observed.returned {
+        Some(Returned { register, value, buffers }) => {
             writeln!(out, "returned {register}={value:#x} steps={steps}")?;
             for buffer in buffers {
                 write!(out, "buffer arg={} hex=", buffer.argument)?;
@@ -17,64 +19,83 @@ pub(super) fn write(out: &mut impl Write, observed: &Outcome) -> Result<()> {
                 }
                 writeln!(out, " bytes={} shown={}", buffer.len, buffer.bytes.len())?;
             }
-            return Ok(());
         }
-        Outcome::Stopped { ending, steps } => (ending, steps),
-    };
+        None => stopped(out, &observed.report.exact.stop, steps)?,
+    }
+    rows(out, &observed.report.rows())
+}
 
-    match ending {
-        ProbeEnding::StepLimit { .. } => {
-            writeln!(out, "stopped reason=instruction_limit source=call_limit steps={steps}")?;
+/// The first line of a stop: its reason and where.
+fn stopped(out: &mut impl Write, stop: &Stop, steps: u64) -> Result<()> {
+    write!(out, "stopped reason={}", stop.reason())?;
+    match stop {
+        Stop::InstructionLimit { .. } => write!(out, " source=call_limit")?,
+        Stop::Budget { resource, limit, spent, .. } => write!(
+            out,
+            " source=engine_budget limit={limit} spent={spent} unit={}",
+            resource.unit()
+        )?,
+        _ => {}
+    }
+    if let Some(at) = stop.at() {
+        write!(out, " at={at:#x}")?;
+    }
+    writeln!(out, " steps={steps}")?;
+    Ok(())
+}
+
+/// Every row of the run report, by section.
+pub(super) fn rows(out: &mut impl Write, rows: &[Row]) -> Result<()> {
+    for section in Section::ALL {
+        let mut first = true;
+        for row in rows.iter().filter(|r| r.section == section) {
+            if first {
+                writeln!(out, "[{}]", section.name())?;
+                first = false;
+            }
+            let value = row.value.display();
+            match row.quality {
+                Quality::Exact => writeln!(out, "  {:<26} {value}", row.key)?,
+                q => writeln!(out, "  {:<26} {value}  [{}]", row.key, q.name())?,
+            }
         }
-        ProbeEnding::BudgetExhausted { at, resource, limit, spent, .. } => {
-            writeln!(
-                out,
-                "stopped reason={} source=engine_budget at={at:#x} limit={limit} spent={spent} unit={} steps={steps}",
-                budget_reason(*resource),
-                resource.unit()
-            )?;
-        }
-        ProbeEnding::StoppedAtUnmodelledImport { call_site, .. }
-        | ProbeEnding::StoppedAtUnboundSlot { call_site, .. } => {
-            writeln!(out, "stopped reason=unmodelled_import at={call_site:#x} steps={steps}")?;
-        }
-        ProbeEnding::UnmappedAccess { at, address, .. } => {
-            writeln!(
-                out,
-                "stopped reason=unmapped_access at={at:#x} address={address:#x} steps={steps}"
-            )?;
-        }
-        ProbeEnding::WorkLimit { at, count, .. } => {
-            writeln!(out, "stopped reason=work_limit at={at:#x} count={count} steps={steps}")?;
-        }
-        ProbeEnding::GuestException { at, code, .. } => {
-            writeln!(
-                out,
-                "stopped reason=guest_exception at={at:#x} code={code:#x} steps={steps}"
-            )?;
-        }
-        ProbeEnding::FastFail { at, code, .. } => {
-            writeln!(out, "stopped reason=fast_fail at={at:#x} code={code:#x} steps={steps}")?;
-        }
-        ProbeEnding::UnsupportedInstruction { at, .. } => {
-            writeln!(out, "stopped reason=unsupported_instruction at={at:#x} steps={steps}")?;
-        }
-        ProbeEnding::EnvironmentRefused { at, .. } | ProbeEnding::ShimRefused { at, .. } => {
-            writeln!(out, "stopped reason=guest_environment at={at:#x} steps={steps}")?;
-        }
-        ProbeEnding::EngineStopped { at, .. } => {
-            writeln!(out, "stopped reason=engine at={at:#x} steps={steps}")?;
-        }
-        _ => writeln!(out, "stopped reason=no_return steps={steps}")?,
     }
     Ok(())
 }
 
-fn budget_reason(resource: BudgetResource) -> &'static str {
-    match resource {
-        BudgetResource::Instructions => "instruction_limit",
-        BudgetResource::WallTime => "wall_limit",
-        BudgetResource::Calls => "call_limit",
-        BudgetResource::HostMemory => "host_memory_limit",
+#[cfg(test)]
+mod tests {
+    use vect_image::emulate::{Outcome, Report, Stop};
+
+    /// Stdout carries every row the MCP receipt and the GUI carry.
+    #[test]
+    fn every_report_row_is_printed() {
+        let stop = Stop::UnmodelledImport {
+            name: vect_image::emulate::report::GuestText::new("Evil[2J"),
+            libraries: Vec::new(),
+            call_site: 0x401000,
+            by_dispatcher: false,
+        };
+        let observed = Outcome { returned: None, report: Box::new(Report::sample(stop, 20)) };
+        let mut out = Vec::new();
+        super::write(&mut out, &observed).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.starts_with(
+                "stopped reason=unmodelled_import at=0x401000 steps=20
+"
+            ),
+            "{text}"
+        );
+        for row in observed.report.rows() {
+            let line = format!("  {:<26} {}", row.key, row.value.display());
+            assert!(
+                text.lines().any(|l| l.starts_with(&line)),
+                "{line}
+{text}"
+            );
+        }
+        assert!(!text.contains(''), "guest text is filtered");
+        assert!(text.contains("[measured]"));
     }
 }

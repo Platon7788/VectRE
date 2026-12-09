@@ -43,6 +43,46 @@ backing bytes for guest mappings, not total process memory. Limits outside
 the supported range are refused, not silently clamped. It runs once,
 without retry.
 
+## Run report
+
+Every run that started, returned or not, carries a run report. The GUI
+shows it under the result, MCP puts it in the receipt as `diagnostics`,
+and the CLI prints it after the first line. All three show the same rows,
+grouped by section:
+
+- **verdict**: why the run stopped (`stop.reason`) and where. Each of
+  rdex's endings keeps its own reason, for example `exited`,
+  `reached_address`, `written_code`, `stack_out_of_range`, `fast_fail`,
+  `unbound_import_slot` and `shim_refused`. An ending this build does not
+  know is `unrecognised_ending`, never a guess.
+- **steps**: instructions in total, the guest's own, and API steps.
+- **limits**: used of each limit of the call: instructions, data
+  accesses, bytes written, the commit peak, the written-range list, and
+  listed calls.
+- **speed**: setup and run wall time, steps per second, decoder runs,
+  slow fetches, and the environment's budget spent (setup included).
+- **coverage**: distinct instruction addresses, how many lie in the
+  image's code, and the most executed ones.
+- **calls**: API calls counted exactly, even past the listing limit, by
+  answer model. `calls.placeholder` counts calls answered without a model
+  of the API; a result that depends on them is a guess.
+- **writes**: written ranges and bytes, and bytes written into the
+  image's code (self-modifying code).
+- **exceptions**: handler runs and how each ended.
+- **registers**: the general registers where the run stopped. These are
+  not a result; only `returned` has one.
+- **stamp**: the VectRE version, the facts version, and the `../remu64`
+  commit this build compiled against (`-dirty` with tracked edits at
+  build time, `unknown` without a checkout).
+
+Each row has a quality: `exact` (counted, the same for two runs of the
+same call), `measured` (timed or engine-dependent), `truncated` (exact
+for what was kept, but a limit cut part of it) or `unknown` (not known
+for this run; never shown as zero). Names from the analysed binary
+(imports, libraries, mnemonics) pass a filter: characters outside
+letters, digits and `_.#@?$<>:~-` become `?`, names are cut at 96
+characters, and an altered name ends with `~`.
+
 For `emulate_request`, `emulate_status`, and operator-enabled `emulate_once`,
 see [MCP tools for one PE call](mcp.md#предложение-запуска-pe-функции).
 

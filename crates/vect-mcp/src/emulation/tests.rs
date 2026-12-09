@@ -1,6 +1,6 @@
 use super::*;
 use vect_image::emulate::budget::RequestedLimits;
-use vect_image::emulate::{Argument, BufferPreview};
+use vect_image::emulate::{Argument, BufferPreview, Report, Returned, Stop};
 
 fn input() -> (Request, ValidatedLimits) {
     let limits =
@@ -19,11 +19,13 @@ fn input() -> (Request, ValidatedLimits) {
 }
 
 fn returned() -> Result<Outcome, Refusal> {
-    Ok(Outcome::Returned {
-        register: "eax",
-        value: 42,
-        steps: 2,
-        buffers: vec![BufferPreview { argument: 1, len: 512, bytes: vec![0xAA; 512] }],
+    Ok(Outcome {
+        returned: Some(Returned {
+            register: "eax",
+            value: 42,
+            buffers: vec![BufferPreview { argument: 1, len: 512, bytes: vec![0xAA; 512] }],
+        }),
+        report: Box::new(Report::sample(Stop::Returned, 2)),
     })
 }
 

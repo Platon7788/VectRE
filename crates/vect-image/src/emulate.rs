@@ -5,9 +5,11 @@
 mod args;
 pub mod budget;
 mod refusal;
+pub mod report;
 
 pub use args::{Argument, parse_argument};
 pub use refusal::Refusal;
+pub use report::{Report, Stop};
 
 use std::time::Duration;
 
@@ -66,11 +68,28 @@ pub struct BufferPreview {
     pub bytes: Vec<u8>,
 }
 
-/// A return is not inferred from partial registers or bytes after a stop.
+/// The value of a confirmed return.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome {
-    Returned { register: &'static str, value: u64, steps: u64, buffers: Vec<BufferPreview> },
-    Stopped { ending: ProbeEnding, steps: u64 },
+pub struct Returned {
+    pub register: &'static str,
+    pub value: u64,
+    pub buffers: Vec<BufferPreview>,
+}
+
+/// What a run did. A return is not inferred from partial registers or bytes
+/// after a stop: `returned` is set only when the function returned, and the
+/// report's registers are where the run stopped, not a result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    pub returned: Option<Returned>,
+    pub report: Box<Report>,
+}
+
+impl Outcome {
+    /// Instructions executed, API steps included.
+    pub fn steps(&self) -> u64 {
+        self.report.exact.steps.total
+    }
 }
 
 /// Run against an already parsed PE. Nothing reopens its original path.
@@ -204,9 +223,15 @@ fn run_process(
     }
     let mut guest = EmulationEnvironment::new(&process, image, &options)?;
     let observed = guest.call(&call, &options)?;
-    let steps = observed.steps;
+    let base = image.base();
+    let is_code = |va: u64| {
+        va.checked_sub(base)
+            .and_then(|rva| u32::try_from(rva).ok())
+            .is_some_and(|rva| image.is_code_rva(rva))
+    };
+    let report = Box::new(report::build(&observed, guest.last_measured(), is_code));
     if observed.ending != ProbeEnding::Returned {
-        return Ok(Outcome::Stopped { ending: observed.ending, steps });
+        return Ok(Outcome { returned: None, report });
     }
 
     let regs = observed.result.ok_or(Refusal::MissingReturnRegister)?;
@@ -228,7 +253,7 @@ fn run_process(
             Ok(BufferPreview { argument, len, bytes })
         })
         .collect::<Result<_, _>>()?;
-    Ok(Outcome::Returned { register, value, steps, buffers })
+    Ok(Outcome { returned: Some(Returned { register, value, buffers }), report })
 }
 
 fn abi(asked: Option<Convention>, x64: bool) -> Option<ProbeAbi> {

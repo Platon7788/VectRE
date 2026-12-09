@@ -67,8 +67,11 @@ fn the_gui_worker_only_returns_42_after_the_return_instruction() {
         wait_for_worker(&mut state);
         state.dialog.take().unwrap().result.unwrap()
     };
-    assert!(matches!(run(1000), Completion::Answer(Ok(Outcome::Returned { value: 42, .. }))));
-    assert!(matches!(run(2), Completion::Answer(Ok(Outcome::Stopped { .. }))));
+    assert!(matches!(
+        run(1000),
+        Completion::Answer(Ok(Outcome { returned: Some(Returned { value: 42, .. }), .. }))
+    ));
+    assert!(matches!(run(2), Completion::Answer(Ok(Outcome { returned: None, .. }))));
 }
 
 #[test]
@@ -129,7 +132,7 @@ fn reviewing_a_remote_request_cannot_start_execution_without_run() {
     assert!(!proposal.is_pending());
     assert!(matches!(
         state.dialog.as_ref().unwrap().result,
-        Some(Completion::Answer(Ok(Outcome::Returned { value: 42, .. })))
+        Some(Completion::Answer(Ok(Outcome { returned: Some(Returned { value: 42, .. }), .. })))
     ));
 }
 

@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui_modal::Modal;
-use rdex::facts::{BudgetResource, ProbeEnding, probe_from_flag};
+use rdex::facts::probe_from_flag;
 use vect_image::Image;
 use vect_image::emulate::budget::{LimitResource, RequestedLimits, ValidatedLimits};
 use vect_image::emulate::{
-    Convention, MAX_ARGUMENTS, MAX_STEPS, Outcome, Refusal, Request, parse_argument,
+    Convention, MAX_ARGUMENTS, MAX_STEPS, Outcome, Refusal, Request, Returned, parse_argument,
     run_image_with_limits,
 };
 use vect_mcp::EmulationProposal;
@@ -19,6 +19,7 @@ use super::App;
 use crate::i18n::{Key, Locale};
 
 mod mcp;
+mod report;
 #[cfg(test)]
 mod tests;
 
@@ -482,55 +483,37 @@ impl Target {
 
 fn show_result(ui: &mut egui::Ui, loc: Locale, result: &Completion) {
     match result {
-        Completion::Answer(Ok(Outcome::Returned { register, value, steps, buffers })) => {
-            ui.strong(loc.t(Key::EmulateReturned));
-            ui.monospace(format!("{register} = {value:#x}"));
-            instructions(ui, loc, *steps);
-            if !buffers.is_empty() {
-                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
-                    for buffer in buffers {
-                        ui.label(
-                            loc.t(Key::EmulateBuffer)
-                                .replace("{n}", &buffer.argument.to_string())
-                                .replace("{shown}", &buffer.bytes.len().to_string())
-                                .replace("{len}", &buffer.len.to_string()),
-                        );
-                        let mut hex = String::new();
-                        for byte in &buffer.bytes {
-                            let _ = write!(hex, "{byte:02x} ");
+        Completion::Answer(Ok(Outcome { returned, report: run })) => {
+            let steps = run.exact.steps.total;
+            if let Some(Returned { register, value, buffers }) = returned {
+                ui.strong(loc.t(Key::EmulateReturned));
+                ui.monospace(format!("{register} = {value:#x}"));
+                instructions(ui, loc, steps);
+                if !buffers.is_empty() {
+                    egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                        for buffer in buffers {
+                            ui.label(
+                                loc.t(Key::EmulateBuffer)
+                                    .replace("{n}", &buffer.argument.to_string())
+                                    .replace("{shown}", &buffer.bytes.len().to_string())
+                                    .replace("{len}", &buffer.len.to_string()),
+                            );
+                            let mut hex = String::new();
+                            for byte in &buffer.bytes {
+                                let _ = write!(hex, "{byte:02x} ");
+                            }
+                            ui.monospace(hex.trim_end());
                         }
-                        ui.monospace(hex.trim_end());
-                    }
-                });
-            }
-        }
-        Completion::Answer(Ok(Outcome::Stopped { ending, steps })) => {
-            ui.strong(loc.t(Key::EmulateStopped));
-            match ending {
-                ProbeEnding::BudgetExhausted { at, resource, limit, spent, .. } => {
-                    ui.label(loc.t(match resource {
-                        BudgetResource::Instructions => Key::EmulateStepLimit,
-                        BudgetResource::WallTime => Key::EmulateWallLimit,
-                        BudgetResource::Calls => Key::EmulateCallLimit,
-                        BudgetResource::HostMemory => Key::EmulateMemoryLimit,
-                    }));
-                    ui.monospace(format!("{at:#x} · {spent}/{limit} {}", resource.unit()));
+                    });
                 }
-                other => {
-                    ui.label(loc.t(match other {
-                        ProbeEnding::StepLimit { .. } => Key::EmulateStepLimit,
-                        ProbeEnding::GuestException { .. } | ProbeEnding::FastFail { .. } => {
-                            Key::EmulateGuestException
-                        }
-                        ProbeEnding::UnmappedAccess { .. } => Key::EmulateUnmapped,
-                        ProbeEnding::UnsupportedInstruction { .. } => Key::EmulateUnsupported,
-                        ProbeEnding::StoppedAtUnmodelledImport { .. }
-                        | ProbeEnding::StoppedAtUnboundSlot { .. } => Key::EmulateImport,
-                        _ => Key::EmulateOtherStop,
-                    }));
-                }
+            } else {
+                let stop = &run.exact.stop;
+                ui.strong(loc.t(Key::EmulateStopped));
+                ui.label(report::stop_label(loc, stop));
+                ui.weak(loc.t(Key::EmulateReasonCode).replace("{reason}", stop.reason()));
+                instructions(ui, loc, steps);
             }
-            instructions(ui, loc, *steps);
+            report::show(ui, loc, &run.rows(), false);
         }
         Completion::Answer(Err(Refusal::Cancelled)) => {
             ui.strong(loc.t(Key::EmulateCancelled));

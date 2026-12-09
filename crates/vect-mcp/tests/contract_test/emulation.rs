@@ -74,11 +74,16 @@ pub(crate) async fn check(
     assert!(proposal.mark_running());
     let running = checked(live, schemas, seen, "emulate_status", ticket.clone()).await;
     assert_eq!(running["decision"], "running");
-    assert!(proposal.complete(Ok(vect_image::emulate::Outcome::Returned {
-        register: "rax",
-        value: 42,
-        steps: 2,
-        buffers: Vec::new(),
+    assert!(proposal.complete(Ok(vect_image::emulate::Outcome {
+        returned: Some(vect_image::emulate::Returned {
+            register: "rax",
+            value: 42,
+            buffers: Vec::new(),
+        }),
+        report: Box::new(vect_image::emulate::Report::sample(
+            vect_image::emulate::Stop::Returned,
+            2
+        )),
     })));
     let done = checked(live, schemas, seen, "emulate_status", ticket).await;
     assert_eq!(done["decision"], "returned");

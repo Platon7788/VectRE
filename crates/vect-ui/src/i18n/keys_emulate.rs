@@ -55,6 +55,21 @@ macro_rules! emulate_keys {
             EmulateBudgetWall => ("Время, мс", "Time, ms"),
             EmulateBudgetCalls => ("Вызовы API", "API calls"),
             EmulateBudgetBacking => ("Память хоста для гостя, байт", "Guest backing memory, bytes"),
+            EmulateReport => ("Диагностика прогона", "Run report"),
+            EmulateReasonCode => ("Код причины: {reason}", "Reason code: {reason}"),
+            EmulateSectionVerdict => ("Итог и место остановки", "Verdict and stop"),
+            EmulateSectionSteps => ("Инструкции", "Instructions"),
+            EmulateSectionLimits => ("Лимиты: израсходовано из", "Limits: used of"),
+            EmulateSectionSpeed => ("Скорость (замер)", "Speed (measured)"),
+            EmulateSectionCoverage => ("Покрытие кода", "Code coverage"),
+            EmulateSectionCalls => ("Вызовы API", "API calls"),
+            EmulateSectionWrites => ("Запись в память", "Memory writes"),
+            EmulateSectionExceptions => ("Исключения", "Exceptions"),
+            EmulateSectionRegisters => ("Регистры в точке остановки (не результат)", "Registers at the stop (not a result)"),
+            EmulateSectionStamp => ("Версии", "Versions"),
+            EmulateQualityMeasured => ("замер", "measured"),
+            EmulateQualityTruncated => ("усечено", "truncated"),
+            EmulateQualityUnknown => ("неизвестно", "unknown"),
             $($($more)*)?
         }
     };
