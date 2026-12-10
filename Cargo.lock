@@ -6105,6 +6105,7 @@ dependencies = [
  "vect-print",
  "vect-project",
  "vect-symbols",
+ "vect-symsrv",
  "vect-types",
  "vect-vir-interp",
 ]
@@ -6290,6 +6291,13 @@ version = "0.1.0"
 dependencies = [
  "pdb2 0.11.0",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "vect-symsrv"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
