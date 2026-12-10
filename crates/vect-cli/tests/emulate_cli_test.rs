@@ -156,7 +156,7 @@ fn rejects_invalid_requests_and_never_uses_other_commands_disk_options() {
         ("invalid decimal", &["--arg", "2a"]),
         ("invalid hex bytes", &["--arg", "hex:1"]),
         ("invalid step budget", &["--steps", "0"]),
-        ("above the step ceiling", &["--steps", "200000001"]),
+        ("above the step ceiling", &["--steps", "10000001"]),
         ("disk profile", &["--prof", "profile.prof"]),
         ("extra measurement read", &["--perf"]),
         ("raw-region settings", &["--base", "0x400000", "--bits", "64"]),

@@ -237,7 +237,7 @@ mod tests {
             assert!(!error.contains(&token), "{error}");
             assert!(!error.contains("private-name"), "{error}");
         }
-        for steps in ["0", "200000001"] {
+        for steps in ["0", "10000001"] {
             assert!(
                 Cli::try_parse_from(["vectre", "fixture.exe", "401000", "--steps", steps]).is_err()
             );
