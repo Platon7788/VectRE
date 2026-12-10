@@ -29,7 +29,7 @@ pub(super) fn write(out: &mut impl Write, observed: &Outcome) -> Result<()> {
 fn stopped(out: &mut impl Write, stop: &Stop, steps: u64) -> Result<()> {
     write!(out, "stopped reason={}", stop.reason())?;
     match stop {
-        Stop::InstructionLimit { .. } => write!(out, " source=call_limit")?,
+        Stop::InstructionLimit { .. } => write!(out, " source=call_steps")?,
         Stop::Budget { resource, limit, spent, .. } => write!(
             out,
             " source=engine_budget limit={limit} spent={spent} unit={}",

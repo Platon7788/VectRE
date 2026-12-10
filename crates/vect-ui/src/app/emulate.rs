@@ -1,6 +1,5 @@
 //! A single explicit guest call, on the immutable PE the user has open.
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -10,21 +9,27 @@ use rdex::facts::probe_from_flag;
 use vect_image::Image;
 use vect_image::emulate::budget::{LimitResource, RequestedLimits, ValidatedLimits};
 use vect_image::emulate::{
-    Convention, DEFAULT_STEPS, MAX_ARGUMENTS, MAX_STEPS, Outcome, Refusal, Request, Returned,
-    parse_argument, run_image_with_limits,
+    Convention, DEFAULT_STEPS, MAX_ARGUMENTS, MAX_STEPS, Outcome, Refusal, Request,
+    format_argument, parse_argument, run_image_with_limits,
 };
 use vect_mcp::EmulationProposal;
 
 use super::App;
 use crate::i18n::{Key, Locale};
 
+mod explain;
 mod mcp;
-mod report;
 #[cfg(test)]
 mod tests;
+mod view;
+
+use explain::{OBJECT_BYTES, Retry};
+use view::{RunView, ViewAction};
 
 const MODAL: &str = "vect_emulate_function";
 const MAX_INPUT_BYTES: usize = 132 * 1024;
+/// Окон результатов сразу, не больше: старейшее уходит.
+const MAX_VIEWS: usize = 6;
 
 #[derive(Clone)]
 struct Target {
@@ -56,6 +61,9 @@ struct Job {
     cancel: Arc<AtomicBool>,
     rx: Receiver<Completion>,
     proposal: Option<Arc<EmulationProposal>>,
+    /// Исполняемый запрос и бюджет — окну результата для повтора.
+    request: Request,
+    limits: ValidatedLimits,
 }
 
 impl Drop for Job {
@@ -69,6 +77,9 @@ pub(super) struct Emulation {
     dialog: Option<Dialog>,
     inflight: Option<Job>,
     pending: Option<mcp::Pending>,
+    /// Окна результатов, старейшее первым.
+    views: Vec<RunView>,
+    next_view: u64,
 }
 
 impl App {
@@ -124,6 +135,62 @@ impl App {
         self.poll_emulation();
         let loc = self.locale();
         self.emulation.show(ctx, loc);
+        self.show_emulation_views(ctx, loc);
+    }
+
+    /// Окна результатов и то, что они попросили.
+    fn show_emulation_views(&mut self, ctx: &egui::Context, loc: Locale) {
+        let mut asked = Vec::new();
+        let currents: Vec<bool> = self
+            .emulation
+            .views
+            .iter()
+            .map(|view| {
+                let t = &view.target;
+                self.emulation_image(t.id, t.entry)
+                    .is_some_and(|image| Arc::ptr_eq(image, &t.image))
+            })
+            .collect();
+        for (view, current) in self.emulation.views.iter_mut().zip(currents) {
+            if let Some(action) = view.show(ctx, loc, current) {
+                asked.push((view.id, action, current));
+            }
+        }
+        self.emulation.views.retain(|view| view.open);
+        for (id, action, current) in asked {
+            match action {
+                ViewAction::Jump(va) if current => {
+                    let Some(tab) =
+                        self.emulation.views.iter().find(|v| v.id == id).map(|v| v.target.id)
+                    else {
+                        continue;
+                    };
+                    if self.view.current_tab() != Some(tab) {
+                        let _ = self.view.select_tab(tab);
+                    }
+                    self.jump_to_va(va);
+                }
+                ViewAction::Jump(_) => {}
+                ViewAction::Retry(retry) => {
+                    if self.emulation.inflight.is_some() {
+                        continue;
+                    }
+                    let Some(view) = self.emulation.views.iter().find(|v| v.id == id) else {
+                        continue;
+                    };
+                    let t = &view.target;
+                    let current = self
+                        .emulation_image(t.id, t.entry)
+                        .is_some_and(|image| Arc::ptr_eq(image, &t.image));
+                    if current {
+                        let dialog = retry_dialog(view, retry);
+                        self.emulation.close_dialog();
+                        self.emulation.dialog = Some(dialog);
+                    }
+                }
+                ViewAction::Copied => self.toasts.push_info(loc.t(Key::EmuReportCopied).to_owned()),
+            }
+        }
     }
 
     pub(super) fn poll_emulation(&mut self) {
@@ -195,6 +262,7 @@ impl Emulation {
     }
 
     pub(super) fn forget_image(&mut self, id: u64) {
+        self.views.retain(|view| view.target.id != id);
         if self.pending.as_ref().is_some_and(|pending| pending.target.id == id) {
             self.expire_pending();
         }
@@ -232,14 +300,41 @@ impl Emulation {
                 }
             }
         }
-        if let Some(dialog) = &mut self.dialog
-            && dialog.target.id == job.target.id
-            && dialog.target.entry == job.target.entry
-            && Arc::ptr_eq(&dialog.target.image, &job.target.image)
-        {
-            dialog.result = Some(completion);
+        let Some(job) = self.inflight.take() else { return };
+        let ours = self.dialog.as_ref().is_some_and(|dialog| {
+            dialog.target.id == job.target.id
+                && dialog.target.entry == job.target.entry
+                && Arc::ptr_eq(&dialog.target.image, &job.target.image)
+        });
+        if !ours {
+            return;
         }
-        self.inflight = None;
+        match completion {
+            // Прогон состоялся: результат — в своём окне, форма закрыта
+            // (одобрение агента исполнено, отклонять нечего).
+            Completion::Answer(Ok(outcome)) => {
+                self.dialog = None;
+                self.next_view += 1;
+                let by_agent = job.proposal.is_some();
+                let view = RunView::new(
+                    self.next_view,
+                    job.target.clone(),
+                    job.request.clone(),
+                    job.limits,
+                    outcome,
+                    by_agent,
+                );
+                if self.views.len() >= MAX_VIEWS {
+                    self.views.remove(0);
+                }
+                self.views.push(view);
+            }
+            other => {
+                if let Some(dialog) = &mut self.dialog {
+                    dialog.result = Some(other);
+                }
+            }
+        }
     }
 
     fn start(&mut self, ctx: &egui::Context, loc: Locale) {
@@ -272,6 +367,7 @@ impl Emulation {
         let (tx, rx) = mpsc::channel();
         let repaint = ctx.clone();
         let worker_proposal = proposal.as_ref().map(Arc::clone);
+        let executed = request.clone();
         match std::thread::Builder::new().name("vectre-emulate".into()).spawn(move || {
             // A named credential may be revoked after its MCP request but
             // before the human clicks Run. Check its exact authenticated
@@ -285,7 +381,10 @@ impl Emulation {
             let _ = tx.send(completion);
             repaint.request_repaint();
         }) {
-            Ok(_) => self.inflight = Some(Job { target, cancel, rx, proposal }),
+            Ok(_) => {
+                self.inflight =
+                    Some(Job { target, cancel, rx, proposal, request: executed, limits });
+            }
             Err(_) => {
                 if let Some(proposal) = proposal {
                     proposal.complete(Err(Refusal::Emulator));
@@ -481,40 +580,11 @@ impl Target {
     }
 }
 
+/// Отказ и сбой остаются в форме: их чинят там же. Состоявшийся прогон
+/// уходит в окно результата ([`view`]).
 fn show_result(ui: &mut egui::Ui, loc: Locale, result: &Completion) {
     match result {
-        Completion::Answer(Ok(Outcome { returned, report: run })) => {
-            let steps = run.exact.steps.total;
-            if let Some(Returned { register, value, buffers }) = returned {
-                ui.strong(loc.t(Key::EmulateReturned));
-                ui.monospace(format!("{register} = {value:#x}"));
-                instructions(ui, loc, steps);
-                if !buffers.is_empty() {
-                    egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
-                        for buffer in buffers {
-                            ui.label(
-                                loc.t(Key::EmulateBuffer)
-                                    .replace("{n}", &buffer.argument.to_string())
-                                    .replace("{shown}", &buffer.bytes.len().to_string())
-                                    .replace("{len}", &buffer.len.to_string()),
-                            );
-                            let mut hex = String::new();
-                            for byte in &buffer.bytes {
-                                let _ = write!(hex, "{byte:02x} ");
-                            }
-                            ui.monospace(hex.trim_end());
-                        }
-                    });
-                }
-            } else {
-                let stop = &run.exact.stop;
-                ui.strong(loc.t(Key::EmulateStopped));
-                ui.label(report::stop_label(loc, stop));
-                ui.weak(loc.t(Key::EmulateReasonCode).replace("{reason}", stop.reason()));
-                instructions(ui, loc, steps);
-            }
-            report::show(ui, loc, &run.rows(), false);
-        }
+        Completion::Answer(Ok(_)) => {}
         Completion::Answer(Err(Refusal::Cancelled)) => {
             ui.strong(loc.t(Key::EmulateCancelled));
         }
@@ -532,6 +602,49 @@ fn show_result(ui: &mut egui::Ui, loc: Locale, result: &Completion) {
     }
 }
 
-fn instructions(ui: &mut egui::Ui, loc: Locale, count: u64) {
-    ui.label(loc.t(Key::EmulateExecuted).replace("{n}", &count.to_string()));
+/// Форма, заполненная прогоном окна `view` и изменением `retry`. Своя,
+/// без предложения агента: запускает человек.
+fn retry_dialog(view: &RunView, retry: Retry) -> Dialog {
+    let r = &view.request;
+    let mut abi = r.abi.unwrap_or_else(|| abi_default(&view.target));
+    let mut args: Vec<String> = r.args.iter().map(format_argument).collect();
+    let mut steps = r.steps;
+    let limits = view.limits;
+    let mut budget = RequestedLimits {
+        instructions: None,
+        wall_ms: Some(limits.wall_ms()),
+        api_calls: Some(limits.api_calls()),
+        host_payload_bytes: Some(limits.host_payload_bytes()),
+    };
+    let object = format!("out:{OBJECT_BYTES:#x}");
+    match retry {
+        Retry::Edit => {}
+        Retry::Thiscall => {
+            abi = Convention::Thiscall;
+            args.insert(0, object);
+        }
+        Retry::Pointer(n) => {
+            let i = usize::from(n.max(1)) - 1;
+            while args.len() < i {
+                args.push("0".to_owned());
+            }
+            if args.len() == i {
+                args.push(object);
+            } else {
+                args[i] = object;
+            }
+        }
+        Retry::Steps(to) => steps = to.min(MAX_STEPS),
+        Retry::Wall(ms) => budget.wall_ms = Some(ms),
+    }
+    Dialog {
+        target: view.target.clone(),
+        abi,
+        steps,
+        arguments: args.join("\n"),
+        invalid: None,
+        result: None,
+        proposal: None,
+        budget,
+    }
 }

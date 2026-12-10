@@ -7,7 +7,7 @@ pub mod budget;
 mod refusal;
 pub mod report;
 
-pub use args::{Argument, parse_argument};
+pub use args::{Argument, format_argument, parse_argument};
 pub use refusal::Refusal;
 pub use report::{Report, Stop};
 
@@ -55,7 +55,7 @@ impl Request {
     /// The PE's machine and address space are checked separately at admission.
     pub fn validate(&self) -> Result<(), Refusal> {
         if !(1..=MAX_STEPS).contains(&self.steps) {
-            return Err(Refusal::CallLimit);
+            return Err(Refusal::LimitOutOfRange);
         }
         args::validate(&self.args)
     }
@@ -153,7 +153,7 @@ pub fn run_file_bytes_with_limits(
 fn default_operation_limits(steps: u64) -> Result<ValidatedLimits, Refusal> {
     RequestedLimits { instructions: Some(steps), ..RequestedLimits::default() }
         .validate()
-        .map_err(|_| Refusal::CallLimit)
+        .map_err(|_| Refusal::LimitOutOfRange)
 }
 
 fn admit(
@@ -182,7 +182,10 @@ fn run_process(
 ) -> Result<Outcome, Refusal> {
     let image = process.image();
     let x64 = image.is_64_bit();
+    let request_abi =
+        request.abi.unwrap_or(if x64 { Convention::Win64 } else { Convention::Cdecl });
     let abi = abi(request.abi, x64).ok_or(Refusal::AbiWidth)?;
+    let arg_count = request.args.len();
     let rva = request.entry.checked_sub(image.base()).and_then(|rva| u32::try_from(rva).ok());
     if !rva.is_some_and(|rva| image.is_code_rva(rva)) {
         return Err(Refusal::EntryNotExecutable { va: request.entry });
@@ -231,7 +234,21 @@ fn run_process(
             .and_then(|rva| u32::try_from(rva).ok())
             .is_some_and(|rva| image.is_code_rva(rva))
     };
-    let report = Box::new(report::build(&observed, guest.last_measured(), is_code));
+    let section = |rva: u32| {
+        image
+            .sections()
+            .iter()
+            .find(|s| rva.checked_sub(s.rva).is_some_and(|off| off < s.mapped_size))
+            .map(|s| s.name.clone())
+    };
+    let shape = report::CallShape {
+        bits: if x64 { 64 } else { 32 },
+        abi: request_abi,
+        args: arg_count,
+        image: (base, image.size_of_image()),
+    };
+    let cx = report::Context { shape, is_code: &is_code, section: &section };
+    let report = Box::new(report::build(&observed, guest.last_measured(), &cx));
     if observed.ending != ProbeEnding::Returned {
         return Ok(Outcome { returned: None, report });
     }

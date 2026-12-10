@@ -57,6 +57,8 @@ pub(crate) enum Surface {
     Classes,
     /// RGN-3: образец целиком (вкладка, а не её окно).
     Sample,
+    /// Окно результата прогона функции.
+    Emulation,
 }
 
 impl Surface {
@@ -86,6 +88,7 @@ impl Surface {
             Self::Debug => Key::SurfaceDebug,
             Self::Heaps => Key::SurfaceHeaps,
             Self::Sample => Key::SurfaceSample,
+            Self::Emulation => Key::SurfaceEmulation,
         }
     }
 }

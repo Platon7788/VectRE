@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use vect_image::emulate::Returned;
+
 use super::*;
 
 fn request_from_agent(entry: u64) -> Arc<vect_mcp::EmulationProposal> {
@@ -43,6 +45,8 @@ fn dialog(code: &[u8], arguments: &str, steps: u64) -> Emulation {
         }),
         inflight: None,
         pending: None,
+        views: Vec::new(),
+        next_view: 0,
     }
 }
 
@@ -65,13 +69,13 @@ fn the_gui_worker_only_returns_42_after_the_return_instruction() {
         state.start(&ctx, Locale::En);
         assert!(state.inflight.is_some());
         wait_for_worker(&mut state);
-        state.dialog.take().unwrap().result.unwrap()
+        assert!(state.dialog.is_none(), "a finished run leaves the form for its window");
+        let view = state.views.pop().expect("a result window");
+        assert_eq!(view.request.steps, steps, "the window keeps the executed request");
+        view.outcome().clone()
     };
-    assert!(matches!(
-        run(1000),
-        Completion::Answer(Ok(Outcome { returned: Some(Returned { value: 42, .. }), .. }))
-    ));
-    assert!(matches!(run(2), Completion::Answer(Ok(Outcome { returned: None, .. }))));
+    assert!(matches!(run(1000), Outcome { returned: Some(Returned { value: 42, .. }), .. }));
+    assert!(matches!(run(2), Outcome { returned: None, .. }));
 }
 
 #[test]
@@ -130,10 +134,17 @@ fn reviewing_a_remote_request_cannot_start_execution_without_run() {
     state.start(&egui::Context::default(), Locale::En);
     wait_for_worker(&mut state);
     assert!(!proposal.is_pending());
-    assert!(matches!(
-        state.dialog.as_ref().unwrap().result,
-        Some(Completion::Answer(Ok(Outcome { returned: Some(Returned { value: 42, .. }), .. })))
-    ));
+    let view = state.views.last().expect("a result window");
+    assert!(view.by_agent);
+    assert!(matches!(view.outcome(), Outcome { returned: Some(Returned { value: 42, .. }), .. }));
+    // Повтор из окна — своя форма человека, не то же одобрение.
+    let retry = retry_dialog(view, Retry::Edit);
+    assert!(retry.proposal.is_none());
+    assert_eq!(
+        retry.arguments,
+        "0x13
+0x17"
+    );
 }
 
 #[test]
