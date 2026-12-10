@@ -19,6 +19,8 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use egui::{RichText, Ui};
+
+use crate::overlay::Tip as _;
 use egui_hex::{BytesSource, HexRegions, HexState, NoView};
 use egui_tabs::{Badge, TabControl, TabControlConfig, TabItem};
 use egui_vtable::TableState;
@@ -253,8 +255,7 @@ impl RunView {
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button(loc.t(Key::EmuRetry)).on_hover_text(loc.t(Key::EmuRetryTip)).clicked()
-                {
+                if ui.button(loc.t(Key::EmuRetry)).tip(loc.t(Key::EmuRetryTip)).clicked() {
                     action = Some(ViewAction::Retry(Retry::Edit));
                 }
                 if ui.button(loc.t(Key::EmuCopyReport)).clicked() {
@@ -309,7 +310,7 @@ impl RunView {
             ui.strong(loc.t(Key::EmuStopAt).replace("{at}", &format!("{at:#x}")));
             if ui
                 .add_enabled(current, egui::Button::new(loc.t(Key::EmuGoTo)).small())
-                .on_hover_text(loc.t(Key::EmuGoToTip))
+                .tip(loc.t(Key::EmuGoToTip))
                 .clicked()
             {
                 action = Some(ViewAction::Jump(at));
@@ -467,7 +468,7 @@ impl RunView {
         let cx = all_rows::Cx { rows: &self.rows, loc };
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.all.hide_zeros, loc.t(Key::EmuHideZeros))
-                .on_hover_text(loc.t(Key::EmuHideZerosTip));
+                .tip(loc.t(Key::EmuHideZerosTip));
         });
         self.all.ensure(&self.rows);
         let needle = crate::vtable::normalize_filter(&self.all.filter);
@@ -618,7 +619,7 @@ fn diagnosis(ui: &mut Ui, loc: Locale, d: &Diagnosis, bits: u32) -> Option<ViewA
             } else {
                 (Key::EmuInferred, Key::EmuInferredTip, crate::theme::warn())
             };
-            ui.label(RichText::new(loc.t(label)).small().color(color)).on_hover_text(loc.t(tip));
+            ui.label(RichText::new(loc.t(label)).small().color(color)).tip(loc.t(tip));
         }
     });
     if d.hints.is_empty() {

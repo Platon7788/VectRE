@@ -17,7 +17,7 @@ pub use build::{Context, build};
 pub use diagnosis::{CallShape, Cause, Diagnosis, Hint, Slot, marker};
 pub use rows::{Quality, Row, Section, Value};
 pub use stop::{Stop, budget_reason};
-pub use trail::{LoggedCall, MAX_CALL_LOG, MAX_WRITE_LIST, WrittenRange};
+pub use trail::{LoggedCall, MAX_CALL_LOG, MAX_WRITE_BYTES, MAX_WRITE_LIST, WrittenRange};
 
 use std::time::Duration;
 
