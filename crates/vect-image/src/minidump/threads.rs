@@ -253,13 +253,13 @@ mod tests {
                 stop: None,
             }],
             no_stack: "rdex walks x64 stacks only",
-            module_files_would_help: false,
+            module_files_would_help: true,
         };
         let text = threads_text(&t);
         assert!(text.starts_with(
-            "crash: code 0xc0000005 at 0x7ffb606656ca (KERNELBASE.dll+0xc56ca) in function 0x7ffb60665600 on thread 7
-"
+            "crash: code 0xc0000005 at 0x7ffb606656ca (KERNELBASE.dll+0xc56ca) in function 0x7ffb60665600 on thread 7\n"
         ), "{text}");
+        assert!(text.contains("\nnote: walks that end at table_unreadable"), "{text}");
         assert!(
             text.contains("thread 7 [crashed]: no stack (rdex walks x64 stacks only)"),
             "{text}"
