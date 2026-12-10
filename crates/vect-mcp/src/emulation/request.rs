@@ -197,7 +197,7 @@ mod tests {
     #[test]
     fn a_supplied_budget_is_never_clamped() {
         let input: CallInput = serde_json::from_value(json!({
-            "addr": 0x401000, "budget": {"wall_ms": 5001}
+            "addr": 0x401000, "budget": {"wall_ms": 120_001}
         }))
         .unwrap();
         assert!(matches!(input.validate(), Err(AdmissionError::Budget(_))));

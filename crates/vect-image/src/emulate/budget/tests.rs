@@ -1,10 +1,10 @@
 use super::{LimitError, LimitResource, Rejection, RequestedLimits};
 
 const MAXIMA: [(LimitResource, u64); 4] = [
-    (LimitResource::Instructions, 1_000_000),
-    (LimitResource::WallMs, 5_000),
-    (LimitResource::ApiCalls, 1_024),
-    (LimitResource::HostPayloadBytes, 512 * 1024 * 1024),
+    (LimitResource::Instructions, 200_000_000),
+    (LimitResource::WallMs, 120_000),
+    (LimitResource::ApiCalls, 100_000),
+    (LimitResource::HostPayloadBytes, 2 * 1024 * 1024 * 1024),
 ];
 
 fn one(resource: LimitResource, value: u64) -> RequestedLimits {
@@ -69,12 +69,12 @@ fn zero_and_over_ceiling_are_typed_for_every_resource() {
 fn invalid_dimension_does_not_issue_a_partial_budget() {
     let refused = RequestedLimits {
         instructions: Some(500),
-        wall_ms: Some(5_001),
+        wall_ms: Some(120_001),
         api_calls: Some(0),
         host_payload_bytes: Some(1_000),
     }
     .validate()
     .unwrap_err();
     assert_eq!(refused.resource, LimitResource::WallMs);
-    assert_eq!(refused.to_string(), "wall_ms: requested 5001 exceeds the host ceiling 5000");
+    assert_eq!(refused.to_string(), "wall_ms: requested 120001 exceeds the host ceiling 120000");
 }

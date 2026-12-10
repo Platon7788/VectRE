@@ -63,16 +63,22 @@ impl LimitResource {
         self.policy().ceiling
     }
 
+    /// The value a run gets when it names none.
+    pub const fn default_value(self) -> u64 {
+        self.policy().default
+    }
+
     const fn policy(self) -> HostPolicy {
-        // Keep the existing CLI/GUI defaults for this first policy. A later
-        // host may choose a narrower default without raising the ceiling.
-        let ceiling = match self {
-            Self::Instructions => 1_000_000,
-            Self::WallMs => 5_000,
-            Self::ApiCalls => 1_024,
-            Self::HostPayloadBytes => 512 * 1024 * 1024,
+        // Defaults stay what CLI and GUI always used; the ceilings leave an
+        // agent room to ask for a longer run when the first one ran out
+        // (owner 2026-12-10: agents choose their own budget, within these).
+        let (default, ceiling) = match self {
+            Self::Instructions => (1_000_000, 200_000_000),
+            Self::WallMs => (5_000, 120_000),
+            Self::ApiCalls => (1_024, 100_000),
+            Self::HostPayloadBytes => (512 * 1024 * 1024, 2 * 1024 * 1024 * 1024),
         };
-        HostPolicy { default: ceiling, ceiling }
+        HostPolicy { default, ceiling }
     }
 }
 

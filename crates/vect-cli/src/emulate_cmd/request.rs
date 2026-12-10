@@ -10,7 +10,9 @@ use clap::builder::TypedValueParser;
 use clap::error::ErrorKind;
 use clap::{Args, ValueEnum};
 use vect_image::emulate::budget::{LimitError, RequestedLimits, ValidatedLimits};
-use vect_image::emulate::{Argument, Convention, MAX_STEPS, Request, parse_argument};
+use vect_image::emulate::{
+    Argument, Convention, DEFAULT_STEPS, MAX_STEPS, Request, parse_argument,
+};
 
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -28,7 +30,7 @@ pub(crate) struct Options {
     #[arg(long = "arg", value_name = "VALUE", value_parser = ArgumentValue)]
     pub(super) args: Vec<Argument>,
     /// Maximum guest instructions for the call.
-    #[arg(long, default_value_t = MAX_STEPS, value_parser = clap::value_parser!(u64).range(1..=MAX_STEPS))]
+    #[arg(long, default_value_t = DEFAULT_STEPS, value_parser = clap::value_parser!(u64).range(1..=MAX_STEPS))]
     pub(super) steps: u64,
     /// Guest execution wall-time limit in milliseconds; default 5000.
     #[arg(long)]
@@ -210,7 +212,7 @@ mod tests {
         assert_eq!(cli.path, PathBuf::from("fixture.exe"));
         assert_eq!(cli.entry, 0x401000);
         assert_eq!(cli.abi, Some(CliConvention::Cdecl));
-        assert_eq!(cli.steps, MAX_STEPS);
+        assert_eq!(cli.steps, DEFAULT_STEPS);
         assert_eq!(
             cli.args,
             [
