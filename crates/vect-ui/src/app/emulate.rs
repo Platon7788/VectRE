@@ -10,8 +10,8 @@ use rdex::facts::probe_from_flag;
 use vect_image::Image;
 use vect_image::emulate::budget::{LimitResource, RequestedLimits, ValidatedLimits};
 use vect_image::emulate::{
-    Convention, DEFAULT_STEPS, MAX_ARGUMENTS, MAX_STEPS, Outcome, Refusal, Request, Returned, parse_argument,
-    run_image_with_limits,
+    Convention, DEFAULT_STEPS, MAX_ARGUMENTS, MAX_STEPS, Outcome, Refusal, Request, Returned,
+    parse_argument, run_image_with_limits,
 };
 use vect_mcp::EmulationProposal;
 
