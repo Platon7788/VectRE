@@ -93,6 +93,10 @@ pub mod code {
     pub const WRITES_PAUSED: &str = "writes_paused";
     /// Вопрос только к дампу, а образ — PE.
     pub const NOT_A_DUMP: &str = "not_a_dump";
+    /// Вопрос к файлу PE, а за образом его нет (дамп, регион, снимок).
+    pub const NOT_A_FILE: &str = "not_a_file";
+    /// По пути образа лежит не тот файл, что открыт.
+    pub const FILE_CHANGED: &str = "file_changed";
     /// Образ не в открытом проекте, или проекта нет.
     pub const NOT_IN_PROJECT: &str = "not_in_project";
     /// Сторож памяти процесса остановил чтение.
@@ -151,6 +155,8 @@ pub mod code {
         CONFLICT,
         WRITES_PAUSED,
         NOT_A_DUMP,
+        NOT_A_FILE,
+        FILE_CHANGED,
         NOT_IN_PROJECT,
         MEMORY_CEILING,
         MEMORY_PRESSURE,

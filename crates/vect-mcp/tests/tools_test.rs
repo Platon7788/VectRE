@@ -91,6 +91,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "string_xrefs",
             "strings",
             "structure",
+            "triage",
             "types",
             "undo_origin",
             "vir",

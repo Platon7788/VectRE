@@ -36,6 +36,7 @@ pub mod gui;
 mod gui_emulation;
 pub mod gui_requests;
 pub mod heaps;
+pub mod triage;
 mod image;
 mod images;
 pub(crate) use images::image_line;

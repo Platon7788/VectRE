@@ -233,6 +233,7 @@ impl VectServer {
         tool_router.merge(Self::heaps_tool_router());
         tool_router.merge(Self::data_map_tool_router());
         tool_router.merge(Self::diagnostics_tool_router());
+        tool_router.merge(Self::triage_tool_router());
         tool_router.merge(Self::samples_tool_router());
         tool_router.merge(Self::knowledge_tool_router());
         tool_router.merge(Self::analysis_tool_router());
