@@ -26,11 +26,11 @@ mod console_mcp;
 mod data_items;
 mod debug_pane;
 mod diagnostics_window;
-mod file_window;
 mod dialogs;
 mod event_loop;
 mod export;
 mod file_moves;
+mod file_window;
 mod graph;
 #[cfg(any(test, feature = "test-harness"))]
 pub mod harness;

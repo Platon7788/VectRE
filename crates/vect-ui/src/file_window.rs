@@ -86,7 +86,9 @@ fn body(ui: &mut egui::Ui, loc: Locale, data: &FileData) -> bool {
             ui.spinner();
             ui.weak(loc.t(Key::FileTriageLoading));
         }
-        if ui.add_enabled(!busy, egui::Button::new(loc.t(Key::FileTriageReread))).clicked() {
+        // Кнопка доступна и во время счёта: потерянный ответ (вкладка
+        // переоткрыта под той же id) не оставит окно в «считается».
+        if ui.button(loc.t(Key::FileTriageReread)).clicked() {
             reread = true;
         }
     });

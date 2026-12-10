@@ -72,6 +72,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let win = &mut self.tables.entry(image_id).or_default().file;
         if crate::file_window::show(&ctx, &fr, win) {
+            win.data = FileData::Idle;
             self.start_triage(image_id);
         }
     }
