@@ -111,7 +111,8 @@ pub fn build(run: &Emulated, measured: Option<Measured>, cx: &Context<'_>) -> Re
         rip: stats.registers.rip,
         rflags: stats.registers.rflags,
     };
-    let diagnosis = diagnosis::diagnose(&stop, &registers, cx.shape);
+    let first_fault = exceptions.handlers.first().map(|h| (h.code, h.fault));
+    let diagnosis = diagnosis::diagnose(&stop, &registers, cx.shape, first_fault);
     let exact = Exact {
         stop,
         steps: Steps { total: stats.steps.used, guest: stats.guest_steps, api: stats.api_steps },

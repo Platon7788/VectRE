@@ -268,7 +268,18 @@ pub fn marker(value: u64, bits: u32) -> Option<(Slot, u64)> {
 }
 
 /// Диагноз остановки `stop` при регистрах `registers` в момент остановки.
-pub fn diagnose(stop: &Stop, registers: &Registers, shape: CallShape) -> Option<Diagnosis> {
+///
+/// `first_fault` — the first guest exception a handler was run for (code,
+/// faulting address). When the stop itself says nothing (an engine stop
+/// after handlers looped), an access violation that started outside the
+/// image is the cause: the function called into another module, and its
+/// own SEH handler only hid that.
+pub fn diagnose(
+    stop: &Stop,
+    registers: &Registers,
+    shape: CallShape,
+    first_fault: Option<(u32, u64)>,
+) -> Option<Diagnosis> {
     let (cause, hints) = match stop {
         Stop::UnmappedAccess { address, kind, .. } => access(*address, kind, registers, shape),
         Stop::InstructionLimit { steps } => {
@@ -294,10 +305,18 @@ pub fn diagnose(stop: &Stop, registers: &Registers, shape: CallShape) -> Option<
             Cause::Stack { entry_sp: *entry_sp, requested: *requested },
             vec![Hint::CheckConvention],
         ),
-        _ => return None,
+        _ => match first_fault {
+            Some((ACCESS_VIOLATION, address)) if !shape.in_image(address) => {
+                (Cause::OutsideImage { address, access: "fetch" }, vec![Hint::ProcessContext])
+            }
+            _ => return None,
+        },
     };
     Some(Diagnosis { cause, hints })
 }
+
+/// `STATUS_ACCESS_VIOLATION`.
+const ACCESS_VIOLATION: u32 = 0xC000_0005;
 
 fn raise_steps(limit: u64) -> Option<Hint> {
     let ceiling = LimitResource::Instructions.ceiling();
