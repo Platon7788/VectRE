@@ -176,8 +176,11 @@
 // принимают один no-op. 52: E.11 — общий вид `Call` (аргументы
 // `FuncletArg`, `ecx` — `FuncletThis`, конец — `CallEnd`). 53: диагностика
 // прогона эмуляции (`Emulated::stats`, `HandlerEnd`, `last_measured`) и
-// флаги `FI_*` / `EH_MAGIC_NUMBER*` в фасаде.
-const _: () = assert!(rdex::facts::FACTS_VERSION == 53);
+// флаги `FI_*` / `EH_MAGIC_NUMBER*` в фасаде. 54: ответы `PeInspect`
+// (`RichHeader`, `Anomaly`, `SecurityFeatures`, `ClrHeader`, DVRT),
+// сертификаты, load config с guard-таблицами, ресурсы и `string_tables` в
+// фасаде — только добавления.
+const _: () = assert!(rdex::facts::FACTS_VERSION == 54);
 
 mod cancel;
 mod crt;

@@ -154,7 +154,7 @@ local scratch and never required to build, test or pass a gate.
   `../../VsProjects/xhook/ipc` — `XIPC_SOURCE_DIR` в `.cargo/config.toml`
   (CMake + MSVC, сборка в OUT_DIR под target). Не редактировать.
 
-### Using remu64 / rdex (synced at remu64 `03e3f1d5`, FACTS 53)
+### Using remu64 / rdex (synced at remu64 `f4665470`, FACTS 54)
 - **Only the versioned facade.** VectRE reads rdex through `rdex::facts` and
   pins `FACTS_VERSION` (`vect-image/src/lib.rs`); the test
   `vect-image/tests/rdex_facade_only.rs` refuses a path into the crate root. A symbol that is
