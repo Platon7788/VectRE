@@ -90,7 +90,7 @@ pub fn threads_of(meta: &DumpMeta, bits: u32) -> Threads {
     let no_stack = if bits == 32 {
         "rdex walks x64 stacks only"
     } else {
-        "the walk did not start (no context for the thread)"
+        "no stack was recorded for this thread"
     };
     Threads { crash, threads, no_stack }
 }
@@ -217,8 +217,41 @@ mod tests {
         let text = threads_text(&t);
         assert!(text.starts_with("crash: none"), "{text}");
         assert!(text.contains("thread 1 \"main?~\": 2 frames, walk ended: end_of_stack"), "{text}");
-        assert!(text.contains("thread 2: no stack (the walk did not start"), "{text}");
+        assert!(text.contains("thread 2: no stack (no stack was recorded"), "{text}");
         assert!(text.contains("evil??2J.dll~+0x20 fn=0x7010 (unwound)"), "{text}");
         assert!(!text.contains('\u{1b}'), "{text}");
+    }
+
+    /// `CrashSummary` из rdex не собрать вне rdex (`non_exhaustive`):
+    /// текст падения проверяется на готовом виде; живое падение — дамп
+    /// оракула исключений rdex (`vectre threads`).
+    #[test]
+    fn the_crash_line_names_code_place_function_and_thread() {
+        let t = super::Threads {
+            crash: Some(super::Crash {
+                code: 0xc000_0005,
+                address: 0x7ffb_6066_56ca,
+                thread: 7,
+                at: Some("KERNELBASE.dll+0xc56ca".into()),
+                function: Some(0x7ffb_6066_5600),
+            }),
+            threads: vec![super::Thread {
+                tid: 7,
+                name: None,
+                crashed: true,
+                frames: Vec::new(),
+                stop: None,
+            }],
+            no_stack: "rdex walks x64 stacks only",
+        };
+        let text = threads_text(&t);
+        assert!(text.starts_with(
+            "crash: code 0xc0000005 at 0x7ffb606656ca (KERNELBASE.dll+0xc56ca) in function 0x7ffb60665600 on thread 7
+"
+        ), "{text}");
+        assert!(
+            text.contains("thread 7 [crashed]: no stack (rdex walks x64 stacks only)"),
+            "{text}"
+        );
     }
 }

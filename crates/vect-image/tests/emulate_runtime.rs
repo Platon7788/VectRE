@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rdex::facts::{BudgetResource, CancelProbe};
 use vect_image::Image;
 use vect_image::emulate::budget::RequestedLimits;
-use vect_image::emulate::report::{Quality, Section, Value};
+use vect_image::emulate::report::{MAX_CALL_LOG, Quality, Section, Value};
 use vect_image::emulate::{
     Argument, Outcome, Refusal, Request, Returned, Stop, run_file_bytes_with_limits, run_image,
     run_image_with_limits,
@@ -219,9 +219,8 @@ fn an_unhandled_exception_and_written_bytes_reach_the_report() {
 #[test]
 fn a_string_the_guest_wrote_is_named_in_the_write_list() {
     // mov dword [rcx],'abcd'; mov dword [rcx+4],'efgh'; int3
-    let code = vec![
-        0xc7, 0x01, b'a', b'b', b'c', b'd', 0xc7, 0x41, 0x04, b'e', b'f', b'g', b'h', 0xcc,
-    ];
+    let code =
+        vec![0xc7, 0x01, b'a', b'b', b'c', b'd', 0xc7, 0x41, 0x04, b'e', b'f', b'g', b'h', 0xcc];
     let file = pe_fixture::x64().with_text(code).build();
     let image = Image::open_bytes(&file).unwrap();
     let run = run_image(&image, request(&image, vec![Argument::Out(8)], 128), None).unwrap();
@@ -233,4 +232,33 @@ fn a_string_the_guest_wrote_is_named_in_the_write_list() {
         rows.iter().any(|r| r.key == "writes.range" && r.value.display().contains("abcdefgh")),
         "{rows:#?}"
     );
+}
+
+/// W1: a real CRT entry calls imports on both widths; the call log holds
+/// them in order, agrees with the counts and with `last`, and prints as
+/// `calls.call` rows.
+#[test]
+fn the_call_log_of_a_real_crt_entry_agrees_with_the_counts_on_both_widths() {
+    for name in ["strings-x64-O2.exe", "strings-x86-O2.exe"] {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build").join(name);
+        let image = Image::open_path(&path).unwrap();
+        let entry = image.entry_point().unwrap();
+        let call = Request { entry, abi: None, args: vec![], steps: 1_000_000 };
+        let run = run_image(&image, call, None).unwrap();
+        let c = &run.report.exact.calls;
+        assert!(c.listed >= 1, "{name}: {c:?}");
+        assert_eq!(c.log.len() as u64, c.listed.min(MAX_CALL_LOG as u64), "{name}");
+        assert_eq!(c.log_cut, c.listed.saturating_sub(MAX_CALL_LOG as u64), "{name}");
+        assert!(c.log.windows(2).all(|w| w[0].step < w[1].step), "{name}: {c:?}");
+        let (last, logged) = (c.last.as_ref().unwrap(), c.log.last().unwrap());
+        assert_eq!(
+            (last.step, last.call_site, &last.name),
+            (logged.step, logged.call_site, &logged.name)
+        );
+        assert!(c.log.iter().any(|l| l.name.display() == "_initterm_e"), "{name}: {c:?}");
+        let rows = run.report.rows();
+        let shown = rows.iter().filter(|r| r.key == "calls.call").count();
+        assert_eq!(shown, c.log.len(), "{name}");
+    }
 }
