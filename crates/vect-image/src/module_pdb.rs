@@ -82,21 +82,84 @@ pub fn symbol_at(symbols: &[ModuleSymbol], addr: u64) -> Option<(&str, u64)> {
     inside.then_some((s.name.as_str(), off))
 }
 
-/// Модуль дампа — тот самый модуль Windows этой машины: файл по пути,
-/// записанному в дампе, существует, лежит внутри `%SystemRoot%` и несёт
-/// тот же ключ PDB (GUID, age). Путь из дампа — текст гостя; совпадение
-/// ключа с файлом системы и есть доказательство, а не префикс строки.
+/// Модуль дампа — компонент Windows, который есть и на этой машине: файл по
+/// пути, записанному в дампе, существует, лежит внутри `%SystemRoot%` и
+/// ссылается на PDB с тем же именем файла (`wntdll.pdb`). Сборка может
+/// быть другой — дамп снят до обновления Windows или на другой машине;
+/// скачивается всё равно PDB ключа модуля из дампа, и он сверяется с ним.
+/// Путь из дампа — текст гостя; доказательство — системный файл с тем же
+/// PDB, а не префикс строки.
+///
+/// 32-битный процесс записывает свои модули под `System32`, а на диске они
+/// в `SysWOW64` (WoW64 перенаправляет): при `bits == 32` сначала смотрится
+/// `SysWOW64`.
 #[must_use]
 pub fn is_this_machines_windows_module(
     m: &ModulePdbKey,
+    bits: u32,
     inside_windows: impl Fn(&Path) -> bool,
 ) -> bool {
-    let path = PathBuf::from(&m.recorded);
-    if !path.is_absolute() || !inside_windows(&path) {
+    let recorded = PathBuf::from(&m.recorded);
+    let mut candidates = Vec::with_capacity(2);
+    if bits == 32
+        && let Some(wow) = wow64_path(&recorded)
+    {
+        candidates.push(wow);
+    }
+    candidates.push(recorded);
+    candidates.iter().any(|path| same_component(path, &m.key, &inside_windows))
+}
+
+/// `…\System32\x.dll` → `…\SysWOW64\x.dll` (регистр любой); иначе `None`.
+fn wow64_path(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    let mut swapped = false;
+    for part in path.components() {
+        if !swapped && part.as_os_str().eq_ignore_ascii_case("system32") {
+            out.push("SysWOW64");
+            swapped = true;
+        } else {
+            out.push(part);
+        }
+    }
+    swapped.then_some(out)
+}
+
+fn same_component(path: &Path, key: &PdbInfo, inside_windows: &impl Fn(&Path) -> bool) -> bool {
+    if !path.is_absolute() || !inside_windows(path) {
         return false;
     }
-    let Ok(bytes) = vect_perf::recorded_path::read_own(&path) else { return false };
+    let Ok(bytes) = vect_perf::recorded_path::read_own(path) else { return false };
     let Ok((pe, _)) = PeImage::load_lenient(&bytes) else { return false };
-    let file = crate::debug_dir::key_of_pe(&pe);
-    file.is_some_and(|k| k.guid == m.key.guid && k.age == m.key.age)
+    crate::debug_dir::key_of_pe(&pe).is_some_and(|k| {
+        (k.guid == key.guid && k.age == key.age)
+            || pdb_file_name(&k.filename).eq_ignore_ascii_case(pdb_file_name(&key.filename))
+    })
+}
+
+/// Имя файла PDB из пути компоновщика (любой разделитель).
+fn pdb_file_name(recorded: &str) -> &str {
+    recorded.rsplit(['\\', '/']).next().unwrap_or(recorded)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{pdb_file_name, wow64_path};
+
+    #[test]
+    fn a_system32_path_has_a_syswow64_twin() {
+        assert_eq!(
+            wow64_path(Path::new(r"C:\WINDOWS\SYSTEM32\ntdll.dll")),
+            Some(PathBuf::from(r"C:\WINDOWS\SysWOW64\ntdll.dll"))
+        );
+        assert_eq!(wow64_path(Path::new(r"C:\Program Files\x.dll")), None);
+    }
+
+    #[test]
+    fn the_pdb_name_drops_the_build_path() {
+        assert_eq!(pdb_file_name(r"d:\os\obj\x86fre\wntdll.pdb"), "wntdll.pdb");
+        assert_eq!(pdb_file_name("wntdll.pdb"), "wntdll.pdb");
+    }
 }

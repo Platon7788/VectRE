@@ -130,6 +130,10 @@ macro_rules! table_keys {
         DebugContinuable => ("продолжаемое", "continuable"),
         DebugNoncontinuable => ("непродолжаемое", "noncontinuable"),
         DebugJumpTip => ("Enter или двойной клик — в листинг", "Enter or double-click — to the listing"),
+        DebugFrameLikelyTip => (
+            "Вероятный кадр: найден по цепочке EBP (или сканом стека), а не по таблицам раскрутки. Функция без указателя кадра между двумя кадрами может быть пропущена. Enter или двойной клик — в листинг",
+            "Likely frame: found through the EBP chain (or a stack scan), not the unwind tables. A function without a frame pointer between two frames can be missing. Enter or double-click — to the listing",
+        ),
         DebugColHandle => ("Дескриптор", "Handle"),
         DebugColAccess => ("Доступ", "Access"),
         DebugColAttrs => ("Атрибуты", "Attributes"),

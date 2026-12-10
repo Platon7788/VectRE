@@ -49,16 +49,19 @@ pub struct FrameView {
     /// `module+0xoffset`; `None` — код вне модулей.
     pub at: Option<String>,
     pub function: Option<u64>,
-    /// `context`, `unwound`, `leaf_return`, `scanned_return_address`.
+    /// `context`, `unwound`, `leaf_return`, `frame_pointer_chain`,
+    /// `scanned_return_address` ([`frame_how`]).
     pub how: &'static str,
+    /// Кадр — догадка, а не таблица или контекст нити (цепочка EBP x86,
+    /// найденный сканом адрес возврата): показывать как «вероятно».
+    pub heuristic: bool,
     /// SYM-2: имя из PDB модуля и смещение (`RtlUserThreadStart+0x21`);
     /// `None` — PDB модуля нет или адрес вне его функций.
     pub symbol: Option<String>,
 }
 
-/// V7: регистры 32-битного мира нити, у которой нет стека (rdex
-/// раскручивает только x64): кадр 0 и с чего раскрутка начнётся, когда она
-/// будет. Порядок `regs` — EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI.
+/// V7: регистры 32-битного мира нити, у которой нет стека (раскрутка x86
+/// отказалась): кадр 0 и с чего она начиналась. Порядок `regs` — EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Context32 {
     pub tid: u32,
@@ -117,7 +120,7 @@ pub(crate) fn contexts32(
 pub struct Threads {
     pub crash: Option<Crash>,
     pub threads: Vec<Thread>,
-    /// Почему у нити без стека его нет: rdex раскручивает только x64.
+    /// Почему у нити без стека его нет.
     pub no_stack: &'static str,
     /// Раскрутка упёрлась в нечитаемую `.pdata` модуля, а поиск файлов
     /// модулей выключен (офлайн): с ними стек может пойти дальше.
@@ -157,7 +160,7 @@ pub fn threads_of(meta: &DumpMeta, bits: u32) -> Threads {
         })
         .collect();
     let no_stack = if bits == 32 {
-        "rdex walks x64 stacks only"
+        "the x86 walk gave no frames for this thread"
     } else {
         "no stack was recorded for this thread"
     };
@@ -228,7 +231,11 @@ pub fn threads_text(t: &Threads) -> String {
             if let Some(func) = f.function {
                 let _ = write!(s, " fn={func:#x}");
             }
-            let _ = writeln!(s, " ({})", f.how);
+            if f.heuristic {
+                let _ = writeln!(s, " ({}, heuristic)", f.how);
+            } else {
+                let _ = writeln!(s, " ({})", f.how);
+            }
         }
     }
     s
@@ -253,17 +260,29 @@ fn frame(f: &Frame, symbols: &[crate::ModuleSymbol]) -> FrameView {
         rsp: f.rsp,
         at: f.module.as_ref().map(|m| hit(&m.name, m.offset)),
         function: f.function.map(|(begin, _)| begin),
-        how: match f.how {
-            FrameKind::Context => "context",
-            FrameKind::Unwound => "unwound",
-            FrameKind::LeafReturn => "leaf_return",
-            FrameKind::ScannedReturnAddress => "scanned_return_address",
-            _ => "unrecognised",
-        },
+        how: frame_how(f.how),
+        heuristic: f.how.is_heuristic(),
+    }
+}
+
+/// Как кадр получен, стабильным именем: MCP, CLI и GUI.
+pub fn frame_how(how: FrameKind) -> &'static str {
+    match how {
+        FrameKind::Context => "context",
+        FrameKind::Unwound => "unwound",
+        FrameKind::LeafReturn => "leaf_return",
+        FrameKind::FramePointerChain => "frame_pointer_chain",
+        FrameKind::ScannedReturnAddress => "scanned_return_address",
+        _ => "unrecognised",
     }
 }
 
 fn stop(w: &WalkStop) -> &'static str {
+    walk_stop(w)
+}
+
+/// Почему раскрутка кончилась, стабильным именем: MCP, CLI и GUI.
+pub fn walk_stop(w: &WalkStop) -> &'static str {
     match w {
         WalkStop::EndOfStack => "end_of_stack",
         WalkStop::MaxFrames { .. } => "max_frames",
@@ -273,6 +292,8 @@ fn stop(w: &WalkStop) -> &'static str {
         WalkStop::ReturnAddressUnreadable { .. } => "return_address_unreadable",
         WalkStop::StackDidNotMoveUp { .. } => "stack_did_not_move_up",
         WalkStop::LeftTheStack { .. } => "left_the_stack",
+        WalkStop::FramePointerInvalid { .. } => "frame_pointer_invalid",
+        WalkStop::NotAfterACall { .. } => "not_after_a_call",
         _ => "unrecognised",
     }
 }
@@ -350,7 +371,7 @@ mod tests {
                     source: "wow64_cpu_area",
                 }),
             }],
-            no_stack: "rdex walks x64 stacks only",
+            no_stack: "the x86 walk gave no frames for this thread",
             module_files_would_help: true,
         };
         let text = threads_text(&t);
@@ -359,7 +380,9 @@ mod tests {
         ), "{text}");
         assert!(text.contains("\nnote: walks that end at table_unreadable"), "{text}");
         assert!(
-            text.contains("thread 7 [crashed]: no stack (rdex walks x64 stacks only)"),
+            text.contains(
+                "thread 7 [crashed]: no stack (the x86 walk gave no frames for this thread)"
+            ),
             "{text}"
         );
         assert!(
