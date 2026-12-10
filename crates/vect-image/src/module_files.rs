@@ -56,7 +56,8 @@ pub(crate) fn search(on: bool) -> DiskImageOptions {
 
 /// PDB этого образа из мест rdex (`find_pdb`, FACTS 55): путь, записанный
 /// в `RSDS` (только с буквой диска; UNC — заметка `PE0077`), затем
-/// локальные хранилища `_NT_SYMBOL_PATH` (`<имя>\<GUID><age>\<имя>`).
+/// хранилище VectRE (`vect_perf::locations::symbols_dir`) и локальные
+/// хранилища `_NT_SYMBOL_PATH` (`<имя>\<GUID><age>\<имя>`).
 /// Тот же выключатель, что у файлов модулей: офлайн — ничего не ищется.
 ///
 /// Ответ — путь найденного файла и строки диагностики о местах, где его
@@ -66,7 +67,14 @@ pub fn find_pdb(key: &rdex::facts::PdbInfo) -> (Option<std::path::PathBuf>, Vec<
     if !module_files() {
         return (None, Vec::new());
     }
-    match search(true).find_pdb_with_diagnostics(key) {
+    let mut options = search(true);
+    // Наше хранилище (SYM-1: сюда кладутся скачанные PDB) — первым.
+    if let Some(dir) = vect_perf::locations::symbols_dir().map(|l| l.path)
+        && dir.is_dir()
+    {
+        options = options.store(dir);
+    }
+    match options.find_pdb_with_diagnostics(key) {
         Ok((found, diagnostics)) => (
             found.map(|f| f.path),
             diagnostics.iter().map(|d| format!("PDB search: {d}")).collect(),

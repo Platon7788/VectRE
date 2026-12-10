@@ -405,6 +405,8 @@ fn main() -> Result<()> {
     if cli.no_module_files {
         vect_image::set_module_files(false);
     }
+    // SYM-1: PDB модулей Windows с сервера символов — кроме офлайна.
+    vect_db::set_symbol_download(!cli.no_module_files);
     let command = match cli.command {
         Command::Emulate(options) => {
             if cli.prof.is_some() || cli.perf {

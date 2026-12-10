@@ -1,0 +1,21 @@
+[package]
+name = "vect-symsrv"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+authors.workspace      = true
+license.workspace      = true
+publish.workspace      = true
+
+# SYM-1: PDB модулей Microsoft с сервера символов Microsoft (решение
+# владельца 2026-12-10: по умолчанию — только системные модули). Сеть —
+# WinHTTP системы (её прокси и сертификаты), без своего TLS-стека: ни одного
+# нового крейта. Единственный код VectRE, который ходит в сеть.
+[dependencies]
+windows-sys = { workspace = true, features = ["Win32_Networking_WinHttp"] }
+
+# Своя таблица вместо `workspace = true`: `forbid` воркспейса не снимается
+# локальным `#[allow]`, а `winhttp.rs` зовёт Win32. `deny` + точечные
+# `#[allow(unsafe_code)]` там.
+[lints.rust]
+unsafe_code = "deny"

@@ -206,6 +206,20 @@ local scratch and never required to build, test or pass a gate.
   the GUI setting and `--no-module-files` of `vectre` and `vectre-mcp`. Never
   call `memory_with_disk_images` or `module_image_from_disk` directly: they
   bypass that switch.
+- **An image's PDB is looked for the same way, and Windows modules' PDBs are
+  downloaded** (owner, 2026-12-10). After the PDB next to the file, rdex
+  `find_pdb` looks at the linker's recorded path, VectRE's store
+  (`<artifacts>\symbols`) and `_NT_SYMBOL_PATH`'s local stores. Only for a
+  file inside `%SystemRoot%` (`vect_symsrv::is_windows_module`) does VectRE
+  then fetch the PDB from the Microsoft symbol server: a request names the
+  PDB and its GUID, which for a sample would be a trace, so other images are
+  never fetched without an explicit request. `vect-symsrv` is the only
+  VectRE code that uses the network (system WinHTTP, no TLS crate). Bytes are
+  checked by `validate_pdb` before they are stored or attached. The library
+  default is off; `vectre`, `vectre-mcp` and the GUI turn it on unless
+  offline (the same switch). `cargo xtask check` runs tests with
+  `VECTRE_SYMBOL_SERVER=off` and without `_NT_SYMBOL_PATH`; a test of the
+  download uses a local server, never the network.
 - **A refused data access** leaves RIP on the instruction, and CALL, PUSHF
   and LEAVE leave RSP alone when their stack access is refused.
 - **An executor** whose error `requires_discard()` is thrown away, not

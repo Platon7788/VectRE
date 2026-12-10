@@ -151,7 +151,47 @@ pub(crate) fn locate_pdb(
             rejected = Some(bytes);
         }
     }
+    if rejected.is_none()
+        && vect_image::module_files()
+        && vect_symsrv::is_windows_module(path)
+    {
+        let mut notes = notes;
+        match download_pdb(image, key) {
+            Ok(Some((bytes, line))) => return (Some(bytes), vec![line]),
+            Ok(None) => {}
+            Err(line) => notes.push(line),
+        }
+        return (None, notes);
+    }
     (rejected, notes)
+}
+
+/// SYM-1: PDB модуля Windows с сервера символов: скачать, сверить с образом
+/// тем же правилом, что любой PDB, и положить в хранилище VectRE. `Ok(None)`
+/// — скачивание выключено (по умолчанию в библиотеке; бинари включают).
+fn download_pdb(
+    image: &vect_image::Image,
+    key: &rdex::facts::PdbInfo,
+) -> Result<Option<(Vec<u8>, String)>, String> {
+    let Some(server) = vect_symsrv::server().map_err(|e| format!("PDB download: {e}"))? else {
+        return Ok(None);
+    };
+    let name = vect_symsrv::file_name(&key.filename)
+        .ok_or_else(|| format!("PDB download: {:?} is not a plain *.pdb name", key.filename))?;
+    let store_key = vect_symsrv::store_key(&key.guid, key.age);
+    let bytes = vect_symsrv::download(&server, name, &store_key)
+        .map_err(|e| format!("PDB download: {e}"))?;
+    if let PdbStatus::Rejected(why) = validate_pdb(image, Some(&bytes)) {
+        return Err(format!("PDB download: {name} from {} is refused: {why}", server.host));
+    }
+    let stored = vect_perf::locations::symbols_dir()
+        .ok_or_else(|| "no app dir for the symbol store".to_owned())
+        .and_then(|l| vect_symsrv::put(&l.path, name, &store_key, &bytes).map_err(|e| e.to_string()));
+    let line = match stored {
+        Ok(at) => format!("PDB downloaded from {}: {}", server.host, at.display()),
+        Err(e) => format!("PDB downloaded from {} (not stored: {e})", server.host),
+    };
+    Ok(Some((bytes, line)))
 }
 
 /// Parse the image once, then locate its PDB next to the file.

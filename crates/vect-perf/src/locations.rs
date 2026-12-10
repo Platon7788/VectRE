@@ -87,6 +87,17 @@ pub fn cache_dir() -> Option<Located> {
     artifacts_dir().map(|l| Located { path: l.path.join(CACHE_SUBDIR), source: l.source })
 }
 
+/// Подкаталог хранилища символов (SYM-1) под каталогом артефактов.
+pub const SYMBOLS_SUBDIR: &str = "symbols";
+
+/// Хранилище символов VectRE: `<каталог артефактов>\symbols`, раскладка
+/// сервера символов Microsoft (`<имя>\<GUID><age>\<имя>`). Сюда кладутся
+/// скачанные PDB; rdex `find_pdb` читает его как хранилище.
+#[must_use]
+pub fn symbols_dir() -> Option<Located> {
+    artifacts_dir().map(|l| Located { path: l.path.join(SYMBOLS_SUBDIR), source: l.source })
+}
+
 /// Подкаталог базы сигнатур функций (SIG-0) под каталогом артефактов.
 pub const SIGDB_SUBDIR: &str = "sigdb";
 

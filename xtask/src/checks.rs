@@ -174,6 +174,10 @@ fn run(what: &str, steps: &[Step], filter: &[String]) -> anyhow::Result<()> {
             cmd.current_dir(&root)
                 .env(STRICT_ENV, &strict)
                 .env(crate::app_dir::ENV, app_dir.path())
+                // SYM-1: проверка не ходит в сеть и не зависит от хранилищ
+                // символов этой машины (тесты на модулях System32).
+                .env("VECTRE_SYMBOL_SERVER", "off")
+                .env_remove("_NT_SYMBOL_PATH")
                 .envs(s.env.iter().copied())
                 .args(&args);
             if let Some(p) = package {

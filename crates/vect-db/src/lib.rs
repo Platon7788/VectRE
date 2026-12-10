@@ -251,6 +251,8 @@ pub use names_query::{
 };
 pub use outside_query::{Outside, neighbour_names, outside, outside_noreturn};
 pub use pages::{HALO, PAGE, Page, PageBytes, PageMap, PageSource, PatchError, patch};
+/// SYM-1: скачивание PDB модулей Windows (бинари включают при запуске).
+pub use vect_symsrv::{set_symbol_download, symbol_download};
 pub use pdb_query::{
     PdbStatus, open_path_with_sidecar, pdb_function_symbols, pdb_status, sidecar_pdb_for_image,
     validate_pdb,

@@ -166,6 +166,8 @@ async fn serve_with(cli: Cli) -> anyhow::Result<()> {
     if cli.no_module_files {
         vect_image::set_module_files(false);
     }
+    // SYM-1: PDB модулей Windows с сервера символов — кроме офлайна.
+    vect_db::set_symbol_download(!cli.no_module_files);
     // Один токен на остановку: транспорт SDK (дочерний, в `router`),
     // переписи обычных инструментов (смотрят между функциями) и задачи
     // (`shutdown_tasks` роняет их будущие) — всё гаснет от Ctrl-C.
