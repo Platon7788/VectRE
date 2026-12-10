@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use super::{
-    ByModel, Calls, Coverage, Exact, Exceptions, Handler, Hot, Import, LastCall, Limits, Registers,
-    Report, Spent, Stamp, Steps, Stop, Timing, Used, Writes,
+    ByModel, Calls, Coverage, Exact, Exceptions, Handler, Hot, Import, LastCall, Limits,
+    LoggedCall, Registers, Report, Spent, Stamp, Steps, Stop, Timing, Used, Writes, WrittenRange,
 };
 
 /// Group of rows, in display order.
@@ -157,7 +157,7 @@ impl Report {
         speed(&mut r, timing.as_ref(), steps.total);
         coverage_rows(&mut r, coverage);
         call_rows(&mut r, calls);
-        write_rows(&mut r, *writes);
+        write_rows(&mut r, writes);
         exception_rows(&mut r, exceptions);
         register_rows(&mut r, registers);
         stamp_rows(&mut r, *stamp);
@@ -281,8 +281,18 @@ fn coverage_rows(r: &mut Rows, coverage: &Coverage) {
 
 fn call_rows(r: &mut Rows, calls: &Calls) {
     use Section::Calls as S;
-    let Calls { total, listed, cut: calls_cut, placeholder, by_model, imports, imports_cut, last } =
-        calls;
+    let Calls {
+        total,
+        listed,
+        cut: calls_cut,
+        placeholder,
+        by_model,
+        imports,
+        imports_cut,
+        last,
+        log,
+        log_cut,
+    } = calls;
     r.exact(S, "calls.total", Value::Count(*total));
     r.exact(S, "calls.listed", Value::Count(*listed));
     r.exact(S, "calls.cut", Value::Count(*calls_cut));
@@ -305,6 +315,23 @@ fn call_rows(r: &mut Rows, calls: &Calls) {
         let t = format!("{} {call_site:#x} @{step}", name.display());
         r.push(S, "calls.last_listed", Value::Text(t), cut(*calls_cut > 0));
     }
+    for LoggedCall { step, call_site, name, library, args, model, returned } in log {
+        let mut t = format!("@{step} {call_site:#x} ");
+        if let Some(lib) = library {
+            let _ = write!(t, "{}!", lib.display());
+        }
+        let args: Vec<String> = args.iter().map(|a| format!("{a:#x}")).collect();
+        let _ = write!(t, "{}({})", name.display(), args.join(", "));
+        match returned {
+            Some(v) => {
+                let _ = write!(t, " -> {v:#x}");
+            }
+            None => t.push_str(" -> none"),
+        }
+        let _ = write!(t, " [{model}]");
+        r.exact(S, "calls.call", Value::Text(t));
+    }
+    r.exact(S, "calls.log_cut", Value::Count(*log_cut));
 }
 
 fn models(m: &ByModel) -> String {
@@ -328,13 +355,27 @@ fn models(m: &ByModel) -> String {
     if t.is_empty() { "none".to_owned() } else { t }
 }
 
-fn write_rows(r: &mut Rows, writes: Writes) {
-    let Writes { ranges, bytes, code_bytes, cut: ranges_cut } = writes;
-    let q = cut(ranges_cut > 0);
-    r.push(Section::Writes, "writes.ranges", Value::Count(ranges), q);
-    r.push(Section::Writes, "writes.bytes", Value::Count(bytes), q);
-    r.push(Section::Writes, "writes.code_bytes", Value::Count(code_bytes), q);
-    r.exact(Section::Writes, "writes.cut", Value::Count(ranges_cut));
+fn write_rows(r: &mut Rows, writes: &Writes) {
+    let Writes { ranges, bytes, code_bytes, cut: ranges_cut, list, list_cut } = writes;
+    let q = cut(*ranges_cut > 0);
+    r.push(Section::Writes, "writes.ranges", Value::Count(*ranges), q);
+    r.push(Section::Writes, "writes.bytes", Value::Count(*bytes), q);
+    r.push(Section::Writes, "writes.code_bytes", Value::Count(*code_bytes), q);
+    r.exact(Section::Writes, "writes.cut", Value::Count(*ranges_cut));
+    for WrittenRange { va, len, region, by, freed, rewritten, text } in list {
+        let mut t = format!("{va:#x} len={len} {region} by={by}");
+        if *freed {
+            t.push_str(" freed");
+        }
+        if *rewritten {
+            t.push_str(" rewritten");
+        }
+        if let Some(text) = text {
+            let _ = write!(t, " {}", text.display());
+        }
+        r.exact(Section::Writes, "writes.range", Value::Text(t));
+    }
+    r.exact(Section::Writes, "writes.list_cut", Value::Count(*list_cut));
 }
 
 fn exception_rows(r: &mut Rows, exceptions: &Exceptions) {

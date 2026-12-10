@@ -65,9 +65,17 @@ grouped by section:
   image's code, and the most executed ones.
 - **calls**: API calls counted exactly, even past the listing limit, by
   answer model. `calls.placeholder` counts calls answered without a model
-  of the API; a result that depends on them is a guess.
+  of the API; a result that depends on them is a guess. The first 256
+  listed calls follow in order as `calls.call` rows: step, call site,
+  `library!name`, the first four argument slots, the answer and what
+  answered it (`calls.log_cut` counts the rest).
 - **writes**: written ranges and bytes, and bytes written into the
-  image's code (self-modifying code).
+  image's code (self-modifying code). The first 64 ranges follow as
+  `writes.range` rows: address, length, region (`heap`, `image`,
+  `own_frame`, …), who wrote last (`guest` or `api`), `freed` or
+  `rewritten`, and the longest ASCII or UTF-16LE string in the bytes
+  (`ascii:"…"`, `utf16:"…"`, four characters or more) — a decryptor's
+  output shows here (`writes.list_cut` counts the rest).
 - **exceptions**: handler runs and how each ended.
 - **registers**: the general registers where the run stopped. These are
   not a result; only `returned` has one.
@@ -81,7 +89,9 @@ for what was kept, but a limit cut part of it) or `unknown` (not known
 for this run; never shown as zero). Names from the analysed binary
 (imports, libraries, mnemonics) pass a filter: characters outside
 letters, digits and `_.#@?$<>:~-` become `?`, names are cut at 96
-characters, and an altered name ends with `~`.
+characters, and an altered name ends with `~`. Strings found in written
+memory keep printable ASCII and spaces, are cut at 240 characters, and
+end with `~` when altered.
 
 For `emulate_request`, `emulate_status`, and operator-enabled `emulate_once`,
 see [MCP tools for one PE call](mcp.md#предложение-запуска-pe-функции).

@@ -6,8 +6,8 @@ use rdex::facts::{CallsByModel, Emulated, HandlerEnd, Measured};
 
 use super::{
     ByModel, Calls, Coverage, Exact, Exceptions, Handler, Hot, Import, LastCall, Limits,
-    MAX_HANDLERS, MAX_HOT, MAX_IMPORTS, Registers, Report, Spent, Stamp, Steps, Stop, Timing, Used,
-    Writes,
+    MAX_CALL_LOG, MAX_HANDLERS, MAX_HOT, MAX_IMPORTS, MAX_WRITE_LIST, Registers, Report, Spent,
+    Stamp, Steps, Stop, Timing, Used, Writes, trail,
 };
 use crate::GuestText;
 
@@ -56,9 +56,18 @@ pub fn build(run: &Emulated, measured: Option<Measured>, is_code: impl Fn(u64) -
             call_site: c.call_site,
             step: c.step,
         }),
+        log: run.calls.iter().take(MAX_CALL_LOG).map(trail::call).collect(),
+        log_cut: run.calls.len().saturating_sub(MAX_CALL_LOG) as u64,
     };
 
-    let mut writes = Writes { ranges: 0, bytes: 0, code_bytes: 0, cut: run.truncated.written };
+    let mut writes = Writes {
+        ranges: 0,
+        bytes: 0,
+        code_bytes: 0,
+        cut: run.truncated.written,
+        list: run.written.iter().take(MAX_WRITE_LIST).map(trail::written).collect(),
+        list_cut: run.written.len().saturating_sub(MAX_WRITE_LIST) as u64,
+    };
     for w in &run.written {
         writes.ranges += 1;
         writes.bytes += w.bytes.len() as u64;

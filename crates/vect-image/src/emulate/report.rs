@@ -10,10 +10,12 @@
 mod build;
 mod rows;
 mod stop;
+mod trail;
 
 pub use build::build;
 pub use rows::{Quality, Row, Section, Value};
 pub use stop::{Stop, budget_reason};
+pub use trail::{LoggedCall, MAX_CALL_LOG, MAX_WRITE_LIST, WrittenRange};
 
 use std::time::Duration;
 
@@ -113,6 +115,11 @@ pub struct Calls {
     pub imports_cut: u64,
     /// The last listed call.
     pub last: Option<LastCall>,
+    /// The first [`MAX_CALL_LOG`] listed calls in order, with arguments and
+    /// answers.
+    pub log: Vec<LoggedCall>,
+    /// Listed calls past the log.
+    pub log_cut: u64,
 }
 
 /// How calls were answered.
@@ -146,7 +153,7 @@ pub struct LastCall {
 }
 
 /// Memory the run wrote.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Writes {
     /// Ranges listed, and bytes in them.
     pub ranges: u64,
@@ -155,6 +162,10 @@ pub struct Writes {
     pub code_bytes: u64,
     /// Ranges a limit left out.
     pub cut: u64,
+    /// The first [`MAX_WRITE_LIST`] ranges, with the string found in each.
+    pub list: Vec<WrittenRange>,
+    /// Listed ranges past the list.
+    pub list_cut: u64,
 }
 
 /// Exception handlers the guest ran.
@@ -279,8 +290,33 @@ impl Report {
                         call_site: 0x401040,
                         step: 9,
                     }),
+                    log: vec![LoggedCall {
+                        step: 9,
+                        call_site: 0x401040,
+                        name: GuestText::new("GetTickCount"),
+                        library: Some(GuestText::new("KERNEL32.dll")),
+                        args: vec![0, 1, 2, 3],
+                        model: "shim",
+                        returned: Some(0x1234),
+                    }],
+                    log_cut: 0,
                 },
-                writes: Writes { ranges: 1, bytes: 16, code_bytes: 0, cut: 0 },
+                writes: Writes {
+                    ranges: 1,
+                    bytes: 16,
+                    code_bytes: 0,
+                    cut: 0,
+                    list: vec![WrittenRange {
+                        va: 0x7000,
+                        len: 16,
+                        region: "heap",
+                        by: "guest",
+                        freed: false,
+                        rewritten: false,
+                        text: Some(GuestText::line("ascii:\"secret key\"")),
+                    }],
+                    list_cut: 0,
+                },
                 exceptions: Exceptions {
                     handler_calls: 1,
                     handlers: vec![Handler {

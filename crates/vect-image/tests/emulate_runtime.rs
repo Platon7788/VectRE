@@ -213,3 +213,24 @@ fn an_unhandled_exception_and_written_bytes_reach_the_report() {
     assert_eq!(reason.value, Value::Text("guest_exception".to_owned()));
     assert!(rows.iter().any(|r| r.key == "stop.code" && r.value == Value::Hex(0x8000_0003)));
 }
+
+/// W1: what the guest wrote is listed by range, with the string found in
+/// it — what a reverser reads after running a decryptor.
+#[test]
+fn a_string_the_guest_wrote_is_named_in_the_write_list() {
+    // mov dword [rcx],'abcd'; mov dword [rcx+4],'efgh'; int3
+    let code = vec![
+        0xc7, 0x01, b'a', b'b', b'c', b'd', 0xc7, 0x41, 0x04, b'e', b'f', b'g', b'h', 0xcc,
+    ];
+    let file = pe_fixture::x64().with_text(code).build();
+    let image = Image::open_bytes(&file).unwrap();
+    let run = run_image(&image, request(&image, vec![Argument::Out(8)], 128), None).unwrap();
+    let writes = &run.report.exact.writes;
+    let named = writes.list.iter().filter_map(|w| w.text.as_ref()).map(|t| t.display());
+    assert!(named.clone().any(|t| t == "ascii:\"abcdefgh\""), "{writes:?}");
+    let rows = run.report.rows();
+    assert!(
+        rows.iter().any(|r| r.key == "writes.range" && r.value.display().contains("abcdefgh")),
+        "{rows:#?}"
+    );
+}
