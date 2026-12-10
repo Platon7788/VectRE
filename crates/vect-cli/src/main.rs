@@ -9,7 +9,10 @@
 
 #![forbid(unsafe_code)]
 
+mod dump_cmd;
 mod emulate_cmd;
+mod function_cmd;
+mod image_cmd;
 mod memory;
 mod perf;
 mod prewarm;
@@ -30,14 +33,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use vect_db::oracle::{PatchPlan, SEED, plan_patches, step, warm};
-use vect_db::queries::{Function, cfg as cfg_of, disassembler, vir_low, vir_ssa, vir_ssa_raw};
-use vect_db::{
-    Database, ImageInput, PageSource, abi_of, decompile as decompile_of, decompile_with_names,
-    frame as frame_of, high as high_of, signature as signature_of, structure as structure_of,
-    types as types_of,
-};
-use vect_lift::x86::X86Lifter;
+use vect_db::queries::{Function, cfg as cfg_of};
+use vect_db::{Database, ImageInput};
 
 #[derive(Parser)]
 #[command(name = "vectre", version, about = "VectRE — reverse engineering engine")]
@@ -139,6 +136,7 @@ impl Command {
             | Command::Warm { path }
             | Command::Triage { path }
             | Command::Threads { path }
+            | Command::Objects { path }
             | Command::Regions { path, .. } => Some(path),
             Command::Project { .. } | Command::Sigdb { .. } | Command::Emulate(_) => None,
         }
@@ -325,6 +323,9 @@ enum Command {
     /// W1: нити дампа со стеками и «где упало» — как MCP `threads` и
     /// Debug-панель GUI.
     Threads { path: String },
+    /// W1: перепись живых объектов C++ дампа по классам (rdex K2) — как
+    /// MCP `objects` и перепись окна «Кучи» GUI. Дорого на больших дампах.
+    Objects { path: String },
     /// MEM-1b: области кода и решение о каждой (правдоподобие, решение
     /// пользователя из `--project`): исключённая — без межпроцедурного.
     Regions {
@@ -479,21 +480,22 @@ fn run(command: Command) -> Result<()> {
         Command::Search { path, mode, query, addr, project } => {
             search(&path, mode, &query, addr, project.as_deref())
         }
-        Command::Vir { path, addr } => vir(&path, addr),
-        Command::Ssa { path, addr, raw } => ssa(&path, addr, raw),
-        Command::Signature { path, addr } => signature(&path, addr),
-        Command::Frame { path, addr } => frame(&path, addr),
-        Command::High { path, addr } => high(&path, addr),
-        Command::Structure { path, addr } => structure(&path, addr),
-        Command::Decompile { path, addr, project } => decompile(&path, addr, project.as_deref()),
-        Command::Deobf { path, addr } => deobf(&path, addr),
-        Command::Types { path, addr } => types(&path, addr),
-        Command::Census { path, top, intrinsics } => census(&path, top, intrinsics),
-        Command::SsaCensus { path, states } => ssa_census(&path, states),
-        Command::Incremental { path, patches } => incremental(&path, patches),
+        Command::Vir { path, addr } => function_cmd::vir(&path, addr),
+        Command::Ssa { path, addr, raw } => function_cmd::ssa(&path, addr, raw),
+        Command::Signature { path, addr } => function_cmd::signature(&path, addr),
+        Command::Frame { path, addr } => function_cmd::frame(&path, addr),
+        Command::High { path, addr } => function_cmd::high(&path, addr),
+        Command::Structure { path, addr } => function_cmd::structure(&path, addr),
+        Command::Decompile { path, addr, project } => function_cmd::decompile(&path, addr, project.as_deref()),
+        Command::Deobf { path, addr } => function_cmd::deobf(&path, addr),
+        Command::Types { path, addr } => function_cmd::types(&path, addr),
+        Command::Census { path, top, intrinsics } => image_cmd::census(&path, top, intrinsics),
+        Command::SsaCensus { path, states } => image_cmd::ssa_census(&path, states),
+        Command::Incremental { path, patches } => image_cmd::incremental(&path, patches),
         Command::Warm { path } => prewarm::run(&path),
         Command::Triage { path } => triage_cmd::run(&path),
-        Command::Threads { path } => triage_cmd::threads(&path),
+        Command::Threads { path } => dump_cmd::threads(&path),
+        Command::Objects { path } => dump_cmd::objects(&path),
         Command::Regions { path, project } => regions::run(&path, project.as_deref()),
         Command::Sigdb { command } => sigdb_cmd::run(command),
         Command::Project { command } => match command {
@@ -609,285 +611,4 @@ fn search(
 
 fn xref_items(addrs: &[u64], names: &BTreeMap<u64, String>) -> Vec<vect_print::Xref> {
     addrs.iter().map(|&addr| vect_print::Xref { addr, name: name_of(names, addr) }).collect()
-}
-
-/// Один базовый блок в VIR, инструкция за инструкцией.
-///
-/// Печать идёт парами «машинный текст — операции, которые он породил»,
-/// потому что в этом виде расхождение видно глазом: список операций сам по
-/// себе не с чем сравнить.
-fn vir(path: &str, addr: u64) -> Result<()> {
-    let (db, img) = open(path)?;
-    let cfg = cfg_of(&db, img, Function::new(&db, addr));
-
-    let entry = cfg.entry().context("не код")?;
-    let block = cfg.block(entry);
-    let bits = img.parsed(&db).bits();
-    let dis = disassembler(bits);
-    let lifter = X86Lifter::new(bits);
-    let src = PageSource::new(&db, img);
-
-    // Обход блока — декод, лифт и печать пары «инструкция → операции» — живёт
-    // в `vect-print`: он один и тот же у CLI и у сервера.
-    print!("{}", vect_print::vir(path, bits, block, &src, &dis, &lifter));
-    Ok(())
-}
-
-/// SSA одной функции: то, что стадия A3 строит поверх подъёма, — блоки с
-/// адресами, φ, операции над версиями слотов.
-///
-/// Функция с отказом лифтера не печатается вовсе: SSA по функции с дырами
-/// лгала бы о том, какая версия куда доходит (`SsaBuildError::Incomplete`),
-/// и вместо неё печатаются сами отказы — адрес и причина.
-fn ssa(path: &str, addr: u64, raw: bool) -> Result<()> {
-    let (db, img) = open(path)?;
-    let f = Function::new(&db, addr);
-    if cfg_of(&db, img, f).is_empty() {
-        bail!("{addr:#x} is not executable code in {path}");
-    }
-    let lifted = vir_low(&db, img, f);
-    if !lifted.is_complete() {
-        print!("{}", vect_print::ssa_refusals(&lifted.refused));
-        bail!("{addr:#x}: функция поднята не целиком, отказов {}", lifted.refused.len());
-    }
-    // Ошибка построителя — результат запроса, а не значение: в цепочку
-    // `anyhow` идёт её текст, и печатается он так же, как печаталась бы она.
-    let built = if raw { vir_ssa_raw(&db, img, f) } else { vir_ssa(&db, img, f) };
-    let ssa = built
-        .as_ref()
-        .map_err(|e| anyhow::Error::msg(e.to_string()))
-        .with_context(|| format!("{addr:#x}: SSA не построена"))?;
-
-    print!(
-        "{}",
-        vect_print::ssa_header(
-            path,
-            img.parsed(&db).bits(),
-            addr,
-            lifted.end,
-            ssa.blocks.len(),
-            raw
-        )
-    );
-    print!("{}", vect_print::ssa_body(lifted, ssa));
-    Ok(())
-}
-
-/// Сигнатура функции.
-///
-/// Отказ печатается как ответ, а не как ошибка: запрос отвечает на любую
-/// функцию (тотальность, спек §5.1), и то, чего он не смог, названо в
-/// диагностиках. Ошибкой остаётся одно — адрес, который не код: там
-/// отвечать не о чем.
-fn signature(path: &str, addr: u64) -> Result<()> {
-    let (db, img) = open(path)?;
-    let f = Function::new(&db, addr);
-    if cfg_of(&db, img, f).is_empty() {
-        bail!("{addr:#x} is not executable code in {path}");
-    }
-    let bits = img.parsed(&db).bits();
-    let abi = abi_of(&db, img);
-    print!("{}", vect_print::signature(path, bits, addr, signature_of(&db, img, f), &abi));
-    Ok(())
-}
-
-/// Кадр стека функции — то же правило тотальности, что у `signature`.
-fn frame(path: &str, addr: u64) -> Result<()> {
-    let (db, img) = open(path)?;
-    let f = Function::new(&db, addr);
-    if cfg_of(&db, img, f).is_empty() {
-        bail!("{addr:#x} is not executable code in {path}");
-    }
-    let bits = img.parsed(&db).bits();
-    let abi = abi_of(&db, img);
-    print!("{}", vect_print::frame(path, bits, addr, frame_of(&db, img, f), &abi));
-    Ok(())
-}
-
-/// VIR-High функции — то же правило тотальности, что у `signature`.
-fn high(path: &str, addr: u64) -> Result<()> {
-    let (db, img) = open(path)?;
-    let f = Function::new(&db, addr);
-    if cfg_of(&db, img, f).is_empty() {
-        bail!("{addr:#x} is not executable code in {path}");
-    }
-    let bits = img.parsed(&db).bits();
-    print!("{}", vect_print::high(path, bits, addr, high_of(&db, img, f)));
-    Ok(())
-}
-
-/// Дерево регионов функции — то же правило тотальности, что у `high`.
-fn structure(path: &str, addr: u64) -> Result<()> {
-    let (db, img) = open(path)?;
-    let f = Function::new(&db, addr);
-    if cfg_of(&db, img, f).is_empty() {
-        bail!("{addr:#x} is not executable code in {path}");
-    }
-    let bits = img.parsed(&db).bits();
-    let h = high_of(&db, img, f);
-    print!("{}", vect_print::structure(path, bits, addr, structure_of(&db, img, f), &h.value));
-    Ok(())
-}
-
-/// Печать C функции — то же правило тотальности, что у `high`: не-код —
-/// ошибка, иначе текст даже при `done == false`.
-fn decompile(path: &str, addr: u64, project: Option<&str>) -> Result<()> {
-    let view = load_project(project, path)?;
-    let (mut db, img) = open(path)?;
-    apply_seeds(&mut db, img, view.as_ref());
-    let f = Function::new(&db, addr);
-    if cfg_of(&db, img, f).is_empty() {
-        bail!("{addr:#x} is not executable code in {path}");
-    }
-    let bits = img.parsed(&db).bits();
-    let printed = match view {
-        Some(view) => {
-            // MEM-2: имена по адресу — печати нужны только вызываемые.
-            let found = perf::functions(&db, img, path);
-            let names = vect_db::FoldedNames::new(&db, img, found, &view.overlay);
-            let p = decompile_with_names(&db, img, f, Some(&names));
-            vect_print::decompile_text(path, bits, addr, &p)
-        }
-        None => vect_print::decompile_text(path, bits, addr, decompile_of(&db, img, f)),
-    };
-    print!("{printed}");
-    Ok(())
-}
-
-/// Диагностики recovered и краткий C — то же правило тотальности, что у
-/// `decompile`: не-код — ошибка, иначе текст даже при `done == false`.
-fn deobf(path: &str, addr: u64) -> Result<()> {
-    let (db, img) = open(path)?;
-    let f = Function::new(&db, addr);
-    if cfg_of(&db, img, f).is_empty() {
-        bail!("{addr:#x} is not executable code in {path}");
-    }
-    let bits = img.parsed(&db).bits();
-    print!("{}", vect_print::deobf_text(path, bits, addr, decompile_of(&db, img, f)));
-    Ok(())
-}
-
-/// Типы функции — то же правило тотальности, что у `high`: не-код —
-/// ошибка, иначе текст даже при `done == false`. Нет PDB — не ошибка.
-fn types(path: &str, addr: u64) -> Result<()> {
-    let (db, img) = open(path)?;
-    let f = Function::new(&db, addr);
-    if cfg_of(&db, img, f).is_empty() {
-        bail!("{addr:#x} is not executable code in {path}");
-    }
-    let bits = img.parsed(&db).bits();
-    print!("{}", vect_print::types(path, bits, addr, types_of(&db, img, f)));
-    Ok(())
-}
-
-/// Перепись покрытия лифтера: не впечатление от пары примеров, а число по
-/// всем блокам всех найденных функций образа.
-fn census(path: &str, top: usize, intrinsics: bool) -> Result<()> {
-    let (db, img) = open(path)?;
-    let total = perf::functions(&db, img, path).len();
-    let c = perf::walk(vect_perf::Phase::Census, path, total, || {
-        let c = vect_db::census(&db, img);
-        (c, c.functions)
-    });
-
-    print!("{}", vect_print::census(path, img.parsed(&db).bits(), c, top, intrinsics));
-    print!("{}", regions::census_note(&db, img).unwrap_or_default());
-    Ok(())
-}
-
-/// Перепись SSA (спек §2): сколько функций поднято целиком, сколько
-/// согласны с Low на всех состояниях, сколько — по отказу, сколько
-/// разошлись (обязано быть ноль), и что стало с флагами.
-fn ssa_census(path: &str, states: usize) -> Result<()> {
-    let (db, img) = open(path)?;
-    // Время в выводе — как было: поиск функций и перепись вместе.
-    let started = std::time::Instant::now();
-    let total = perf::functions(&db, img, path).len();
-    let c = perf::walk(vect_perf::Phase::SsaCensus, path, total, || {
-        let c = vect_db::ssa_census(&db, img, vect_db::clamp_states(states));
-        (c, c.functions)
-    });
-    let elapsed = started.elapsed();
-
-    print!("{}", vect_print::ssa_census(path, img.parsed(&db).bits(), c, Some(elapsed)));
-    Ok(())
-}
-
-/// Оракул кэша (спек A4 §2, §7): число, которым стадия отвечает за
-/// инкрементальность. Каждая строка — один патч: сколько `cfg` и `vir_ssa`
-/// исполнились заново из всех функций, сошёлся ли кэш со свежей базой и
-/// сошлись ли переписи — их свежая база считает с нуля, и сверяются они на
-/// последнем шаге (рулинг R5), на остальных — «не проверялась».
-fn incremental(path: &str, patches: usize) -> Result<()> {
-    let (mut db, img) = open(path)?;
-    // Оракул считает пересчёты по телеметрии — ей здесь быть.
-    db.set_telemetry(true);
-    // `step` открывает свежую базу из байтов: оракул кэша — про PE. Дамп
-    // отображается, не копируется, и патч дампа этот оракул не поддерживает.
-    let file = std::fs::read(path).with_context(|| format!("reading {path}"))?;
-    if file.starts_with(b"MDMP") {
-        bail!("{path}: оракул кэша работает по байтам PE; minidump отображается, не копируется");
-    }
-    let started = std::time::Instant::now();
-    let total = warm(&mut db, img);
-    let plan = plan_patches(&db, img, patches, SEED);
-    println!(
-        "{path}: {}-bit, {total} функций, прогрев {:.1} с, патчей {} (зерно {SEED:#x})",
-        img.parsed(&db).bits(),
-        started.elapsed().as_secs_f64(),
-        plan.len()
-    );
-    if plan.is_empty() {
-        bail!("нет функций с блоком ≥ 4 байт — нечего патчить");
-    }
-    if plan.len() < patches {
-        println!("  в образе нашлось меньше мест для патча, чем запрошено");
-    }
-    println!(
-        "  {:>3}  {:>18}  {:>18}  {:>4}  {:>12}  {:>12}  {:>11}  перепись",
-        "шаг", "функция", "адрес", "байт", "cfg заново", "ssa заново", "расхождений"
-    );
-
-    let mut applied: Vec<PatchPlan> = Vec::new();
-    let (mut ssa_sum, mut cfg_sum, mut diverged) = (0usize, 0usize, 0usize);
-    let steps = plan.len();
-    for (i, next) in plan.into_iter().enumerate() {
-        let (function, addr, byte) = (next.function, next.addr, next.byte);
-        let r = step(&mut db, img, &file, &mut applied, next, i + 1 == steps)
-            .with_context(|| format!("шаг {i}: патч {addr:#x} не лёг"))?;
-        let census = match r.census_equal {
-            Some(true) => "равна",
-            Some(false) => "РАЗОШЛАСЬ",
-            None => "не проверялась",
-        };
-        println!(
-            "  {i:>3}  {function:#18x}  {addr:#18x}  {byte:#04x}  {:>5} / {:<5}  {:>5} / {:<5}  {:>11}  {census}",
-            r.reexecuted_cfg,
-            r.functions,
-            r.reexecuted_ssa,
-            r.functions,
-            r.divergences.len()
-        );
-        for d in r.divergences.iter().take(10) {
-            match d.function {
-                Some(f) => println!("       {f:#018x}  {}", d.what),
-                None => println!("       {:>18}  {}", "перепись", d.what),
-            }
-        }
-        ssa_sum += r.reexecuted_ssa;
-        cfg_sum += r.reexecuted_cfg;
-        diverged += r.divergences.len();
-    }
-    let steps = applied.len().max(1) as f64;
-    println!(
-        "  итог: за патч в среднем cfg {:.1}, ssa {:.1} из {total} ({:.2}%); расхождений {diverged}; время {:.1} с",
-        cfg_sum as f64 / steps,
-        ssa_sum as f64 / steps,
-        100.0 * ssa_sum as f64 / steps / total.max(1) as f64,
-        started.elapsed().as_secs_f64()
-    );
-    if diverged > 0 {
-        bail!("кэш разошёлся со свежей базой: {diverged}");
-    }
-    Ok(())
 }

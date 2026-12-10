@@ -25,3 +25,24 @@ fn the_cli_prints_the_shared_rows() {
         format!("{path}: triage of the file on disk\n{}", vect_image::triage::rows::render(&rows));
     assert_eq!(String::from_utf8(out.stdout).unwrap(), want);
 }
+
+/// W1: `vectre threads` and `vectre objects` refuse a PE by name: threads
+/// and objects belong to a captured process.
+#[test]
+fn the_dump_commands_refuse_a_pe_by_name() {
+    let path = corpus("calls-x64-O2.exe");
+    for (command, what) in [("threads", "threads"), ("objects", "objects")] {
+        let out = vect_perf::app_dir::test_command(env!("CARGO_BIN_EXE_vectre"))
+            .args([command, &path])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{command}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(&format!(
+                "is a PE file, not a minidump: {what} belong to a captured process"
+            )),
+            "{command}: {err}"
+        );
+    }
+}

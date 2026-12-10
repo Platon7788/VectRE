@@ -151,6 +151,7 @@ mod layout_query;
 mod listing_query;
 mod name_forms;
 mod names_query;
+mod objects_query;
 pub mod oracle;
 mod outside_query;
 mod pages;
@@ -227,6 +228,9 @@ pub use iat_query::{
 };
 pub use iat_slots::{IatRow, IatSites, IatTable, iat_table};
 pub use image_query::{Import, imports};
+pub use objects_query::{
+    CLASSES_SHOWN, CensusClass, CensusSummary, ObjectCensus, census_text, object_census, summarize,
+};
 // An import's declaration by its name: the static table the analyses read
 // (the return-proof oracles read it as their input too).
 pub use import_sig::{import_signature, variadic_fixed_words};

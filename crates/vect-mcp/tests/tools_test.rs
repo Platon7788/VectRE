@@ -69,6 +69,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "make_function",
             "modules",
             "names",
+            "objects",
             "open",
             "patch",
             "patches",

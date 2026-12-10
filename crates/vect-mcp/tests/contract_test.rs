@@ -167,6 +167,18 @@ fn payload(tool: &str) -> Payload {
         "emulate_request" => Fields(&["ticket", "decision"]),
         "emulate_status" => Fields(&["decision"]),
         "triage" => Fields(&["image", "path", "rows"]),
+        "objects" => Fields(&[
+            "scan",
+            "candidates",
+            "unverified",
+            "objects",
+            "types_open",
+            "undecided",
+            "refusals",
+            "total",
+            "classes",
+            "next_cursor",
+        ]),
         "threads" => Fields(&["crash", "threads", "no_stack", "module_files_would_help"]),
         other => panic!("{other}: no entry in `payload` - decide where its answer lives"),
     }
@@ -245,10 +257,11 @@ async fn refusals_and_protocol_errors_carry_the_status_envelope() {
         call(&live, "entry", json!({ "image": image })).await.structured_content.unwrap()["addr"]
             .as_u64()
             .unwrap();
-    let cases: [(&'static str, Value, &str); 3] = [
+    let cases: [(&'static str, Value, &str); 4] = [
         ("xrefs", json!({ "image": image, "addr": base + 1 }), "not_a_function"),
         ("signature", json!({ "image": image, "addr": 1 }), "not_code"),
         ("heaps", json!({ "image": image }), "not_a_dump"),
+        ("objects", json!({ "image": image }), "not_a_dump"),
     ];
     for (tool, args, code) in cases {
         let r = call(&live, tool, args.clone()).await;
@@ -290,6 +303,15 @@ async fn dump_heaps(live: &Live, schemas: &Map<String, Value>, seen: &mut BTreeS
     // W1: нити дампа (у фикстуры без потока нитей — пусто, без падения).
     let th = checked(live, schemas, seen, "threads", json!({ "image": image })).await;
     assert!(th["crash"].is_null(), "{th}");
+    // W1: перепись объектов — у фикстуры без нитей объектов нет, отказы
+    // rdex кодом (не пустой ответ без причины).
+    let o = checked(live, schemas, seen, "objects", json!({ "image": image })).await;
+    assert_eq!(o["objects"], 0, "{o}");
+    assert!(
+        !o["refusals"].as_array().unwrap().is_empty()
+            || !o["types_open"].as_array().unwrap().is_empty(),
+        "{o}"
+    );
     // W1: у дампа файла PE нет — отказ `not_a_file`, не пустая сводка.
     let t = call(live, "triage", json!({ "image": image })).await;
     assert_eq!(t.is_error, Some(true), "{t:?}");

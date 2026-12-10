@@ -70,6 +70,12 @@ the invariants each stage protects.
   build date, subsystem, .NET, overlay, checksum, DVRT, mitigations and
   rdex's findings. The file is re-read and checked against the opened image;
   a dump or region is refused.
+- **Dump threads and objects.** `vectre threads` and MCP `threads` list each
+  thread's call stack (module+offset, function start, how each frame was
+  found, why the walk ended) and where the process crashed — the GUI's Debug
+  pane shows the same. `vectre objects`, MCP `objects` and the GUI's heap
+  census count the live C++ objects of a dump by class (RTTI name, state,
+  proof tier), with rdex's refusals by code. x86 stacks wait on rdex.
 
 ## Requirements
 
