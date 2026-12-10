@@ -35,6 +35,7 @@ pub(super) fn job_root(job: &Job, slots: &Slots) -> Option<(String, bool)> {
         Job::StringXrefs { image_id, .. } => ("string xrefs".to_owned(), *image_id, false),
         Job::DataNames { image_id } => ("data names".to_owned(), *image_id, false),
         Job::Diagnostics { image_id } => ("diagnostics".to_owned(), *image_id, true),
+        Job::Triage { image_id } => ("file triage".to_owned(), *image_id, true),
         Job::WarmSignatures { image_id, .. } => ("signature warm-up".to_owned(), *image_id, false),
         Job::ImageFacts { image_id } => ("image facts".to_owned(), *image_id, false),
         Job::Regions { image_id } => ("code regions".to_owned(), *image_id, false),

@@ -96,6 +96,7 @@ impl App {
         for image_id in std::mem::take(&mut self.forgotten_windows) {
             let _ = WindowPanel::forget(ctx, crate::strings_window::window_id(image_id));
             let _ = WindowPanel::forget(ctx, crate::diagnostics_window::window_id(image_id));
+            let _ = WindowPanel::forget(ctx, crate::file_window::window_id(image_id));
             let _ = WindowPanel::forget(ctx, crate::heaps_window::window_id(image_id));
         }
         if !self.windows_restored {

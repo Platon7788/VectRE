@@ -169,6 +169,9 @@ pub enum Job {
     /// открытие и, у дампа, обходы релокаций и куч). Ответ —
     /// `Msg::Diagnostics`; окно «Диагностики» и чип панели инструментов.
     Diagnostics { image_id: u64 },
+    /// W1: сводка файла образа для окна «Файл» (`vect_image::triage::of_file`:
+    /// файл читается заново и сверяется с открытым). Ответ — `Msg::Triage`.
+    Triage { image_id: u64 },
     /// F21: карта данных модуля с базой `base` (`vect_db::module_data_types`)
     /// — для типов строк данных листинга. Ставит пул (модуль
     /// `worker::data_maps`), не App. Ответ — `Msg::DataMapReady`.
@@ -687,6 +690,12 @@ pub enum Msg {
     Diagnostics {
         image_id: u64,
         groups: Result<Arc<[vect_db::DiagGroup]>, String>,
+    },
+    /// Ответ на [`Job::Triage`]: строки сводки или текст отказа (не тот
+    /// файл, дамп, паника).
+    Triage {
+        image_id: u64,
+        rows: Result<Vec<vect_image::triage::rows::Row>, String>,
     },
     /// F21: карта данных модуля `base` построена (`Job::DataMap`; у PE —
     /// `Job::Diagnostics`, который строит её ради строк диагностики): группы

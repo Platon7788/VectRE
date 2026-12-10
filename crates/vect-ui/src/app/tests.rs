@@ -9,6 +9,7 @@ mod dock1;
 mod dup;
 mod emulate;
 mod export;
+mod file_triage;
 mod fix_rn;
 mod functions_table;
 mod graph_refresh;

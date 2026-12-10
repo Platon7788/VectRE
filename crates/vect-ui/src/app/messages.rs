@@ -460,6 +460,7 @@ impl App {
                 self.on_chunk_tips(image_id, key, generation, tips);
             }
             Msg::Heaps { image_id, walk } => self.on_heaps(image_id, walk),
+            Msg::Triage { image_id, rows } => self.on_triage(image_id, rows),
             Msg::HeapCensus { image_id, census } => self.on_heap_census(image_id, census),
             Msg::HeapObject { image_id, addr, object } => {
                 self.on_heap_object(image_id, addr, object);
@@ -665,6 +666,7 @@ pub(super) fn job_image(job: &Job) -> Option<u64> {
         | Job::StringXrefs { image_id, .. }
         | Job::DataNames { image_id }
         | Job::Diagnostics { image_id }
+        | Job::Triage { image_id }
         | Job::DataMap { image_id, .. }
         | Job::Heaps { image_id, .. }
         | Job::HeapCensus { image_id, .. }
@@ -720,6 +722,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::StringXrefs { image_id, .. }
         | Msg::DataNames { image_id, .. }
         | Msg::Diagnostics { image_id, .. }
+        | Msg::Triage { image_id, .. }
         | Msg::DataMapReady { image_id, .. }
         | Msg::Heaps { image_id, .. }
         | Msg::HeapCensus { image_id, .. }

@@ -309,6 +309,7 @@ fn retry_copy(job: &Job) -> Option<(u64, Job)> {
         },
         Job::DataNames { image_id } => Job::DataNames { image_id: *image_id },
         Job::Diagnostics { image_id } => Job::Diagnostics { image_id: *image_id },
+        Job::Triage { image_id } => Job::Triage { image_id: *image_id },
         Job::WarmSignatures { image_id, from } => {
             Job::WarmSignatures { image_id: *image_id, from: *from }
         }
@@ -326,6 +327,7 @@ fn retry_copy(job: &Job) -> Option<(u64, Job)> {
         | Job::Search { image_id, .. }
         | Job::DataNames { image_id }
         | Job::Diagnostics { image_id }
+        | Job::Triage { image_id }
         | Job::WarmSignatures { image_id, .. }
         | Job::ImageFacts { image_id }
         | Job::LoadStrings { image_id }
@@ -362,6 +364,7 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
         Job::StringXrefs { .. } => zone!("job::string_xrefs", category = "job"),
         Job::DataNames { .. } => zone!("job::data_names", category = "job"),
         Job::Diagnostics { .. } => zone!("job::diagnostics", category = "job"),
+        Job::Triage { .. } => zone!("job::triage", category = "job"),
         Job::DataMap { .. } => zone!("job::data_map", category = "job"),
         Job::Heaps { .. } => zone!("job::heaps", category = "job"),
         Job::HeapCensus { .. } => zone!("job::heap_census", category = "job"),
@@ -473,6 +476,7 @@ pub(super) enum PanicFallback {
     ImageClosed { image_id: u64 },
     DataNames { image_id: u64 },
     Diagnostics { image_id: u64 },
+    Triage { image_id: u64 },
     DataMap { image_id: u64, base: u64 },
     Heaps { image_id: u64 },
     HeapCensus { image_id: u64 },
@@ -545,6 +549,7 @@ pub(super) fn panic_fallback(job: &Job) -> PanicFallback {
         },
         Job::DataNames { image_id } => PanicFallback::DataNames { image_id: *image_id },
         Job::Diagnostics { image_id } => PanicFallback::Diagnostics { image_id: *image_id },
+        Job::Triage { image_id } => PanicFallback::Triage { image_id: *image_id },
         Job::Heaps { image_id, .. } => PanicFallback::Heaps { image_id: *image_id },
         Job::HeapCensus { image_id, .. } => PanicFallback::HeapCensus { image_id: *image_id },
         Job::HeapObject { image_id, addr, .. } => {
@@ -609,6 +614,7 @@ impl PanicFallback {
                 Msg::DataNames { image_id, names: Arc::default() }
             }
             Self::Diagnostics { image_id } => Msg::Diagnostics { image_id, groups: Err(err) },
+            Self::Triage { image_id } => Msg::Triage { image_id, rows: Err(err) },
             Self::Heaps { image_id } => {
                 Msg::Heaps { image_id, walk: crate::heaps_window::HeapsReply::Failed(err) }
             }

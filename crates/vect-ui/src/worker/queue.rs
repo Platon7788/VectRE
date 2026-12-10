@@ -85,6 +85,7 @@ pub fn job_priority(job: &Job) -> JobPriority {
         | Job::HeapCensus { .. }
         | Job::HeapObject { .. }
         | Job::Diagnostics { .. }
+        | Job::Triage { .. }
         | Job::VerifySampleChecksum { .. }
         | Job::ProbeSample { .. } => JobPriority::Mid,
         Job::ListingChunk { .. }

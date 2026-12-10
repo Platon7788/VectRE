@@ -210,6 +210,7 @@ impl App {
         self.show_strings(ui);
         self.show_heaps(ui);
         self.show_diagnostics(ui);
+        self.show_file_window(ui);
         self.show_search(ui, tokens);
         self.show_sample_offer(ui, tokens);
         self.show_rename(ui);

@@ -26,6 +26,7 @@ mod console_mcp;
 mod data_items;
 mod debug_pane;
 mod diagnostics_window;
+mod file_window;
 mod dialogs;
 mod event_loop;
 mod export;

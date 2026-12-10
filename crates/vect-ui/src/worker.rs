@@ -44,6 +44,7 @@ mod slots;
 mod snapshot;
 #[cfg(test)]
 mod tests;
+mod triage;
 mod warm;
 
 use std::collections::{BTreeMap, HashMap, HashSet};

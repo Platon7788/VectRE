@@ -26,6 +26,8 @@ pub(crate) enum WindowItem {
     /// Классы модуля деревом наследования (rdex).
     Classes,
     Diagnostics,
+    /// Сводка файла образа (W1): хэши, Rich header, защиты, находки rdex.
+    File,
     /// Только у минидампа — на вкладке PE пункта нет.
     Debug,
     Search,
@@ -34,12 +36,13 @@ pub(crate) enum WindowItem {
 
 impl WindowItem {
     /// Все пункты в порядке меню.
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Imports,
         Self::Exports,
         Self::Vftables,
         Self::Classes,
         Self::Diagnostics,
+        Self::File,
         Self::Debug,
         Self::Search,
         Self::Console,
@@ -54,6 +57,7 @@ impl WindowItem {
             Self::Vftables => KeyboardShortcut::new(CTRL_SHIFT, Key::V),
             Self::Classes => KeyboardShortcut::new(CTRL_SHIFT, Key::L),
             Self::Diagnostics => KeyboardShortcut::new(CTRL_SHIFT, Key::D),
+            Self::File => KeyboardShortcut::new(CTRL_SHIFT, Key::T),
             Self::Debug => KeyboardShortcut::new(CTRL_SHIFT, Key::M),
             Self::Search => KeyboardShortcut::new(Modifiers::COMMAND, Key::F),
             Self::Console => KeyboardShortcut::new(Modifiers::NONE, Key::Backtick),
@@ -76,6 +80,7 @@ impl WindowItem {
             Self::Vftables => K::PaneVftables,
             Self::Classes => K::PaneClasses,
             Self::Diagnostics => K::PaneDiagnostics,
+            Self::File => K::PaneFile,
             Self::Debug => K::PaneDebug,
             Self::Search => K::SearchTitle,
             Self::Console => K::ConsoleTitle,
@@ -104,6 +109,7 @@ impl App {
             WindowItem::Diagnostics => {
                 self.view.current_tab().is_some_and(|id| self.diagnostics_window_open(id))
             }
+            WindowItem::File => self.view.current_tab().is_some_and(|id| self.file_window_open(id)),
             WindowItem::Debug => self.debug_open,
             WindowItem::Search => self.search_open,
             WindowItem::Console => self.console_open,
@@ -111,7 +117,7 @@ impl App {
     }
 
     /// Открыть или закрыть окно пункта (как чип раньше): каталоги и
-    /// «Отладка» переключаются, диагностики и поиск — открываются или
+    /// «Отладка» переключаются, диагностики, «Файл» и поиск — открываются или
     /// поднимаются, консоль — переключается, как по `` ` ``.
     pub(crate) fn toggle_window_item(&mut self, item: WindowItem) {
         match item {
@@ -121,6 +127,9 @@ impl App {
             WindowItem::Classes => self.classes_open = !self.classes_open,
             WindowItem::Diagnostics => {
                 let _ = self.open_diagnostics_window();
+            }
+            WindowItem::File => {
+                let _ = self.open_file_window();
             }
             WindowItem::Debug => self.debug_open = !self.debug_open,
             WindowItem::Search => self.search_open = true,

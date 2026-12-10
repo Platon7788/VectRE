@@ -104,6 +104,17 @@ macro_rules! window_keys {
         "Неприменённые черновики будут потеряны при выходе. Отмените выход, чтобы скопировать или применить их.",
         "Unapplied drafts will be lost on exit. Cancel to copy or apply them.",
     ),
+    // W1: окно «Файл» — сводка файла образа (`vect_image::triage`).
+    PaneFile => ("Файл", "File"),
+    FileWindowTitle => ("Файл — {name}", "File — {name}"),
+    FileTriageLoading => ("файл читается и сверяется…", "reading and checking the file…"),
+    FileTriageRefused => ("Сводки нет: {why}", "No triage: {why}"),
+    FileTriageReread => ("Перечитать", "Read again"),
+    FileSectionIdentity => ("Опознание", "Identity"),
+    FileSectionBuild => ("Сборка (Rich header)", "Build (Rich header)"),
+    FileSectionStructure => ("Строение", "Structure"),
+    FileSectionMitigations => ("Защиты", "Mitigations"),
+    FileSectionFindings => ("Находки rdex", "rdex findings"),
         $($($more)*)?
         }
     };

@@ -817,6 +817,7 @@ mod drop;
 mod drop_target;
 mod emulate;
 mod export;
+mod file_triage;
 mod heaps;
 mod hub;
 mod jobs;

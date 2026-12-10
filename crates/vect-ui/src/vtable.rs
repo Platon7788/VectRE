@@ -289,6 +289,9 @@ pub struct ImageTables {
     /// LST-4: окно «Диагностики» образца — открыто ли, фильтр, сортировка,
     /// раскрытые группы. Своё у каждой вкладки, как окно строк.
     pub diagnostics: crate::diagnostics_window::DiagnosticsWindow,
+    /// W1: окно «Файл» образа — открыто ли и сводка файла (считается один
+    /// раз на вкладку, при первом открытии).
+    pub(crate) file: crate::file_window::FileWindow,
     /// UI-4: окно «Отладка» образца-дампа — раздел, таблицы, фильтры,
     /// дерево нитей.
     pub(crate) debug: crate::debug_pane::DebugTables,
@@ -406,6 +409,7 @@ impl Default for ImageTables {
             types: sorted_by(TYPE_COL_NAME),
             strings: crate::strings_window::StringsWindow::default(),
             diagnostics: crate::diagnostics_window::DiagnosticsWindow::default(),
+            file: crate::file_window::FileWindow::default(),
             debug: crate::debug_pane::DebugTables::default(),
             heaps: crate::heaps_window::HeapsWindow::default(),
             imports_tree: ImportsTree::default(),

@@ -495,6 +495,9 @@ pub(super) fn handle_job(
             }
             None => Msg::Diagnostics { image_id, groups: Err("image is not loaded".to_owned()) },
         },
+        Job::Triage { image_id } => {
+            super::triage::triage(slot_for(opened, image_id, msgs.epoch), image_id)
+        }
         Job::Heaps { image_id, stop } => match slot_for(opened, image_id, msgs.epoch) {
             Some(slot) => super::heaps::walk(&slot, image_id, &stop),
             None => Msg::Heaps {

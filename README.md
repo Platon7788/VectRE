@@ -65,6 +65,11 @@ the invariants each stage protects.
   Functions list and MCP (`emulate_request` with the user's approval per
   run, or the operator-enabled `emulate_once`) execute one PE function on
   chosen arguments in a bounded guest — [docs/emulate.md](docs/emulate.md).
+- **File triage.** `vectre triage`, MCP `triage` and the GUI's «Окна ▾ → Файл»
+  show the same rows: SHA-256, authentihash, imphash, Rich hash and entries,
+  build date, subsystem, .NET, overlay, checksum, DVRT, mitigations and
+  rdex's findings. The file is re-read and checked against the opened image;
+  a dump or region is refused.
 
 ## Requirements
 
