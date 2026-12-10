@@ -15,6 +15,8 @@ use crate::GuestText;
 pub const MAX_CALL_LOG: usize = 256;
 /// Записанных диапазонов в списке отчёта, не больше.
 pub const MAX_WRITE_LIST: usize = 64;
+/// Байт диапазона, сохранённых для просмотра, не больше.
+pub const MAX_WRITE_BYTES: usize = 256;
 /// Аргументов вызова в журнале: rdex кладёт восемь слотов, не зная, сколько
 /// их у API; четыре — регистровые слоты Win64.
 const ARGS_SHOWN: usize = 4;
@@ -41,8 +43,14 @@ pub struct LoggedCall {
 pub struct WrittenRange {
     pub va: u64,
     pub len: u64,
-    /// Где: `heap`, `image`, `own_frame`, … (snake case).
+    /// Где: `heap`, `image`, `own_frame`, `buffer`, … (snake case).
     pub region: &'static str,
+    /// Секция образа, если диапазон в образе.
+    pub section: Option<String>,
+    /// Номер буфера-аргумента (с нуля), если диапазон в нём.
+    pub buffer: Option<u16>,
+    /// Первые [`MAX_WRITE_BYTES`] байт диапазона, как они легли в конце.
+    pub bytes: Vec<u8>,
     /// Кто писал последним: `guest` или `api`.
     pub by: &'static str,
     pub freed: bool,
@@ -64,11 +72,19 @@ pub(super) fn call(c: &ApiCalled) -> LoggedCall {
     }
 }
 
-pub(super) fn written(w: &Written) -> WrittenRange {
+pub(super) fn written(w: &Written, section: &dyn Fn(u32) -> Option<String>) -> WrittenRange {
+    let (section, buffer) = match w.region {
+        WriteRegion::Image { rva, .. } => (section(rva), None),
+        WriteRegion::Buffer { index, .. } => (None, Some(index)),
+        _ => (None, None),
+    };
     WrittenRange {
         va: w.va,
         len: w.bytes.len() as u64,
         region: region(&w.region),
+        section,
+        buffer,
+        bytes: w.bytes.iter().take(MAX_WRITE_BYTES).copied().collect(),
         by: author(&w.by),
         freed: w.freed,
         rewritten: w.rewritten,
@@ -97,6 +113,7 @@ fn region(r: &WriteRegion) -> &'static str {
         WriteRegion::Teb => "teb",
         WriteRegion::Peb => "peb",
         WriteRegion::Scratch { .. } => "scratch",
+        WriteRegion::Buffer { .. } => "buffer",
         _ => "unrecognised",
     }
 }

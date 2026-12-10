@@ -80,8 +80,13 @@ pub struct FrameOut {
     pub rsp: u64,
     pub at: Option<String>,
     pub function: Option<u64>,
-    /// `context`, `unwound`, `leaf_return`, `scanned_return_address`.
+    /// `context`, `unwound`, `leaf_return`, `frame_pointer_chain` (x86),
+    /// `scanned_return_address`.
     pub how: &'static str,
+    /// Кадр — догадка (цепочка EBP x86 или скан стека), не таблица и не
+    /// контекст нити: между двумя такими кадрами может не хватать
+    /// функции без указателя кадра.
+    pub heuristic: bool,
     /// Имя из PDB модуля со смещением (`RtlUserThreadStart+0x21`); `null`
     /// — PDB модуля нет.
     pub symbol: Option<String>,
@@ -113,6 +118,7 @@ fn out(t: &Threads) -> ThreadsOut {
                         at: f.at.clone(),
                         function: f.function,
                         how: f.how,
+                        heuristic: f.heuristic,
                         symbol: f.symbol.clone(),
                     })
                     .collect(),
@@ -141,7 +147,7 @@ fn out(t: &Threads) -> ThreadsOut {
 impl VectServer {
     #[tool(
         name = "threads",
-        description = "Нити дампа со стеками (модуль+смещение, имя из PDB модуля, начало функции, как получен кадр, почему раскрутка кончилась) и «где упало»: код и адрес исключения, нить, модуль и функция. У 32-битного процесса — `context32`: регистры и кадр 0. Тот же вид, что Debug-панель GUI и `vectre threads`. У PE — пусто и `status` `not_applicable`/`not_a_dump` (не ошибка). Подробно — `vectre://help/threads`.",
+        description = "Нити дампа со стеками (модуль+смещение, имя из PDB модуля, начало функции, как получен кадр, почему раскрутка кончилась) и «где упало»: код и адрес исключения, нить, модуль и функция. У 32-битного процесса стек — по проверенной цепочке EBP (`frame_pointer_chain`, `heuristic: true`), без кадров — `context32`: регистры и кадр 0. Тот же вид, что Debug-панель GUI и `vectre threads`. У PE — пусто и `status` `not_applicable`/`not_a_dump` (не ошибка). Подробно — `vectre://help/threads`.",
         output_schema = schema_for_type::<ThreadsOut>()
     )]
     async fn threads(

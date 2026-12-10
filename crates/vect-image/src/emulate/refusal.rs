@@ -10,15 +10,28 @@ pub enum Refusal {
     Cancelled,
     NotPe,
     AbiWidth,
-    EntryNotExecutable { va: u64 },
-    ArgumentWidth { argument: usize },
+    EntryNotExecutable {
+        va: u64,
+    },
+    ArgumentWidth {
+        argument: usize,
+    },
     TooManyArguments,
     BufferLimit,
-    CallLimit,
-    InstructionLimitMismatch { requested: u64, validated: u64 },
+    /// A limit or the argument count outside what rdex admits.
+    LimitOutOfRange,
+    InstructionLimitMismatch {
+        requested: u64,
+        validated: u64,
+    },
     EnvironmentSetup,
     CallSetup,
-    Budget { stage: &'static str, resource: BudgetResource, limit: u64, spent: u64 },
+    Budget {
+        stage: &'static str,
+        resource: BudgetResource,
+        limit: u64,
+        spent: u64,
+    },
     MissingReturnRegister,
     MissingReturnBuffer,
     Emulator,
@@ -42,7 +55,7 @@ impl From<ProbeRefusal> for Refusal {
             ProbeRefusal::EnvironmentNotReady(_) => Self::EnvironmentSetup,
             ProbeRefusal::FrameSetup { .. } => Self::CallSetup,
             ProbeRefusal::LimitAboveCeiling { .. } | ProbeRefusal::TooManyArguments { .. } => {
-                Self::CallLimit
+                Self::LimitOutOfRange
             }
             _ => Self::Emulator,
         }
@@ -82,7 +95,7 @@ impl fmt::Display for Refusal {
             }
             Self::TooManyArguments => "at most 32 arguments",
             Self::BufferLimit => "argument buffers exceed 64 KiB in total",
-            Self::CallLimit => "refused reason=call_limit",
+            Self::LimitOutOfRange => "refused reason=limit_out_of_range",
             Self::EnvironmentSetup => "refused reason=environment_setup",
             Self::CallSetup => "refused reason=call_setup",
             Self::MissingReturnRegister => "refused reason=missing_return_register",

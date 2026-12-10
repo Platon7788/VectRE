@@ -5,15 +5,25 @@
 use rdex::facts::{CallsByModel, Emulated, HandlerEnd, Measured};
 
 use super::{
-    ByModel, Calls, Coverage, Exact, Exceptions, Handler, Hot, Import, LastCall, Limits,
+    ByModel, CallShape, Calls, Coverage, Exact, Exceptions, Handler, Hot, Import, LastCall, Limits,
     MAX_CALL_LOG, MAX_HANDLERS, MAX_HOT, MAX_IMPORTS, MAX_WRITE_LIST, Registers, Report, Spent,
-    Stamp, Steps, Stop, Timing, Used, Writes, trail,
+    Stamp, Steps, Stop, Timing, Used, Writes, diagnosis, trail,
 };
 use crate::GuestText;
 
-/// Build the report of one run. `is_code` says whether a virtual address is
-/// inside one of the image's executable sections.
-pub fn build(run: &Emulated, measured: Option<Measured>, is_code: impl Fn(u64) -> bool) -> Report {
+/// What the report needs to know about the call and the image.
+pub struct Context<'a> {
+    /// Width, convention, arguments passed and the image's extent.
+    pub shape: CallShape,
+    /// Whether a virtual address is inside an executable section.
+    pub is_code: &'a dyn Fn(u64) -> bool,
+    /// The name of the section an RVA is in.
+    pub section: &'a dyn Fn(u32) -> Option<String>,
+}
+
+/// Build the report of one run.
+pub fn build(run: &Emulated, measured: Option<Measured>, cx: &Context<'_>) -> Report {
+    let is_code = cx.is_code;
     let stats = &run.stats;
     let used = |u: rdex::facts::Used| Used { used: u.used, limit: u.limit };
 
@@ -65,7 +75,12 @@ pub fn build(run: &Emulated, measured: Option<Measured>, is_code: impl Fn(u64) -
         bytes: 0,
         code_bytes: 0,
         cut: run.truncated.written,
-        list: run.written.iter().take(MAX_WRITE_LIST).map(trail::written).collect(),
+        list: run
+            .written
+            .iter()
+            .take(MAX_WRITE_LIST)
+            .map(|w| trail::written(w, cx.section))
+            .collect(),
         list_cut: run.written.len().saturating_sub(MAX_WRITE_LIST) as u64,
     };
     for w in &run.written {
@@ -90,8 +105,15 @@ pub fn build(run: &Emulated, measured: Option<Measured>, is_code: impl Fn(u64) -
         cut: stats.handlers_cut + stats.handlers.len().saturating_sub(MAX_HANDLERS) as u64,
     };
 
+    let stop = Stop::from(&run.ending);
+    let registers = Registers {
+        gpr: stats.registers.gpr.clone(),
+        rip: stats.registers.rip,
+        rflags: stats.registers.rflags,
+    };
+    let diagnosis = diagnosis::diagnose(&stop, &registers, cx.shape);
     let exact = Exact {
-        stop: Stop::from(&run.ending),
+        stop,
         steps: Steps { total: stats.steps.used, guest: stats.guest_steps, api: stats.api_steps },
         limits: Limits {
             steps: used(stats.steps),
@@ -105,11 +127,8 @@ pub fn build(run: &Emulated, measured: Option<Measured>, is_code: impl Fn(u64) -
         calls,
         writes,
         exceptions,
-        registers: Registers {
-            gpr: stats.registers.gpr.clone(),
-            rip: stats.registers.rip,
-            rflags: stats.registers.rflags,
-        },
+        registers,
+        diagnosis,
     };
     let timing = measured.map(|m| Timing {
         setup: m.setup,

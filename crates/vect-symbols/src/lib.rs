@@ -200,6 +200,9 @@ fn collect_procedures(
         // Символ незнакомого вида — не повод бросать весь модуль: `pdb2`
         // отвечает `UnimplementedSymbolKind` на редкие записи новых MSVC, и
         // процедуры вокруг них от этого не перестают быть процедурами.
+        if !is_procedure(symbol.raw_kind()) {
+            continue;
+        }
         let Ok(SymbolData::Procedure(p)) = symbol.parse() else { continue };
         // Процедура вне карты адресов (секция 0 — отброшенный ICF код) — не
         // функция образа.
@@ -210,6 +213,20 @@ fn collect_procedures(
         out.push(PdbFunction { addr, len: p.len, name: p.name.to_string().into_owned() });
     }
     Ok(())
+}
+
+/// Запись процедуры (`S_[GL]PROC32[_ST|_ID|_DPC|_DPC_ID]`). Разбирать
+/// стоит только нужные виды: разбор `pdb2` у иных записей не обязан быть
+/// надёжным (у `S_CALLERS` в PDB Microsoft он проверяет `debug_assert!`,
+/// которое ломается — паника в отладочной сборке на `wkernelbase.pdb`).
+/// `S_LPROC32_ID` — тоже: `pdb2` его разбирает, хотя `starts_scope` не знает.
+pub(crate) fn is_procedure(kind: u16) -> bool {
+    matches!(kind, 0x100a | 0x100b | 0x110f | 0x1110 | 0x1146 | 0x1147 | 0x1155 | 0x1156)
+}
+
+/// Публичный символ (`S_PUB32`, `S_PUB32_ST`).
+pub(crate) fn is_public(kind: u16) -> bool {
+    matches!(kind, 0x110e | 0x1009)
 }
 
 fn dedup_sorted(v: &mut Vec<PdbFunction>) {
@@ -231,6 +248,9 @@ pub fn pdb_public_functions(
     let mut symbols = globals.iter();
     let mut out = Vec::new();
     while let Some(symbol) = symbols.next()? {
+        if !is_public(symbol.raw_kind()) {
+            continue;
+        }
         let Ok(SymbolData::Public(p)) = symbol.parse() else { continue };
         if !p.function {
             continue;
@@ -258,6 +278,9 @@ pub fn pdb_public_data(
     let mut symbols = globals.iter();
     let mut out = Vec::new();
     while let Some(symbol) = symbols.next()? {
+        if !is_public(symbol.raw_kind()) {
+            continue;
+        }
         let Ok(SymbolData::Public(p)) = symbol.parse() else { continue };
         if p.function {
             continue;
@@ -338,6 +361,9 @@ fn collect_signatures(
 ) -> Result<(), SymbolsError> {
     while let Some(symbol) = symbols.next()? {
         // Незнакомый вид символа — не повод бросать модуль (см. `collect_procedures`).
+        if !is_procedure(symbol.raw_kind()) {
+            continue;
+        }
         let Ok(SymbolData::Procedure(p)) = symbol.parse() else { continue };
         let Some(rva) = p.offset.to_rva(map) else { continue };
         // Прототип есть только у процедур с типом `Procedure`/`MemberFunction`.

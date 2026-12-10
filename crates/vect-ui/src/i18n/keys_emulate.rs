@@ -2,7 +2,7 @@
 
 macro_rules! emulate_keys {
     ($then:ident $(, $($more:tt)*)?) => {
-        notice_keys! { $then,
+        emulate_view_keys! { $then,
             EmulateMenu => ("Выполнить функцию…", "Run function…"),
             EmulateTitle => ("Выполнить функцию", "Run function"),
             EmulateSource => ("Снимок открытого PE · {address}", "Opened PE snapshot · {address}"),
@@ -26,8 +26,6 @@ macro_rules! emulate_keys {
             EmulateRunning => ("Выполняется…", "Running…"),
             EmulateCancelling => ("Остановка запрошена…", "Stop requested…"),
             EmulateCancelled => ("Выполнение отменено", "Execution cancelled"),
-            EmulateReturned => ("Функция вернулась", "Function returned"),
-            EmulateStopped => ("Остановлено без возврата", "Stopped without returning"),
             EmulateRefused => ("Запуск отклонён", "Run refused"),
             EmulateCredentialRevoked => (
                 "Ключ агента отозван или не удалось его подтвердить. Функция не запускалась.",
@@ -43,8 +41,6 @@ macro_rules! emulate_keys {
             EmulateUnmapped => ("обращение к неотображённой памяти", "unmapped memory access"),
             EmulateImport => ("неподдерживаемый импорт", "unsupported import"),
             EmulateOtherStop => ("эмулятор не подтвердил возврат", "emulator did not confirm a return"),
-            EmulateExecuted => ("Инструкций: {n}", "Instructions: {n}"),
-            EmulateBuffer => ("Аргумент {n} · {shown}/{len} байт", "Argument {n} · {shown}/{len} bytes"),
             EmulateAgentOffer => ("{agent} предлагает выполнить функцию {address}", "{agent} requests execution of function {address}"),
             EmulateReview => ("Посмотреть запрос…", "Review request…"),
             EmulateDecline => ("Отклонить", "Decline"),
@@ -55,8 +51,6 @@ macro_rules! emulate_keys {
             EmulateBudgetWall => ("Время, мс", "Time, ms"),
             EmulateBudgetCalls => ("Вызовы API", "API calls"),
             EmulateBudgetBacking => ("Память хоста для гостя, байт", "Guest backing memory, bytes"),
-            EmulateReport => ("Диагностика прогона", "Run report"),
-            EmulateReasonCode => ("Код причины: {reason}", "Reason code: {reason}"),
             EmulateSectionVerdict => ("Итог и место остановки", "Verdict and stop"),
             EmulateSectionSteps => ("Инструкции", "Instructions"),
             EmulateSectionLimits => ("Лимиты: израсходовано из", "Limits: used of"),

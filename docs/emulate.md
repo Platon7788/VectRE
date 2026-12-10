@@ -13,6 +13,33 @@ project are not changed. Dump and raw-region tabs cannot start this action;
 the menu item is offered only in the Functions list, and only while no other
 run is in progress.
 
+A finished run opens its own result window, apart from the form; several
+results can stay open side by side (the oldest of more than six closes).
+Its tabs:
+
+- **Summary**: the outcome in words and counts; for a return, the value as
+  hex, unsigned, signed, boolean and, when it points into the image, its
+  section and the string there; for a stop, the instruction it stopped at
+  with **Open in listing**, then **Why** (the diagnosis below, marked
+  *fact* or *inference*) and **What to do** with buttons. A button never
+  runs anything: it opens the form with the executed run's parameters and
+  one change (thiscall with a 4 KiB object, a 4 KiB buffer in argument N,
+  a ten times larger instruction or time limit). **Copy report** puts the
+  request and every row on the clipboard.
+- **API calls**, **Memory**, **Exceptions**, **Registers**: tables with
+  filter, sort and copy. Picking a written range in **Memory** shows its
+  first 256 bytes in a hex view under the table. **Registers** names what
+  each value is: an unset marker, the stack pointer, an address in a
+  section, the flags set. A double click on an address in the image opens
+  it in the listing.
+- **All rows**: every report row as a tree by section, with labels in the
+  interface language; the stable key is in the tooltip. **Hide zeros**
+  drops zero counters from the tree, not from the report.
+
+A run an agent proposed and you approved opens as «Agent's result»;
+repeating it from its window is a new run of your own, not the same
+approval.
+
 When an agent proposes a run over MCP (`emulate_request`, GUI host), the
 window shows a banner «<agent> requests execution of function <address>»
 with **Review request…** and **Decline**. Review opens the same dialog and
@@ -72,6 +99,25 @@ grouped by section:
   `reached_address`, `written_code`, `stack_out_of_range`, `fast_fail`,
   `unbound_import_slot` and `shim_refused`. An ending this build does not
   know is `unrecognised_ending`, never a guess.
+- **diagnosis**: what to change for the next run, when the stop allows a
+  reading. `diagnosis.cause` is one of `unset_value`, `null_pointer`,
+  `outside_image`, `step_limit`, `wall_limit`, `exception`,
+  `stack_out_of_range`; `diagnosis.summary` says it in one English
+  sentence, and each `diagnosis.hint` is one change: `abi=thiscall`,
+  `pass_pointer_argument=N`, `register_input=N`, `raise_steps=N`,
+  `raise_wall_ms=N`, `process_context`, `check_convention`.
+  An `unset_value` is an access through rdex's marker for a value the call
+  did not set: every register and stack word the caller leaves empty holds
+  `0x5EED_0000 | slot << 8` (both halves at x64), so `0x5eed010c` is the
+  marker of ECX plus `0xc`. `diagnosis.slot` names it (`ecx`,
+  `stack_word_1`, …), `diagnosis.argument` the argument the convention
+  puts there, `diagnosis.via` the register the address came through, and
+  `diagnosis.evidence` is `register_holds_marker` when that register still
+  holds exactly its own marker, `inferred` otherwise. A read through an
+  unset ECX under cdecl or stdcall suggests `abi=thiscall`: a C++ method
+  without its object. An address outside the image that is no marker is
+  code or data of another module of the process; a run of one PE does not
+  have it (`process_context`).
 - **steps**: instructions in total, the guest's own, and API steps.
 - **limits**: used of each limit of the call: instructions, data
   accesses, bytes written, the commit peak, the written-range list, and
@@ -89,7 +135,8 @@ grouped by section:
 - **writes**: written ranges and bytes, and bytes written into the
   image's code (self-modifying code). The first 64 ranges follow as
   `writes.range` rows: address, length, region (`heap`, `image`,
-  `own_frame`, …), who wrote last (`guest` or `api`), `freed` or
+  `own_frame`, `buffer`, …) with `section=` for the image and `buffer=`
+  for a buffer argument, who wrote last (`guest` or `api`), `freed` or
   `rewritten`, and the longest ASCII or UTF-16LE string in the bytes
   (`ascii:"…"`, `utf16:"…"`, four characters or more) — a decryptor's
   output shows here (`writes.list_cut` counts listed ranges past the 64).

@@ -20,6 +20,9 @@ pub fn pdb_function_symbols(bytes: &[u8], base: u64) -> Result<Vec<PdbFunction>,
     collect_procedures(globals.iter(), &map, base, &mut out)?;
     let mut symbols = globals.iter();
     while let Some(symbol) = symbols.next()? {
+        if !crate::is_public(symbol.raw_kind()) {
+            continue;
+        }
         let Ok(SymbolData::Public(p)) = symbol.parse() else { continue };
         if !p.function {
             continue;

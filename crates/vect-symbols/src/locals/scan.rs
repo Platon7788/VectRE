@@ -71,7 +71,7 @@ pub(super) fn module(
         let at = symbol.index().0;
         let kind = symbol.raw_kind();
         let Some(active) = &mut current else {
-            if is_procedure(kind)
+            if crate::is_procedure(kind)
                 && let Ok(SymbolData::Procedure(p)) = symbol.parse()
             {
                 current = Procedure::new(p, ordinal, at, kind);
@@ -84,7 +84,7 @@ pub(super) fn module(
             if at != scope.end || !scope.end_kind.accepts(kind) {
                 // A missing/misplaced end does not prove any attribution.
                 current = None;
-                if is_procedure(kind)
+                if crate::is_procedure(kind)
                     && let Ok(SymbolData::Procedure(p)) = symbol.parse()
                 {
                     current = Procedure::new(p, ordinal, at, kind);
@@ -101,7 +101,7 @@ pub(super) fn module(
             current = None;
             continue;
         }
-        if symbol.starts_scope() || is_procedure(kind) || matches!(kind, 0x1172..=0x1175) {
+        if symbol.starts_scope() || crate::is_procedure(kind) || matches!(kind, 0x1172..=0x1175) {
             active.pending = None;
             if let Some(child) = nested(&symbol, scope) {
                 active.scopes.push(child);
@@ -176,11 +176,6 @@ impl Procedure {
             pending: None,
         })
     }
-}
-
-fn is_procedure(kind: u16) -> bool {
-    // Includes S_LPROC32_ID, which pdb2 parses but starts_scope omits.
-    matches!(kind, 0x100a | 0x100b | 0x110f | 0x1110 | 0x1146 | 0x1147 | 0x1155 | 0x1156)
 }
 
 fn procedure_end(kind: u16) -> EndKind {

@@ -19,7 +19,7 @@ use super::frame_symbol;
 use super::tables::DbgCtx;
 use crate::i18n::{Key, Locale};
 use crate::shell::format_va;
-use crate::theme::danger;
+use crate::theme::{danger, muted};
 
 /// Узел: нить (индекс в `thread_ids`, индекс стека) или кадр стека.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +77,11 @@ impl ThreadNode {
         }
     }
 
+    /// Кадр — догадка (цепочка EBP x86, скан): «≈» и приглушённый цвет.
+    fn likely(self, m: &DumpMeta) -> bool {
+        matches!(self, Self::Frame { .. }) && self.frame(m).is_some_and(|f| f.how.is_heuristic())
+    }
+
     fn frame(self, m: &DumpMeta) -> Option<&rdex::facts::Frame> {
         let (stack, frame) = match self {
             Self::Thread { stack, .. } => (stack?, 0),
@@ -111,6 +116,9 @@ impl<'a> TreeNodeCtx<DbgCtx<'a>> for ThreadNode {
             }
             (Self::Frame { frame, .. }, COL_WHAT) => {
                 let _ = write!(out, "#{frame:02}");
+                if self.likely(m) {
+                    out.push_str(" ≈");
+                }
             }
             (_, COL_RIP) => match self.frame(m) {
                 Some(f) => out.push_str(&format_va(f.rip, cx.bits)),
@@ -125,8 +133,10 @@ impl<'a> TreeNodeCtx<DbgCtx<'a>> for ThreadNode {
     }
 
     fn row_style(&self, cx: &DbgCtx<'a>) -> Option<RowStyle> {
-        (matches!(self, Self::Thread { .. }) && self.faulting(cx.meta))
-            .then(|| RowStyle { fg: Some(danger()), ..RowStyle::default() })
+        if matches!(self, Self::Thread { .. }) && self.faulting(cx.meta) {
+            return Some(RowStyle { fg: Some(danger()), ..RowStyle::default() });
+        }
+        self.likely(cx.meta).then(|| RowStyle { fg: Some(muted()), ..RowStyle::default() })
     }
 
     fn compare(&self, cx: &DbgCtx<'a>, other: &Self, col: usize) -> Ordering {
@@ -154,7 +164,8 @@ impl<'a> TreeNodeCtx<DbgCtx<'a>> for ThreadNode {
     }
 
     fn hover_text(&self, cx: &DbgCtx<'a>, _col: usize) -> Option<String> {
-        self.rip(cx.meta).map(|_| cx.loc.t(Key::DebugJumpTip).to_owned())
+        let key = if self.likely(cx.meta) { Key::DebugFrameLikelyTip } else { Key::DebugJumpTip };
+        self.rip(cx.meta).map(|_| cx.loc.t(key).to_owned())
     }
 }
 

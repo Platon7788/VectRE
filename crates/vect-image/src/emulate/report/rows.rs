@@ -6,14 +6,16 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use super::{
-    ByModel, Calls, Coverage, Exact, Exceptions, Handler, Hot, Import, LastCall, Limits,
-    LoggedCall, Registers, Report, Spent, Stamp, Steps, Stop, Timing, Used, Writes, WrittenRange,
+    ByModel, Calls, Cause, Coverage, Diagnosis, Exact, Exceptions, Handler, Hot, Import, LastCall,
+    Limits, LoggedCall, Registers, Report, Spent, Stamp, Steps, Stop, Timing, Used, Writes,
+    WrittenRange, gpr_name,
 };
 
 /// Group of rows, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
     Verdict,
+    Diagnosis,
     Steps,
     Limits,
     Speed,
@@ -26,8 +28,9 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 10] = [
+    pub const ALL: [Section; 11] = [
         Self::Verdict,
+        Self::Diagnosis,
         Self::Steps,
         Self::Limits,
         Self::Speed,
@@ -42,6 +45,7 @@ impl Section {
     pub fn name(self) -> &'static str {
         match self {
             Self::Verdict => "verdict",
+            Self::Diagnosis => "diagnosis",
             Self::Steps => "steps",
             Self::Limits => "limits",
             Self::Speed => "speed",
@@ -149,9 +153,22 @@ impl Report {
     /// Every figure of the report, in display order.
     pub fn rows(&self) -> Vec<Row> {
         let Report { exact, timing, stamp } = self;
-        let Exact { stop, steps, limits, coverage, calls, writes, exceptions, registers } = exact;
+        let Exact {
+            stop,
+            steps,
+            limits,
+            coverage,
+            calls,
+            writes,
+            exceptions,
+            registers,
+            diagnosis,
+        } = exact;
         let mut r = Rows(Vec::new());
         verdict(&mut r, stop);
+        if let Some(d) = diagnosis {
+            diagnosis_rows(&mut r, d, registers.bits());
+        }
         step_rows(&mut r, *steps);
         limit_rows(&mut r, *limits);
         speed(&mut r, timing.as_ref(), steps.total);
@@ -222,6 +239,53 @@ fn verdict(r: &mut Rows, stop: &Stop) {
             r.exact(S, "stop.detail", Value::Text((*reason).to_owned()));
         }
     }
+}
+
+fn diagnosis_rows(r: &mut Rows, d: &Diagnosis, bits: u32) {
+    use Section::Diagnosis as S;
+    let Diagnosis { cause, hints } = d;
+    r.exact(S, "diagnosis.cause", Value::Text(cause.code().to_owned()));
+    match cause {
+        Cause::Unset { address, access, slot, offset, via, argument, certain } => {
+            r.exact(S, "diagnosis.address", Value::Va(*address));
+            r.exact(S, "diagnosis.access", Value::Text((*access).to_owned()));
+            r.exact(S, "diagnosis.slot", Value::Text(slot.name(bits)));
+            r.exact(S, "diagnosis.offset", Value::Text(signed_hex(*offset)));
+            if let Some(via) = via {
+                r.exact(S, "diagnosis.via", Value::Text(gpr_name(bits, *via).to_owned()));
+            }
+            if let Some(n) = argument {
+                r.exact(S, "diagnosis.argument", Value::Count(u64::from(*n)));
+            }
+            let how = if *certain { "register_holds_marker" } else { "inferred" };
+            r.exact(S, "diagnosis.evidence", Value::Text(how.to_owned()));
+        }
+        Cause::NullPointer { address, access } | Cause::OutsideImage { address, access } => {
+            r.exact(S, "diagnosis.address", Value::Va(*address));
+            r.exact(S, "diagnosis.access", Value::Text((*access).to_owned()));
+        }
+        Cause::Steps { limit } => r.exact(S, "diagnosis.limit", Value::Count(*limit)),
+        Cause::Wall { limit_ms } => r.exact(S, "diagnosis.limit_ms", Value::Count(*limit_ms)),
+        Cause::Exception { code, name } => {
+            r.exact(S, "diagnosis.code", Value::Hex(u64::from(*code)));
+            if let Some(name) = name {
+                r.exact(S, "diagnosis.exception", Value::Text((*name).to_owned()));
+            }
+        }
+        Cause::Stack { entry_sp, requested } => {
+            r.exact(S, "diagnosis.entry_sp", Value::Va(*entry_sp));
+            r.exact(S, "diagnosis.requested_sp", Value::Va(*requested));
+        }
+    }
+    r.exact(S, "diagnosis.summary", Value::Text(cause.summary(bits)));
+    for hint in hints {
+        r.exact(S, "diagnosis.hint", Value::Text(hint.code()));
+    }
+}
+
+/// `+0xc`, `-0x4`.
+fn signed_hex(v: i64) -> String {
+    if v < 0 { format!("-{:#x}", v.unsigned_abs()) } else { format!("+{v:#x}") }
 }
 
 fn step_rows(r: &mut Rows, steps: Steps) {
@@ -362,8 +426,17 @@ fn write_rows(r: &mut Rows, writes: &Writes) {
     r.push(Section::Writes, "writes.bytes", Value::Count(*bytes), q);
     r.push(Section::Writes, "writes.code_bytes", Value::Count(*code_bytes), q);
     r.exact(Section::Writes, "writes.cut", Value::Count(*ranges_cut));
-    for WrittenRange { va, len, region, by, freed, rewritten, text } in list {
-        let mut t = format!("{va:#x} len={len} {region} by={by}");
+    for WrittenRange { va, len, region, section, buffer, bytes: _, by, freed, rewritten, text } in
+        list
+    {
+        let mut t = format!("{va:#x} len={len} {region}");
+        if let Some(section) = section {
+            let _ = write!(t, " section={section}");
+        }
+        if let Some(buffer) = buffer {
+            let _ = write!(t, " buffer={buffer}");
+        }
+        let _ = write!(t, " by={by}");
         if *freed {
             t.push_str(" freed");
         }
@@ -389,17 +462,11 @@ fn exception_rows(r: &mut Rows, exceptions: &Exceptions) {
     r.exact(S, "exceptions.cut", Value::Count(*handlers_cut));
 }
 
-const GPR64: [&str; 16] = [
-    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
-    "r14", "r15",
-];
-const GPR32: [&str; 8] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
-
 fn register_rows(r: &mut Rows, registers: &Registers) {
+    let bits = registers.bits();
     let Registers { gpr, rip, rflags } = registers;
-    let names: &[&'static str] = if gpr.len() == 8 { &GPR32 } else { &GPR64 };
-    for (name, value) in names.iter().zip(gpr) {
-        r.exact(Section::Registers, name, Value::Hex(*value));
+    for (n, value) in (0..=u8::MAX).zip(gpr) {
+        r.exact(Section::Registers, gpr_name(bits, n), Value::Hex(*value));
     }
     r.exact(Section::Registers, "rip", Value::Va(*rip));
     r.exact(Section::Registers, "rflags", Value::Hex(*rflags));

@@ -8,14 +8,16 @@
 //! a zero.
 
 mod build;
+pub mod diagnosis;
 mod rows;
 mod stop;
 mod trail;
 
-pub use build::build;
+pub use build::{Context, build};
+pub use diagnosis::{CallShape, Cause, Diagnosis, Hint, Slot, marker};
 pub use rows::{Quality, Row, Section, Value};
 pub use stop::{Stop, budget_reason};
-pub use trail::{LoggedCall, MAX_CALL_LOG, MAX_WRITE_LIST, WrittenRange};
+pub use trail::{LoggedCall, MAX_CALL_LOG, MAX_WRITE_BYTES, MAX_WRITE_LIST, WrittenRange};
 
 use std::time::Duration;
 
@@ -48,6 +50,22 @@ pub struct Exact {
     /// The registers where the run stopped. Not a result: only a returned
     /// run has one.
     pub registers: Registers,
+    /// Why the run stopped, in terms of what to change for the next one;
+    /// `None` when the stop says it all.
+    pub diagnosis: Option<Diagnosis>,
+}
+
+const GPR64: [&str; 16] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
+    "r14", "r15",
+];
+const GPR32: [&str; 8] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
+
+/// Name of general register `n` at `bits`: `ecx`, `r9`, …; `?` past the
+/// last one.
+pub fn gpr_name(bits: u32, n: u8) -> &'static str {
+    let names: &[&'static str] = if bits == 32 { &GPR32 } else { &GPR64 };
+    names.get(usize::from(n)).copied().unwrap_or("?")
 }
 
 /// Instructions executed.
@@ -196,6 +214,13 @@ pub struct Registers {
     pub rflags: u64,
 }
 
+impl Registers {
+    /// 32 for an x86 run (eight registers), 64 otherwise.
+    pub fn bits(&self) -> u32 {
+        if self.gpr.len() == 8 { 32 } else { 64 }
+    }
+}
+
 /// Wall times and engine counters: they differ from run to run.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Timing {
@@ -313,6 +338,9 @@ impl Report {
                         by: "guest",
                         freed: false,
                         rewritten: false,
+                        section: None,
+                        buffer: None,
+                        bytes: b"\0\0secret key\0\0\0\0".to_vec(),
                         text: Some(GuestText::line("ascii:\"secret key\"")),
                     }],
                     list_cut: 0,
@@ -328,6 +356,18 @@ impl Report {
                     cut: 0,
                 },
                 registers: Registers { gpr: vec![0; 8], rip: 0x401050, rflags: 0x246 },
+                diagnosis: Some(Diagnosis {
+                    cause: Cause::Unset {
+                        address: 0x5EED_010C,
+                        access: "read",
+                        slot: Slot::Register(1),
+                        offset: 0xC,
+                        via: Some(1),
+                        argument: None,
+                        certain: true,
+                    },
+                    hints: vec![Hint::Thiscall],
+                }),
             },
             timing: Some(Timing {
                 setup: Duration::from_micros(150),

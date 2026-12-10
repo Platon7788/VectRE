@@ -298,7 +298,7 @@ fn refusal_reason(refusal: &Refusal) -> &'static str {
         Refusal::ArgumentWidth { .. } => "argument_width",
         Refusal::TooManyArguments => "too_many_arguments",
         Refusal::BufferLimit => "buffer_limit",
-        Refusal::CallLimit => "call_limit",
+        Refusal::LimitOutOfRange => "limit_out_of_range",
         Refusal::InstructionLimitMismatch { .. } => "instruction_limit_mismatch",
         Refusal::EnvironmentSetup => "environment_setup",
         Refusal::CallSetup => "call_setup",

@@ -29,7 +29,7 @@ pub fn attach_dump_symbols(image: &mut Image) {
     let mut missing = Vec::new();
     let mut failed = Vec::new();
     for m in &keys {
-        match module_pdb(m) {
+        match module_pdb(m, image.bits()) {
             Found::Bytes(bytes, fetched) => {
                 match vect_symbols::pdb_function_symbols(&bytes, m.base) {
                     Ok(list) => {
@@ -59,7 +59,7 @@ pub fn attach_dump_symbols(image: &mut Image) {
     }
     if !missing.is_empty() {
         image.push_diagnostic(format!(
-            "PDB of {} dump module(s) not found (next to nothing, in no local store; not a Windows module of this machine, so not downloaded): {}",
+            "PDB of {} dump module(s) not found (next to nothing, in no local store; no Windows component of this machine with that PDB, so not downloaded): {}",
             missing.len(),
             list(&missing)
         ));
@@ -76,14 +76,14 @@ enum Found {
     Failed(String),
 }
 
-fn module_pdb(m: &ModulePdbKey) -> Found {
+fn module_pdb(m: &ModulePdbKey, bits: u32) -> Found {
     let (found, _notes) = vect_image::find_pdb(&m.key);
     if let Some(bytes) = found.and_then(|p| vect_perf::recorded_path::read_own(&p).ok())
         && crate::pdb_query::pdb_matches(&m.key, &bytes).is_ok()
     {
         return Found::Bytes(bytes, false);
     }
-    if !vect_image::is_this_machines_windows_module(m, vect_symsrv::is_windows_module) {
+    if !vect_image::is_this_machines_windows_module(m, bits, vect_symsrv::is_windows_module) {
         return Found::Missing;
     }
     match crate::pdb_query::download_pdb(&m.key) {

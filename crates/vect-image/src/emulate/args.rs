@@ -80,6 +80,23 @@ pub fn parse_argument(value: &str) -> Result<Argument, &'static str> {
         .ok_or("expected an unsigned decimal or 0x number, hex:, text:, utf16:, or out:")
 }
 
+/// The argument as [`parse_argument`] reads it back: a number as `0x…`, a
+/// buffer as `hex:…`, an output buffer as `out:…`.
+pub fn format_argument(argument: &Argument) -> String {
+    match argument {
+        Argument::Word(value) => format!("{value:#x}"),
+        Argument::Buffer(bytes) => {
+            let mut text = String::with_capacity(4 + bytes.len() * 2);
+            text.push_str("hex:");
+            for byte in bytes {
+                text.push_str(&format!("{byte:02x}"));
+            }
+            text
+        }
+        Argument::Out(size) => format!("out:{size:#x}"),
+    }
+}
+
 fn parse_word(word: &str) -> Option<u64> {
     if let Some(hex) = word.strip_prefix("0x").or_else(|| word.strip_prefix("0X")) {
         if hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -103,6 +120,19 @@ fn hex_digit(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_formatted_argument_reads_back_the_same() {
+        for argument in [
+            Argument::Word(0),
+            Argument::Word(u64::MAX),
+            Argument::Buffer(vec![0, 0xab, 0x10]),
+            Argument::Buffer(Vec::new()),
+            Argument::Out(0x1000),
+        ] {
+            assert_eq!(parse_argument(&format_argument(&argument)), Ok(argument));
+        }
+    }
 
     #[test]
     fn per_argument_and_total_byte_caps_include_terminators() {

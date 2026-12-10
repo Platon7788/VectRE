@@ -355,38 +355,11 @@ pub(super) fn push_debug_context(texts: &mut Vec<String>, meta: &vect_image::Dum
     }
 }
 
-/// Имя NTSTATUS для типичных exception-кодов, `0x…` — иначе. Список
-/// ограничен: то, что реально попадает в crash-dump'ы Windows —
-/// AV/BP/illegal/stack-overflow и семейство C++ EH / CLR / .NET.
-/// `pub(crate)` — переиспользуется `debug_pane::exception_section`.
+/// Имя NTSTATUS и код: `ACCESS_VIOLATION (0xC0000005)`; таблица — общая с
+/// отчётом эмуляции ([`vect_image::exception_name`]). `pub(crate)` —
+/// переиспользуется `debug_pane::exception_section`.
 pub(crate) fn exception_code_label(code: u32) -> String {
-    let name = match code {
-        0x8000_0003 => "BREAKPOINT",
-        0x8000_0004 => "SINGLE_STEP",
-        0xC000_0005 => "ACCESS_VIOLATION",
-        0xC000_001D => "ILLEGAL_INSTRUCTION",
-        0xC000_0025 => "NONCONTINUABLE_EXCEPTION",
-        0xC000_0026 => "INVALID_DISPOSITION",
-        0xC000_008C => "ARRAY_BOUNDS_EXCEEDED",
-        0xC000_008D => "FLT_DENORMAL_OPERAND",
-        0xC000_008E => "FLT_DIVIDE_BY_ZERO",
-        0xC000_008F => "FLT_INEXACT_RESULT",
-        0xC000_0090 => "FLT_INVALID_OPERATION",
-        0xC000_0091 => "FLT_OVERFLOW",
-        0xC000_0092 => "FLT_STACK_CHECK",
-        0xC000_0093 => "FLT_UNDERFLOW",
-        0xC000_0094 => "INT_DIVIDE_BY_ZERO",
-        0xC000_0095 => "INT_OVERFLOW",
-        0xC000_0096 => "PRIV_INSTRUCTION",
-        0xC000_00FD => "STACK_OVERFLOW",
-        0xC000_0135 => "DLL_NOT_FOUND",
-        0xC000_0142 => "DLL_INIT_FAILED",
-        0xC000_013A => "CONTROL_C_EXIT",
-        0xE064_0000..=0xE064_00FF => "CLR",
-        0xE06D_7363 => "CXX_EH",
-        _ => "",
-    };
-    if name.is_empty() { format!("0x{code:08X}") } else { format!("{name} (0x{code:08X})") }
+    vect_image::exception_label(code)
 }
 
 /// `time_t` → UTC-строка в ISO-8601. Без chrono: свой минимальный
