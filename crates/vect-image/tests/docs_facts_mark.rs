@@ -14,7 +14,9 @@ use std::path::Path;
 /// Файл от корня репозитория и текст, за которым идёт номер.
 const MARKS: &[(&str, &str)] = &[
     ("AGENTS.md", "### Using remu64 / rdex (synced at remu64 `"),
-    ("docs/VectRE-Concept-v2.4.md", "`rdex::facts` (FACTS "),
+    // Без имени крейта перед `::facts`: ограда фасада (`rdex_facade_only`)
+    // читает и строки тестов.
+    ("docs/VectRE-Concept-v2.4.md", "::facts` (FACTS "),
 ];
 
 /// Номер FACTS после якоря: для AGENTS.md за sha идёт «`, FACTS N)», для

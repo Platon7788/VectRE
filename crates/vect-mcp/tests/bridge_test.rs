@@ -7,7 +7,8 @@
 //! - файла нет — тот же бинарь отвечает отдельным сервером;
 //! - GUI перезапустили (новый порт и ключ) — мост перечитывает файл и
 //!   продолжает;
-//! - EOF stdin — мост закрывает свою сессию у GUI (`DELETE`) и выходит;
+//! - EOF stdin — мост дописывает ответы на начатые вызовы, закрывает свою
+//!   сессию у GUI (`DELETE`) и выходит;
 //! - GUI закрыли посреди работы — следующий вызов отвечает отдельный сервер
 //!   внутри моста (без «переподключите»), с заметкой о смене хоста; GUI
 //!   запустили снова — следующий вызов уже у него.
@@ -305,4 +306,57 @@ async fn a_gui_that_appears_later_takes_the_next_calls_with_one_session() {
     assert_eq!(live.len(), 1, "{live:?}");
     let c = std::sync::Arc::into_inner(c).expect("one owner");
     c.cancel().await.unwrap();
+}
+
+/// Клиент написал вызов и сразу закрыл stdin: ответ на вызов, начатый у
+/// GUI до EOF, всё равно приходит, мост не обрывает его на выходе.
+/// Вызов заведомо идёт во время EOF: `gui_context` с текущим `since` ждёт
+/// у хоста `timeout_ms`, а stdin закрыт сразу после записи.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_in_flight_at_eof_still_gets_its_reply() {
+    let dir = app_dir("eof-drain");
+    let (_book, _stop, _) = gui_host(&dir, "bk-drain").await;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_vectre-mcp"))
+        .args(["--stdio", "--name", "pipes"])
+        .env(APP_DIR_ENV, &dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("vectre-mcp spawns");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut reply = |want: u64| -> Value {
+        loop {
+            let mut l = String::new();
+            assert_ne!(stdout.read_line(&mut l).unwrap(), 0, "stdout closed before reply {want}");
+            let v: Value = serde_json::from_str(&l).unwrap_or_else(|e| panic!("{l}: {e}"));
+            if v["id"] == want {
+                return v;
+            }
+        }
+    };
+    for r in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"raw","version":"0"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"gui_context","arguments":{}}}"#,
+    ] {
+        writeln!(stdin, "{r}").unwrap();
+    }
+    stdin.flush().unwrap();
+    let now = reply(2);
+    let since = now["result"]["structuredContent"]["view_version"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("view_version in {now}"));
+    let wait = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"gui_context","arguments":{{"since":{since},"timeout_ms":1500}}}}}}"#
+    );
+    let sent = Instant::now();
+    writeln!(stdin, "{wait}").unwrap();
+    drop(stdin);
+    let got = reply(3);
+    assert!(sent.elapsed() >= Duration::from_millis(1000), "the call did not wait: {got}");
+    assert!(got.get("result").is_some(), "{got}");
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status:?}");
 }

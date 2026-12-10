@@ -43,7 +43,8 @@
 //!   `notifications/tools/list_changed` — клиент перечитывает `tools/list`
 //!   (у отдельного сервера нет `gui_*`, у новой сборки GUI могут быть новые
 //!   поля), а не живёт с каталогом, полученным при подключении.
-//! - **EOF stdin** — `DELETE` сессии у GUI (не копить их), конец
+//! - **EOF stdin** — сначала ответы на уже начатые вызовы к GUI (не дольше
+//!   [`EOF_DRAIN`]), затем `DELETE` сессии у GUI (не копить их), конец
 //!   встроенного сервера и выход: сирот нет.
 //! - Имя агента — `--name` (заголовок [`crate::caller::AGENT_HEADER`]),
 //!   иначе `clientInfo` клиента; pid моста — [`crate::caller::BRIDGE_HEADER`].
@@ -181,6 +182,12 @@ struct Bridge {
     /// MCP-01: поток `GET` сессии моста у GUI-хоста (уведомления сервера).
     listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
+
+/// Сколько после EOF stdin ждать ответов на начатые вызовы к GUI. Клиент,
+/// который написал запросы и закрыл stdin, всё ещё читает stdout: ответ ему
+/// не теряется. Потолок — длинный опрос `gui_context` (30 с) с запасом;
+/// что не уложилось, обрывается.
+const EOF_DRAIN: Duration = Duration::from_secs(60);
 
 /// Сколько не стучаться к GUI-хосту, отказавшему в рукопожатии.
 const REFUSED_BACKOFF: Duration = Duration::from_secs(5);
@@ -419,6 +426,15 @@ pub async fn proxy(cfg: BridgeConfig) -> anyhow::Result<()> {
             running.spawn(async move { b.send(line, msg, host, generation).await });
         }
         while running.try_join_next().is_some() {}
+    }
+    let drained =
+        tokio::time::timeout(EOF_DRAIN, async { while running.join_next().await.is_some() {} })
+            .await;
+    if drained.is_err() {
+        tracing::warn!(
+            left = running.len(),
+            "stdin closed: calls still running after the drain are cut"
+        );
     }
     bridge.close().await;
     running.abort_all();
