@@ -66,6 +66,21 @@ pub struct Row {
     pub value: Value,
 }
 
+/// Строки текстом: `[section]`, затем `  key value` — то, что печатает
+/// `vectre triage` и что MCP `triage` отдаёт в `content`.
+pub fn render(rows: &[Row]) -> String {
+    let mut text = String::new();
+    let mut section = None;
+    for r in rows {
+        if section != Some(r.section) {
+            section = Some(r.section);
+            let _ = writeln!(text, "[{}]", r.section.name());
+        }
+        let _ = writeln!(text, "  {:<34} {}", r.key, r.value.display());
+    }
+    text
+}
+
 struct Rows(Vec<Row>);
 
 impl Rows {

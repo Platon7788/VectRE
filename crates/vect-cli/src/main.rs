@@ -18,6 +18,7 @@ mod project_cmd;
 mod regions;
 mod runtime;
 mod sigdb_cmd;
+mod triage_cmd;
 
 use project_cmd::{
     apply_seeds, load_project, project_add, project_comment, project_new, project_open,
@@ -136,6 +137,7 @@ impl Command {
             | Command::SsaCensus { path, .. }
             | Command::Incremental { path, .. }
             | Command::Warm { path }
+            | Command::Triage { path }
             | Command::Regions { path, .. } => Some(path),
             Command::Project { .. } | Command::Sigdb { .. } | Command::Emulate(_) => None,
         }
@@ -316,6 +318,9 @@ enum Command {
     /// компоненты графа вызовов, сигнатуры снизу вверх; время фаз, пик
     /// памяти, сработавшие бюджеты.
     Warm { path: String },
+    /// W1: сводка файла PE для разбора образца — хэши (SHA-256, authentihash,
+    /// imphash, Rich), чем собран, .NET, overlay, защиты, находки rdex.
+    Triage { path: String },
     /// MEM-1b: области кода и решение о каждой (правдоподобие, решение
     /// пользователя из `--project`): исключённая — без межпроцедурного.
     Regions {
@@ -483,6 +488,7 @@ fn run(command: Command) -> Result<()> {
         Command::SsaCensus { path, states } => ssa_census(&path, states),
         Command::Incremental { path, patches } => incremental(&path, patches),
         Command::Warm { path } => prewarm::run(&path),
+        Command::Triage { path } => triage_cmd::run(&path),
         Command::Regions { path, project } => regions::run(&path, project.as_deref()),
         Command::Sigdb { command } => sigdb_cmd::run(command),
         Command::Project { command } => match command {

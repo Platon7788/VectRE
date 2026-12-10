@@ -17,7 +17,7 @@ use rmcp::{ErrorData as McpError, RoleServer, tool, tool_router};
 use schemars::JsonSchema;
 use serde::Serialize;
 use vect_image::triage::Refusal;
-use vect_image::triage::rows::{Row, Value};
+use vect_image::triage::rows::{Row, Value, render};
 
 use super::args::ImageArgs;
 use super::{both, join_failed, refused};
@@ -75,16 +75,7 @@ pub(crate) fn rows_out(rows: &[Row]) -> Vec<TriageRowOut> {
 
 /// Текст ответа: как у `vectre triage`.
 fn text_of(path: &str, rows: &[Row]) -> String {
-    let mut text = format!("{path}: triage of the file on disk\n");
-    let mut section = None;
-    for r in rows {
-        if section != Some(r.section) {
-            section = Some(r.section);
-            text.push_str(&format!("[{}]\n", r.section.name()));
-        }
-        text.push_str(&format!("  {:<34} {}\n", r.key, r.value.display()));
-    }
-    text
+    format!("{path}: triage of the file on disk\n{}", render(rows))
 }
 
 #[tool_router(router = triage_tool_router, vis = "pub(crate)")]
