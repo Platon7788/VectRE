@@ -7,9 +7,9 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
-    WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetTimeouts,
 };
 
 use crate::Server;
@@ -70,7 +70,15 @@ pub(crate) fn get(server: &Server, path: &str, cap: u64) -> Result<Vec<u8>, Stri
             Handle::new(WinHttpConnect(session.0, host.as_ptr(), server.port, 0), "connect")?;
         let flags = if server.secure { WINHTTP_FLAG_SECURE } else { 0 };
         let request = Handle::new(
-            WinHttpOpenRequest(connect.0, verb.as_ptr(), object.as_ptr(), null(), null(), null(), flags),
+            WinHttpOpenRequest(
+                connect.0,
+                verb.as_ptr(),
+                object.as_ptr(),
+                null(),
+                null(),
+                null(),
+                flags,
+            ),
             "request",
         )?;
         check(WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0), "send")?;

@@ -197,8 +197,8 @@ mod heaps;
 mod imports;
 mod minidump;
 mod module_files;
-mod module_pdb;
 mod module_index;
+mod module_pdb;
 mod pe;
 mod region;
 mod relocs;
@@ -222,9 +222,7 @@ pub use minidump::{
     threads,
 };
 pub use module_files::{find_pdb, module_files, set_module_files};
-pub use module_pdb::{
-    ModulePdbKey, ModuleSymbol, is_this_machines_windows_module, symbol_at,
-};
+pub use module_pdb::{ModulePdbKey, ModuleSymbol, is_this_machines_windows_module, symbol_at};
 pub use pe::{ByteStretch, ForwardTarget, Image, ImageError, Module, Section};
 /// Ключ PDB (`RSDS`: GUID, age, записанный путь) — тип rdex как есть.
 pub use rdex::facts::PdbInfo;

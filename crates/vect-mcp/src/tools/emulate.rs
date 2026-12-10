@@ -59,11 +59,8 @@ fn receipt(
         _ => return Err(McpError::internal_error("unexpected emulation state", None)),
     };
     let text = format!("{image} {addr:#x}{abi_note}: {}\n", decision.label());
-    let mut result = both_with(
-        text,
-        &ReceiptOut::new(decision),
-        &Status::with(state, status_code, None),
-    )?;
+    let mut result =
+        both_with(text, &ReceiptOut::new(decision), &Status::with(state, status_code, None))?;
     if matches!(state, State::Refused | State::Cancelled) {
         result.is_error = Some(true);
     }
@@ -100,21 +97,16 @@ impl VectServer {
                 abi_note = " (stdcall: the function pops its arguments, ret N)";
             }
         }
-        let (request, limits) = CallInput {
-            addr: input.addr,
-            abi,
-            args: input.args,
-            budget: input.budget,
-        }
-        .validate()
-        .and_then(|admitted| admitted.bind(slot.image()))
-        .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+        let (request, limits) =
+            CallInput { addr: input.addr, abi, args: input.args, budget: input.budget }
+                .validate()
+                .and_then(|admitted| admitted.bind(slot.image()))
+                .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         let stop = ctx.ct.clone();
         // Брошенный RPC не прерывает уже идущий поток: свой флаг на drop.
         let dropped = tokio_util::sync::CancellationToken::new();
         let _cancel_on_drop = dropped.clone().drop_guard();
-        let cancel: CancelProbe =
-            Arc::new(move || stop.is_cancelled() || dropped.is_cancelled());
+        let cancel: CancelProbe = Arc::new(move || stop.is_cancelled() || dropped.is_cancelled());
         let run_slot = Arc::clone(&slot);
         let result = tokio::task::spawn_blocking(move || {
             run_image_with_limits(run_slot.image(), request, limits, Some(cancel))

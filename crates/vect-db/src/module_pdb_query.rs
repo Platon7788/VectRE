@@ -30,18 +30,20 @@ pub fn attach_dump_symbols(image: &mut Image) {
     let mut failed = Vec::new();
     for m in &keys {
         match module_pdb(m) {
-            Found::Bytes(bytes, fetched) => match vect_symbols::pdb_function_symbols(&bytes, m.base) {
-                Ok(list) => {
-                    symbols.extend(list.into_iter().map(|f| ModuleSymbol {
-                        addr: f.addr,
-                        len: f.len,
-                        name: f.name,
-                    }));
-                    attached.push(short(&m.recorded));
-                    downloaded += usize::from(fetched);
+            Found::Bytes(bytes, fetched) => {
+                match vect_symbols::pdb_function_symbols(&bytes, m.base) {
+                    Ok(list) => {
+                        symbols.extend(list.into_iter().map(|f| ModuleSymbol {
+                            addr: f.addr,
+                            len: f.len,
+                            name: f.name,
+                        }));
+                        attached.push(short(&m.recorded));
+                        downloaded += usize::from(fetched);
+                    }
+                    Err(e) => failed.push(format!("{}: {e}", short(&m.recorded))),
                 }
-                Err(e) => failed.push(format!("{}: {e}", short(&m.recorded))),
-            },
+            }
             Found::Missing => missing.push(short(&m.recorded)),
             Found::Failed(why) => failed.push(why),
         }

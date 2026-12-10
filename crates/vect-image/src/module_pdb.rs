@@ -87,7 +87,10 @@ pub fn symbol_at(symbols: &[ModuleSymbol], addr: u64) -> Option<(&str, u64)> {
 /// тот же ключ PDB (GUID, age). Путь из дампа — текст гостя; совпадение
 /// ключа с файлом системы и есть доказательство, а не префикс строки.
 #[must_use]
-pub fn is_this_machines_windows_module(m: &ModulePdbKey, inside_windows: impl Fn(&Path) -> bool) -> bool {
+pub fn is_this_machines_windows_module(
+    m: &ModulePdbKey,
+    inside_windows: impl Fn(&Path) -> bool,
+) -> bool {
     let path = PathBuf::from(&m.recorded);
     if !path.is_absolute() || !inside_windows(&path) {
         return false;

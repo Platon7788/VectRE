@@ -154,10 +154,7 @@ pub(crate) fn locate_pdb(
             rejected = Some(bytes);
         }
     }
-    if rejected.is_none()
-        && vect_image::module_files()
-        && vect_symsrv::is_windows_module(path)
-    {
+    if rejected.is_none() && vect_image::module_files() && vect_symsrv::is_windows_module(path) {
         let mut notes = notes;
         match download_pdb(key) {
             Ok(Some((bytes, line))) => return (Some(bytes), vec![line]),
@@ -188,7 +185,9 @@ pub(crate) fn download_pdb(
     }
     let stored = vect_perf::locations::symbols_dir()
         .ok_or_else(|| "no app dir for the symbol store".to_owned())
-        .and_then(|l| vect_symsrv::put(&l.path, name, &store_key, &bytes).map_err(|e| e.to_string()));
+        .and_then(|l| {
+            vect_symsrv::put(&l.path, name, &store_key, &bytes).map_err(|e| e.to_string())
+        });
     let line = match stored {
         Ok(at) => format!("PDB downloaded from {}: {}", server.host, at.display()),
         Err(e) => format!("PDB downloaded from {} (not stored: {e})", server.host),

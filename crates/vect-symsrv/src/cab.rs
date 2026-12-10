@@ -14,7 +14,8 @@ pub(crate) fn unpack(cab: &[u8], name: &str) -> Result<Vec<u8>, String> {
     if !cab.starts_with(b"MSCF") {
         return Err("not a cabinet".into());
     }
-    let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let root =
+        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     let expand = root.join("System32").join("expand.exe");
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -53,10 +54,8 @@ pub(crate) fn unpack(cab: &[u8], name: &str) -> Result<Vec<u8>, String> {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let files: Vec<_> = std::fs::read_dir(&out)
-            .map_err(|e| e.to_string())?
-            .filter_map(Result::ok)
-            .collect();
+        let files: Vec<_> =
+            std::fs::read_dir(&out).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
         match files.as_slice() {
             [one] if one.file_name().to_string_lossy().eq_ignore_ascii_case(name) => {
                 std::fs::read(one.path()).map_err(|e| e.to_string())

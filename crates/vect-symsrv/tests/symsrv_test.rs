@@ -22,8 +22,12 @@ fn serve_once(status: &'static str, body: Vec<u8>) -> (u16, std::thread::JoinHan
             }
         }
         let mut stream = stream;
-        write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
-            .unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
         stream.write_all(&body).unwrap();
         first
     });
@@ -40,7 +44,10 @@ fn a_pdb_is_fetched_from_the_server_layout_path() {
     let got = download(&server, "ntdll.pdb", KEY).unwrap();
     assert_eq!(got, body);
     let request = thread.join().unwrap();
-    assert_eq!(request.trim_end(), format!("GET /download/symbols/ntdll.pdb/{KEY}/ntdll.pdb HTTP/1.1"));
+    assert_eq!(
+        request.trim_end(),
+        format!("GET /download/symbols/ntdll.pdb/{KEY}/ntdll.pdb HTTP/1.1")
+    );
 }
 
 #[test]
@@ -99,7 +106,10 @@ fn only_files_inside_the_windows_directory_are_windows_modules() {
 #[test]
 fn server_urls_parse() {
     let s = Server::parse(vect_symsrv::MICROSOFT).unwrap();
-    assert_eq!((s.secure, s.host.as_str(), s.port, s.base.as_str()), (true, "msdl.microsoft.com", 443, "/download/symbols"));
+    assert_eq!(
+        (s.secure, s.host.as_str(), s.port, s.base.as_str()),
+        (true, "msdl.microsoft.com", 443, "/download/symbols")
+    );
     assert!(Server::parse("ftp://x").is_err());
     assert!(Server::parse("http://:80").is_err());
 }
@@ -137,8 +147,12 @@ fn a_packed_pdb_is_fetched_and_unpacked_when_the_plain_one_is_missing() {
                 }
             }
             let mut stream = stream;
-            write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len())
-                .unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            )
+            .unwrap();
             stream.write_all(&payload).unwrap();
             asked.push(first.trim_end().to_owned());
         }

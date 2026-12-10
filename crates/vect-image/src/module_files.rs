@@ -54,15 +54,20 @@ pub(crate) fn search(on: bool) -> DiskImageOptions {
     if on { DiskImageOptions::searching() } else { DiskImageOptions::new() }
 }
 
+/// Код rdex «PDB не найден» (`pdb-not-found`): фасад `rdex::facts` его не
+/// выставляет, а строка кода — часть стабильного каталога диагностик.
+const PDB_NOT_FOUND: &str = "PE0378";
+
 /// PDB этого образа из мест rdex (`find_pdb`, FACTS 55): путь, записанный
 /// в `RSDS` (только с буквой диска; UNC — заметка `PE0077`), затем
 /// хранилище VectRE (`vect_perf::locations::symbols_dir`) и локальные
 /// хранилища `_NT_SYMBOL_PATH` (`<имя>\<GUID><age>\<имя>`).
 /// Тот же выключатель, что у файлов модулей: офлайн — ничего не ищется.
 ///
-/// Ответ — путь найденного файла и строки диагностики о местах, где его
-/// не оказалось (`Ok((None, строки))`). Тождество (GUID, age) rdex уже
-/// сверил; вызывающий сверяет байты ещё раз, когда их прочтёт.
+/// Ответ — путь найденного файла и строки диагностики о том, что нашлось и
+/// не подошло (чужая сборка) или не прочлось; «не найден» строкой не
+/// считается — у образцов PDB почти никогда нет. Тождество (GUID, age) rdex
+/// уже сверил; вызывающий сверяет байты ещё раз, когда их прочтёт.
 pub fn find_pdb(key: &rdex::facts::PdbInfo) -> (Option<std::path::PathBuf>, Vec<String>) {
     if !module_files() {
         return (None, Vec::new());
@@ -81,7 +86,7 @@ pub fn find_pdb(key: &rdex::facts::PdbInfo) -> (Option<std::path::PathBuf>, Vec<
             // диагностики. Видно то, что нашлось и не подошло, и сбои.
             diagnostics
                 .iter()
-                .filter(|d| d.code != rdex::diagnostics::PDB_NOT_FOUND)
+                .filter(|d| d.code != PDB_NOT_FOUND)
                 .map(|d| format!("PDB search: {d}"))
                 .collect(),
         ),

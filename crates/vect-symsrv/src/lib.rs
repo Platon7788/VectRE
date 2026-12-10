@@ -12,7 +12,7 @@
 //! ([`put`]), раскладкой Microsoft — её же читает rdex `find_pdb`.
 //!
 //! Нет `.pdb` (404) — берётся сжатый `.pd_` (CAB) и распаковывается
-//! системным `expand.exe` ([`cab`]). Чего нет: `file.ptr`, повторных попыток.
+//! системным `expand.exe` (`cab.rs`). Чего нет: `file.ptr`, повторных попыток.
 //!
 //! Выключено, пока не включат ([`set_symbol_download`]): так библиотека в
 //! тестах не ходит в сеть, а `vectre`, `vectre-mcp` и GUI включают его при
@@ -146,8 +146,9 @@ pub fn download(server: &Server, name: &str, key: &str) -> Result<Vec<u8>, Strin
         // Нет `.pdb` — сервер может хранить его сжатым (`.pd_`, CAB).
         Err(e) if e == "HTTP 404" => {
             let packed = format!("{}_", &name[..name.len() - 1]);
-            let cab = winhttp::get(server, &format!("{}/{name}/{key}/{packed}", server.base), MAX_PDB)
-                .map_err(|e2| format!("{name} from {}: {e}; {packed}: {e2}", server.host))?;
+            let cab =
+                winhttp::get(server, &format!("{}/{name}/{key}/{packed}", server.base), MAX_PDB)
+                    .map_err(|e2| format!("{name} from {}: {e}; {packed}: {e2}", server.host))?;
             cab::unpack(&cab, name).map_err(|e| format!("{packed} from {}: {e}", server.host))
         }
         Err(e) => Err(format!("{name} from {}: {e}", server.host)),
@@ -180,7 +181,8 @@ pub fn put(store: &Path, name: &str, key: &str, bytes: &[u8]) -> std::io::Result
 /// таких PDB скачивается без отдельной просьбы.
 #[must_use]
 pub fn is_windows_module(path: &Path) -> bool {
-    let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let root =
+        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     match (std::fs::canonicalize(path), std::fs::canonicalize(&root)) {
         (Ok(file), Ok(root)) => file.starts_with(&root) && file != root,
         _ => false,

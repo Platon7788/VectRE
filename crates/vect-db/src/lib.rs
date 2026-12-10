@@ -149,13 +149,13 @@ mod import_sig;
 mod l2_memo;
 mod layout_query;
 mod listing_query;
+mod module_pdb_query;
 mod name_forms;
 mod names_query;
 mod objects_query;
 pub mod oracle;
 mod outside_query;
 mod pages;
-mod module_pdb_query;
 mod pdb_query;
 mod perf_facts;
 mod plausibility;
@@ -242,6 +242,8 @@ pub use layout_query::{
     seed_diagnostics, unwind_infos,
 };
 pub use listing_query::{Insn, Listing, ListingBlock, listing, listing_in, listing_in_cfg};
+/// SYM-1: скачивание PDB модулей Windows (бинари включают при запуске).
+pub use module_pdb_query::attach_dump_symbols;
 pub use name_forms::{
     NameDisplay, NameForms, SymbolClass, any_form, c_name, export_names_data, looks_mangled,
     name_forms, shown_name, symbol_class,
@@ -252,9 +254,6 @@ pub use names_query::{
 };
 pub use outside_query::{Outside, neighbour_names, outside, outside_noreturn};
 pub use pages::{HALO, PAGE, Page, PageBytes, PageMap, PageSource, PatchError, patch};
-/// SYM-1: скачивание PDB модулей Windows (бинари включают при запуске).
-pub use module_pdb_query::attach_dump_symbols;
-pub use vect_symsrv::{set_symbol_download, symbol_download};
 pub use pdb_query::{
     PdbStatus, open_path_with_sidecar, pdb_function_symbols, pdb_status, sidecar_pdb_for_image,
     validate_pdb,
@@ -275,6 +274,7 @@ pub use strings_query::{
 pub use tail_stops::{is_tail_stop, tail_stop_starts};
 /// Версия обнаружения для штампа индекса функций (F10).
 pub use vect_analysis::DISCOVERY_ANALYZER;
+pub use vect_symsrv::{set_symbol_download, symbol_download};
 pub use vtable_rows::{VtableRow, VtableSlot, VtableSource, rdex_word, vtable_rows};
 // Прогресс discovery для UI-heartbeat (`vect-ui`): чтобы `vect-ui` не тянул
 // `vect-analysis` напрямую, реэкспортируем через тот же слой, что даёт
