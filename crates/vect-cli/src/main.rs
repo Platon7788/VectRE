@@ -138,6 +138,7 @@ impl Command {
             | Command::Incremental { path, .. }
             | Command::Warm { path }
             | Command::Triage { path }
+            | Command::Threads { path }
             | Command::Regions { path, .. } => Some(path),
             Command::Project { .. } | Command::Sigdb { .. } | Command::Emulate(_) => None,
         }
@@ -321,6 +322,9 @@ enum Command {
     /// W1: сводка файла PE для разбора образца — хэши (SHA-256, authentihash,
     /// imphash, Rich), чем собран, .NET, overlay, защиты, находки rdex.
     Triage { path: String },
+    /// W1: нити дампа со стеками и «где упало» — как MCP `threads` и
+    /// Debug-панель GUI.
+    Threads { path: String },
     /// MEM-1b: области кода и решение о каждой (правдоподобие, решение
     /// пользователя из `--project`): исключённая — без межпроцедурного.
     Regions {
@@ -489,6 +493,7 @@ fn run(command: Command) -> Result<()> {
         Command::Incremental { path, patches } => incremental(&path, patches),
         Command::Warm { path } => prewarm::run(&path),
         Command::Triage { path } => triage_cmd::run(&path),
+        Command::Threads { path } => triage_cmd::threads(&path),
         Command::Regions { path, project } => regions::run(&path, project.as_deref()),
         Command::Sigdb { command } => sigdb_cmd::run(command),
         Command::Project { command } => match command {

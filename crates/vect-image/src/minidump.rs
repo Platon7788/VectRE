@@ -43,6 +43,7 @@ use crate::module_index::ModuleIndex;
 use crate::pe::{ByteStretch, ImageError, Module, Section};
 
 mod disk;
+pub mod threads;
 
 pub(crate) use disk::headerless_lines;
 use disk::with_disk_images;

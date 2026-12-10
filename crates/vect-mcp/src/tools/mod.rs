@@ -36,6 +36,7 @@ pub mod gui;
 mod gui_emulation;
 pub mod gui_requests;
 pub mod heaps;
+pub mod threads;
 pub mod triage;
 mod image;
 mod images;

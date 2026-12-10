@@ -190,9 +190,8 @@ mod directories;
 #[cfg(feature = "emulate")]
 pub mod emulate;
 mod exports;
-mod guest_text;
-pub mod triage;
 mod guard;
+mod guest_text;
 pub mod heap_words;
 mod heaps;
 mod imports;
@@ -207,6 +206,7 @@ mod seeds;
 mod snapshot;
 #[doc(hidden)]
 pub mod test_input;
+pub mod triage;
 
 pub use cancel::{Cancel, Cancelled};
 pub use data_map::DataMapDoor;
@@ -218,6 +218,7 @@ pub use heaps::{HeapWalk, heap_diagnostics, width_bits};
 pub use imports::Import;
 pub use minidump::{
     DumpMeta, GuessedProtection, HeaderlessModule, HiddenEvidence, HiddenModuleInfo, LdrList,
+    threads,
 };
 pub use module_files::{allow_module_files, allow_module_files_of};
 pub use pe::{ByteStretch, ForwardTarget, Image, ImageError, Module, Section};

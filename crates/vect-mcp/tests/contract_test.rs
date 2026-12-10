@@ -167,6 +167,7 @@ fn payload(tool: &str) -> Payload {
         "emulate_request" => Fields(&["ticket", "decision"]),
         "emulate_status" => Fields(&["decision"]),
         "triage" => Fields(&["image", "path", "rows"]),
+        "threads" => Fields(&["crash", "threads", "no_stack"]),
         other => panic!("{other}: no entry in `payload` - decide where its answer lives"),
     }
 }
@@ -286,6 +287,9 @@ async fn dump_heaps(live: &Live, schemas: &Map<String, Value>, seen: &mut BTreeS
     checked(live, schemas, seen, "heaps", json!({ "image": image })).await;
     checked(live, schemas, seen, "heaps", json!({ "image": image, "list": "blocks" })).await;
     checked(live, schemas, seen, "heaps", json!({ "image": image, "addr": base })).await;
+    // W1: нити дампа (у фикстуры без потока нитей — пусто, без падения).
+    let th = checked(live, schemas, seen, "threads", json!({ "image": image })).await;
+    assert!(th["crash"].is_null(), "{th}");
     // W1: у дампа файла PE нет — отказ `not_a_file`, не пустая сводка.
     let t = call(live, "triage", json!({ "image": image })).await;
     assert_eq!(t.is_error, Some(true), "{t:?}");
@@ -442,6 +446,8 @@ async fn exercise(
     checked(live, schemas, seen, "server_info", json!({})).await;
     checked(live, schemas, seen, "entry", img.clone()).await;
     checked(live, schemas, seen, "sections", img.clone()).await;
+    // W1: у PE нитей нет — пусто и `not_applicable`.
+    checked(live, schemas, seen, "threads", img.clone()).await;
     // W1: сводка файла — хэши, Rich, защиты, находки.
     let t = checked(live, schemas, seen, "triage", img.clone()).await;
     let sha = t["rows"].as_array().unwrap().iter().find(|r| r["key"] == "identity.sha256");
