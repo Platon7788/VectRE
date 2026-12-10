@@ -77,7 +77,13 @@ pub fn find_pdb(key: &rdex::facts::PdbInfo) -> (Option<std::path::PathBuf>, Vec<
     match options.find_pdb_with_diagnostics(key) {
         Ok((found, diagnostics)) => (
             found.map(|f| f.path),
-            diagnostics.iter().map(|d| format!("PDB search: {d}")).collect(),
+            // Нет PDB — обычное дело (у образцов почти всегда): не строка
+            // диагностики. Видно то, что нашлось и не подошло, и сбои.
+            diagnostics
+                .iter()
+                .filter(|d| d.code != rdex::diagnostics::PDB_NOT_FOUND)
+                .map(|d| format!("PDB search: {d}"))
+                .collect(),
         ),
         Err(e) => (None, vec![format!("PDB search: {e}")]),
     }

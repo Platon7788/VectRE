@@ -93,7 +93,7 @@ fn module_pdb(m: &ModulePdbKey) -> Found {
 
 /// Имя файла модуля из пути дампа (текст гостя — через фильтр).
 fn short(recorded: &str) -> String {
-    let name = recorded.rsplit(['\', '/']).next().unwrap_or(recorded);
+    let name = recorded.rsplit(['\\', '/']).next().unwrap_or(recorded);
     vect_image::GuestText::new(name).display()
 }
 

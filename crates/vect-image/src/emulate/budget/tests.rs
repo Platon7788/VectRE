@@ -43,8 +43,19 @@ fn legitimate_narrowing_and_exact_ceilings_are_preserved_not_clamped() {
     assert_eq!(narrowed.host_payload_bytes(), 14);
 
     let defaults = RequestedLimits::default().validate().unwrap();
+    assert_eq!(defaults.instructions(), LimitResource::Instructions.default_value());
+    assert_eq!(defaults.wall_ms(), LimitResource::WallMs.default_value());
+    assert_eq!(defaults.api_calls(), LimitResource::ApiCalls.default_value());
+    assert_eq!(defaults.host_payload_bytes(), LimitResource::HostPayloadBytes.default_value());
     for (resource, maximum) in MAXIMA {
-        assert_eq!(one(resource, maximum).validate(), Ok(defaults));
+        let at_ceiling = one(resource, maximum).validate().unwrap();
+        let value = match resource {
+            LimitResource::Instructions => at_ceiling.instructions(),
+            LimitResource::WallMs => at_ceiling.wall_ms(),
+            LimitResource::ApiCalls => at_ceiling.api_calls(),
+            LimitResource::HostPayloadBytes => at_ceiling.host_payload_bytes(),
+        };
+        assert_eq!(value, maximum, "{resource}: the exact ceiling is kept, not clamped");
         assert!(one(resource, 1).validate().is_ok());
     }
 }

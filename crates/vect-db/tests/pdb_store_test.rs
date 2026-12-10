@@ -79,14 +79,11 @@ fn store_child() {
             .collect()
     };
 
-    // The store is empty: no PDB, and a line says where it was looked for.
+    // The store is empty: no PDB, and no line about it (samples almost
+    // never have one; a missing PDB is not news).
     let (db, img) = open(&exe);
     assert_eq!(vect_db::pdb_status(&db, img), &vect_db::PdbStatus::Absent);
-    let notes = pdb_notes(&db, img);
-    assert!(
-        notes.iter().any(|n| n.contains("cond-x64-Od.pdb")),
-        "an absent PDB must name where it was looked for: {notes:?}"
-    );
+    assert!(pdb_notes(&db, img).is_empty(), "{:?}", pdb_notes(&db, img));
 
     // In the store: attached, and its names are the image's.
     let folder = store.join("cond-x64-Od.pdb").join(store_key(&bytes));
@@ -108,4 +105,6 @@ fn store_child() {
     std::fs::copy(corpus("cond-x86-Od.pdb"), folder.join("cond-x64-Od.pdb")).unwrap();
     let (db, img) = open(&exe);
     assert!(vect_db::pdb_names(&db, img).is_empty(), "another build's PDB must not name it");
+    let notes = pdb_notes(&db, img);
+    assert!(notes.iter().any(|n| n.contains("PE0379")), "a passed-over PDB is said: {notes:?}");
 }

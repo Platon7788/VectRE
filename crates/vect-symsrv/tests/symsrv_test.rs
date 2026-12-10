@@ -54,7 +54,9 @@ fn a_missing_pdb_is_an_error_with_its_status() {
 
 #[test]
 fn guest_names_and_keys_that_do_not_fit_a_url_are_never_requested() {
-    for bad in ["..\\x.pdb", "a b.pdb", "x.exe", ".pdb", "a%2f.pdb", "a?.pdb", ""] {
+    // A recorded path gives its last component; only that is ever sent.
+    assert_eq!(file_name("..\\x.pdb"), Some("x.pdb"));
+    for bad in ["..\\", "a b.pdb", "x.exe", ".pdb", "a%2f.pdb", "a?.pdb", ""] {
         assert_eq!(file_name(bad), None, "{bad}");
     }
     assert_eq!(file_name(r"D:\build\out\app.pdb"), Some("app.pdb"));

@@ -104,7 +104,7 @@ pub(crate) fn contexts32(
                 source: match of.source {
                     ContextSource::Recorded => "recorded",
                     ContextSource::CpuArea { .. } => "wow64_cpu_area",
-                    ContextSource::CompatibilityModeFrame { .. } => "wow64_frame",
+                    ContextSource::CompatibilityModeFrame => "wow64_frame",
                     _ => "unrecognised",
                 },
             })

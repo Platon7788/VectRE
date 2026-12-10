@@ -1,6 +1,6 @@
 //! Сжатый PDB (`.pd_`, CAB) — системным `%SystemRoot%\System32\expand.exe`
-//! в свою пустую папку во временном каталоге. Принимается ровно один файл с
-//! ожидаемым именем; время распаковки ограничено.
+//! в свою пустую папку во временном каталоге, файлом с ожидаемым именем.
+//! Принимается ровно один файл; время распаковки ограничено.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -28,10 +28,12 @@ pub(crate) fn unpack(cab: &[u8], name: &str) -> Result<Vec<u8>, String> {
         let out = dir.join("out");
         std::fs::create_dir(&out).map_err(|e| e.to_string())?;
         std::fs::write(&packed, cab).map_err(|e| e.to_string())?;
+        // Путь файла назначения, не папка: с `-F` и папкой expand называет
+        // распакованное именем архива (`in.cab`). Ключ PDB потом сверяет
+        // вызывающий — файл другой сборки не пройдёт.
         let mut child = Command::new(&expand)
-            .arg(format!("-F:{name}"))
             .arg(&packed)
-            .arg(&out)
+            .arg(out.join(name))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

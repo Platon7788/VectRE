@@ -37,7 +37,7 @@ pub(crate) async fn check(
     });
     // More than the host ceiling, a zero limit, and a path-bearing
     // proposal must all be rejected before reaching the GUI.
-    for bad_steps in [0, 1_000_001] {
+    for bad_steps in [0, 200_000_001] {
         let mut bad = offer.clone();
         bad["budget"]["instructions"] = json!(bad_steps);
         assert!(common::try_call(live, "emulate_request", bad).await.is_err());

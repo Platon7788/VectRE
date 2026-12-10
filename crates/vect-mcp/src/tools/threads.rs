@@ -141,7 +141,7 @@ fn out(t: &Threads) -> ThreadsOut {
 impl VectServer {
     #[tool(
         name = "threads",
-        description = "Нити дампа со стеками (модуль+смещение, начало функции, как получен кадр, почему раскрутка кончилась) и «где упало»: код и адрес исключения, нить, модуль и функция. Тот же вид, что Debug-панель GUI и `vectre threads`. У PE — пусто и `status` `not_applicable`/`not_a_dump` (не ошибка).",
+        description = "Нити дампа со стеками (модуль+смещение, имя из PDB модуля, начало функции, как получен кадр, почему раскрутка кончилась) и «где упало»: код и адрес исключения, нить, модуль и функция. У 32-битного процесса — `context32`: регистры и кадр 0. Тот же вид, что Debug-панель GUI и `vectre threads`. У PE — пусто и `status` `not_applicable`/`not_a_dump` (не ошибка). Подробно — `vectre://help/threads`.",
         output_schema = schema_for_type::<ThreadsOut>()
     )]
     async fn threads(

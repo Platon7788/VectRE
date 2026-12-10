@@ -593,7 +593,8 @@ plain!(RdexNamesOf, 12, "rdex_names", "rnames", 2, Later, true, RdexNames);
 // 11 — 49 -> 50 (EH-FLOW E.9: статический `_CxxThrowException`).
 // 12 — 50 -> 51 (EH-FLOW E.10: виды фанклетов раскрутки и их цели).
 // 13 — 51 -> 52 (EH-FLOW E.11: общий вид `Call` с аргументами).
-plain!(DiscoveryFacts, 13, "discovery_facts", "dfacts", 13, Later, true, String);
+// 14 — 52 -> 55 (PDB-STORE, INT n) и имена из PDB модулей дампа (SYM-2).
+plain!(DiscoveryFacts, 13, "discovery_facts", "dfacts", 14, Later, true, String);
 // F30c: 2 — корпус (`frames-*`, см. `Strings`). SYNC-FIX: 3 — по строке на
 // диагностику и отказы scope/C++-читателей.
 plain!(SeedNotes, 14, "seed_diagnostics", "seednote", 3, Later, true, Vec<String>);
