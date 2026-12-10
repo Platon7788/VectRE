@@ -53,6 +53,8 @@ impl App {
     /// следующего открытия).
     pub(crate) fn sync_module_files(&self) {
         vect_image::set_module_files(self.settings.application.module_files);
+        // SYM-1: и PDB модулей Windows с сервера символов.
+        vect_db::set_symbol_download(self.settings.application.module_files);
     }
 
     /// Настройка потолка сменилась — сторож (и Job Object) берут новый.

@@ -20,6 +20,20 @@ shows the agent's arguments, ABI and limits; nothing runs until you press
 **Run** there. Each proposal covers one run. A proposal whose tab was closed
 or reloaded expires.
 
+## MCP
+
+The `emulate` tool runs a function of an open PE right away (`image`, `addr`,
+`abi`, `args`, `budget`, in the formats below). No human approval is asked
+for each run (owner decision 2026-12-10). The guest stays inside the
+emulator: no network, no host files, no native execution. The agent picks
+the budget. On `budget_exhausted` it reads in `diagnostics` which limit ran
+out and repeats with a larger one, up to the host ceilings: 200 000 000
+instructions, 120 000 ms, 100 000 API calls; guest backing stays at most
+512 MiB (rdex `MAX_GUEST_COMMIT`). A PE32
+call without `abi` runs as `stdcall` when the function pops its own
+arguments (`ret N`), otherwise `cdecl`. `emulate_request` still exists for a
+run the agent wants a person to see and approve in the GUI.
+
 ## CLI
 
 ```text
@@ -38,7 +52,10 @@ bounded hexadecimal previews of buffer arguments. `stopped` reports a run
 that did not return, with no return register or result buffers.
 Invalid input and setup refusals are errors. Lower `--steps` to set a tighter
 instruction ceiling. Set tighter operation limits with `--wall-ms 1000`,
-`--api-calls 64`, or `--host-payload-bytes 67108864`. Host payload means
+`--api-calls 64`, or `--host-payload-bytes 67108864`. The defaults are
+1 000 000 instructions, 5 000 ms, 1 024 API calls and 512 MiB; a longer
+run can ask for up to 200 000 000, 120 000 ms and 100 000; guest backing
+stays at most 512 MiB (rdex `MAX_GUEST_COMMIT`). Host payload means
 backing bytes for guest mappings, not total process memory. Limits outside
 the supported range are refused, not silently clamped. It runs once,
 without retry.

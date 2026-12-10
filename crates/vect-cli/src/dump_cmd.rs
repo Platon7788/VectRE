@@ -12,7 +12,10 @@ use crate::open;
 
 /// `vectre threads <дамп>`.
 pub(crate) fn threads(path: &str) -> Result<()> {
-    let image = vect_image::Image::open_path(Path::new(path)).with_context(|| path.to_owned())?;
+    let mut image =
+        vect_image::Image::open_path(Path::new(path)).with_context(|| path.to_owned())?;
+    // SYM-2: имена кадров из PDB модулей (как у `vectre-mcp` и GUI).
+    vect_db::attach_dump_symbols(&mut image);
     let Some(meta) = image.dump_meta() else {
         bail!("{path} is a PE file, not a minidump: threads belong to a captured process");
     };

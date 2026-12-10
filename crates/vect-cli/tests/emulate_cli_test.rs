@@ -156,7 +156,7 @@ fn rejects_invalid_requests_and_never_uses_other_commands_disk_options() {
         ("invalid decimal", &["--arg", "2a"]),
         ("invalid hex bytes", &["--arg", "hex:1"]),
         ("invalid step budget", &["--steps", "0"]),
-        ("above the default step ceiling", &["--steps", "1000001"]),
+        ("above the step ceiling", &["--steps", "200000001"]),
         ("disk profile", &["--prof", "profile.prof"]),
         ("extra measurement read", &["--perf"]),
         ("raw-region settings", &["--base", "0x400000", "--bits", "64"]),
@@ -185,7 +185,7 @@ fn explicit_operation_budgets_are_admitted_or_refused_by_resource() {
     let not_pe = Scratch::new(b"not a PE".to_vec());
     for (flag, value, reason) in [
         ("--wall-ms", "0", "wall_ms: requested zero"),
-        ("--api-calls", "1025", "api_calls: requested 1025 exceeds the host ceiling 1024"),
+        ("--api-calls", "100001", "api_calls: requested 100001 exceeds the host ceiling 100000"),
         (
             "--host-payload-bytes",
             "536870913",

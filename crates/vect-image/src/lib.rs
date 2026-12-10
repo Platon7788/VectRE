@@ -180,7 +180,7 @@
 // (`RichHeader`, `Anomaly`, `SecurityFeatures`, `ClrHeader`, DVRT),
 // сертификаты, load config с guard-таблицами, ресурсы и `string_tables` в
 // фасаде — только добавления.
-const _: () = assert!(rdex::facts::FACTS_VERSION == 54);
+const _: () = assert!(rdex::facts::FACTS_VERSION == 55);
 
 mod cancel;
 mod crt;
@@ -198,6 +198,7 @@ mod imports;
 mod minidump;
 mod module_files;
 mod module_index;
+mod module_pdb;
 mod pe;
 mod region;
 mod relocs;
@@ -220,7 +221,8 @@ pub use minidump::{
     DumpMeta, GuessedProtection, HeaderlessModule, HiddenEvidence, HiddenModuleInfo, LdrList,
     threads,
 };
-pub use module_files::{module_files, set_module_files};
+pub use module_files::{find_pdb, module_files, set_module_files};
+pub use module_pdb::{ModulePdbKey, ModuleSymbol, is_this_machines_windows_module, symbol_at};
 pub use pe::{ByteStretch, ForwardTarget, Image, ImageError, Module, Section};
 /// Ключ PDB (`RSDS`: GUID, age, записанный путь) — тип rdex как есть.
 pub use rdex::facts::PdbInfo;

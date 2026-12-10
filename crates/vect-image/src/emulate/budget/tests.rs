@@ -1,10 +1,10 @@
 use super::{LimitError, LimitResource, Rejection, RequestedLimits};
 
 const MAXIMA: [(LimitResource, u64); 4] = [
-    (LimitResource::Instructions, 1_000_000),
-    (LimitResource::WallMs, 5_000),
-    (LimitResource::ApiCalls, 1_024),
-    (LimitResource::HostPayloadBytes, 512 * 1024 * 1024),
+    (LimitResource::Instructions, 200_000_000),
+    (LimitResource::WallMs, 120_000),
+    (LimitResource::ApiCalls, 100_000),
+    (LimitResource::HostPayloadBytes, rdex::facts::MAX_GUEST_COMMIT),
 ];
 
 fn one(resource: LimitResource, value: u64) -> RequestedLimits {
@@ -43,8 +43,19 @@ fn legitimate_narrowing_and_exact_ceilings_are_preserved_not_clamped() {
     assert_eq!(narrowed.host_payload_bytes(), 14);
 
     let defaults = RequestedLimits::default().validate().unwrap();
+    assert_eq!(defaults.instructions(), LimitResource::Instructions.default_value());
+    assert_eq!(defaults.wall_ms(), LimitResource::WallMs.default_value());
+    assert_eq!(defaults.api_calls(), LimitResource::ApiCalls.default_value());
+    assert_eq!(defaults.host_payload_bytes(), LimitResource::HostPayloadBytes.default_value());
     for (resource, maximum) in MAXIMA {
-        assert_eq!(one(resource, maximum).validate(), Ok(defaults));
+        let at_ceiling = one(resource, maximum).validate().unwrap();
+        let value = match resource {
+            LimitResource::Instructions => at_ceiling.instructions(),
+            LimitResource::WallMs => at_ceiling.wall_ms(),
+            LimitResource::ApiCalls => at_ceiling.api_calls(),
+            LimitResource::HostPayloadBytes => at_ceiling.host_payload_bytes(),
+        };
+        assert_eq!(value, maximum, "{resource}: the exact ceiling is kept, not clamped");
         assert!(one(resource, 1).validate().is_ok());
     }
 }
@@ -69,12 +80,12 @@ fn zero_and_over_ceiling_are_typed_for_every_resource() {
 fn invalid_dimension_does_not_issue_a_partial_budget() {
     let refused = RequestedLimits {
         instructions: Some(500),
-        wall_ms: Some(5_001),
+        wall_ms: Some(120_001),
         api_calls: Some(0),
         host_payload_bytes: Some(1_000),
     }
     .validate()
     .unwrap_err();
     assert_eq!(refused.resource, LimitResource::WallMs);
-    assert_eq!(refused.to_string(), "wall_ms: requested 5001 exceeds the host ceiling 5000");
+    assert_eq!(refused.to_string(), "wall_ms: requested 120001 exceeds the host ceiling 120000");
 }

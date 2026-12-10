@@ -149,6 +149,7 @@ mod import_sig;
 mod l2_memo;
 mod layout_query;
 mod listing_query;
+mod module_pdb_query;
 mod name_forms;
 mod names_query;
 mod objects_query;
@@ -241,6 +242,8 @@ pub use layout_query::{
     seed_diagnostics, unwind_infos,
 };
 pub use listing_query::{Insn, Listing, ListingBlock, listing, listing_in, listing_in_cfg};
+/// SYM-1: скачивание PDB модулей Windows (бинари включают при запуске).
+pub use module_pdb_query::attach_dump_symbols;
 pub use name_forms::{
     NameDisplay, NameForms, SymbolClass, any_form, c_name, export_names_data, looks_mangled,
     name_forms, shown_name, symbol_class,
@@ -271,6 +274,7 @@ pub use strings_query::{
 pub use tail_stops::{is_tail_stop, tail_stop_starts};
 /// Версия обнаружения для штампа индекса функций (F10).
 pub use vect_analysis::DISCOVERY_ANALYZER;
+pub use vect_symsrv::{set_symbol_download, symbol_download};
 pub use vtable_rows::{VtableRow, VtableSlot, VtableSource, rdex_word, vtable_rows};
 // Прогресс discovery для UI-heartbeat (`vect-ui`): чтобы `vect-ui` не тянул
 // `vect-analysis` напрямую, реэкспортируем через тот же слой, что даёт

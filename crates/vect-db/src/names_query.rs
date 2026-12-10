@@ -42,6 +42,10 @@ pub fn pdb_names(db: &dyn Db, img: ImageInput) -> BTreeMap<u64, String> {
     for f in crate::pdb_function_symbols(db, img) {
         out.entry(f.addr).or_insert_with(|| f.name.clone());
     }
+    // SYM-2: имена из PDB модулей дампа (только имена, не семена).
+    for s in img.parsed(db).module_symbols() {
+        out.entry(s.addr).or_insert_with(|| s.name.clone());
+    }
     out
 }
 

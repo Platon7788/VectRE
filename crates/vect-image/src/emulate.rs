@@ -23,6 +23,8 @@ use budget::{LimitResource, RequestedLimits, ValidatedLimits};
 
 /// Maximum instruction budget an interactive caller can request.
 pub const MAX_STEPS: u64 = LimitResource::Instructions.ceiling();
+/// Instructions of a run that names no limit.
+pub const DEFAULT_STEPS: u64 = LimitResource::Instructions.default_value();
 /// Maximum number of arguments.
 pub const MAX_ARGUMENTS: usize = 32;
 const MAX_BUFFER_BYTES: usize = 64 << 10;

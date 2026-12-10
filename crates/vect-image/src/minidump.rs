@@ -150,6 +150,13 @@ pub struct DumpMeta {
     /// (writer мог не включить thread context, у ARM64 отказ и т.п.);
     /// UI знает по отсутствию `Vec<Frame>` что данных нет.
     pub call_stacks: Vec<(u32, Vec<Frame>)>,
+    /// V7: регистры 32-битного мира у нитей без стека (rdex раскручивает
+    /// только x64): x86-дамп или WoW64-процесс. Кадр 0 — EIP с модулем.
+    /// Пусто у 64-битного процесса.
+    pub contexts32: Vec<threads::Context32>,
+    /// SYM-2: имена функций из PDB модулей дампа, по возрастанию адреса
+    /// (кладёт `Image::attach_module_symbols` после открытия).
+    pub module_symbols: Vec<crate::ModuleSymbol>,
     /// "Где упало" за один запрос: exception record, faulting thread,
     /// её call stack, модуль и функция faulting address. `None` для
     /// дампа без exception stream (running-process snapshot).
@@ -508,6 +515,7 @@ fn meta_from_loader(
     // F30 (rdex FACTS 27, R8 повтор): раскрутка отменяется изнутри.
     let call_stacks = loader.thread_stacks_all_with(STACK_FRAMES_CAP, &cancel.read_options())?;
     let crash_summary = loader.crash_summary();
+    let contexts32 = threads::contexts32(loader, &call_stacks);
     // T8: hidden modules идут через `_with_diagnostics`-вариант —
     // дамп без `PEB.Ldr` (частый `MiniDumpNormal`) или без
     // memory-info list не должен рушить всю секцию, `PE0074`/`75`/`80`
@@ -536,6 +544,8 @@ fn meta_from_loader(
         handles: loader.handles(),
         unloaded_modules,
         call_stacks,
+        contexts32,
+        module_symbols: Vec::new(),
         crash_summary,
         hidden_modules,
         // Заполняет `open_path` из того же прохода, что строит секции.

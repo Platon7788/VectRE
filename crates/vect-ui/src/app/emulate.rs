@@ -430,7 +430,7 @@ impl Dialog {
                 ),
             ] {
                 ui.horizontal(|ui| {
-                    let mut value = slot.unwrap_or_else(|| resource.ceiling());
+                    let mut value = slot.unwrap_or_else(|| resource.default_value());
                     ui.label(loc.t(label));
                     if ui
                         .add(egui::DragValue::new(&mut value).range(1..=resource.ceiling()))

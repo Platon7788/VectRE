@@ -73,7 +73,7 @@ fn compare(heading: &str, table: &str, expected: &BTreeMap<String, String>) {
 
 /// Инструментов у отдельного сервера (MCP-1: + `server_info`, `changes`, `undo_origin`;
 /// F21: + `data_map`; W1: + `triage`, `threads`, `objects`).
-const TOOLS: usize = 61;
+const TOOLS: usize = 62;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tool_table_in_the_docs_is_list_tools() {

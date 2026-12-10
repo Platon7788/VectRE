@@ -242,6 +242,7 @@ impl VectServer {
         tool_router.merge(Self::dump_tool_router());
         tool_router.merge(Self::strings_tool_router());
         tool_router.merge(Self::classes_tool_router());
+        tool_router.merge(Self::emulate_tool_router());
         if ws.is_gui() {
             for name in NOT_IN_GUI {
                 tool_router.remove_route(name);

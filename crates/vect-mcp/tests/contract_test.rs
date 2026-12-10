@@ -165,7 +165,7 @@ fn payload(tool: &str) -> Payload {
         "close_request" | "close_status" => Fields(&["ticket", "decision", "path", "origin"]),
         "analysis_control" => Fields(&["image", "paused", "changed"]),
         "emulate_request" => Fields(&["ticket", "decision"]),
-        "emulate_status" => Fields(&["decision"]),
+        "emulate_status" | "emulate" => Fields(&["decision"]),
         "triage" => Fields(&["image", "path", "rows"]),
         "objects" => Fields(&[
             "scan",
@@ -552,6 +552,14 @@ async fn exercise(
     ] {
         checked(live, schemas, seen, tool, at.clone()).await;
     }
+    checked(
+        live,
+        schemas,
+        seen,
+        "emulate",
+        json!({ "image": image, "addr": main, "budget": { "instructions": 100_000 } }),
+    )
+    .await;
     checked(live, schemas, seen, "ssa", json!({ "image": image, "addr": main, "raw": false }))
         .await;
     checked(

@@ -99,12 +99,12 @@ macro_rules! sample_keys {
     /// Блок Настроек «Дампы»: файлы модулей с диска.
     SettingsDumps => ("Дампы", "Dumps"),
     SettingsModuleFilesOn => (
-        "Читать файлы модулей дампа с этого компьютера",
-        "Read a dump's module files from this computer",
+        "Читать файлы модулей и PDB с этого компьютера",
+        "Read module files and PDBs from this computer",
     ),
     SettingsModuleFilesHint => (
-        "Модули, чьих страниц нет в дампе (MiniDumpNormal), читаются из их файлов: по пути, записанному в дампе (только с буквой диска, сетевые пути — нет), и из локальных папок _NT_SYMBOL_PATH. Файл берётся, только если это тот самый модуль (время сборки, размер образа, RSDS); файлы только читаются. Без этого у таких модулей нет кода, экспортов и стеков дальше первого кадра. Выключите для работы офлайн. Смена — для дампов, открытых после неё.",
-        "Modules whose pages the dump does not hold (MiniDumpNormal) are read from their files: at the path the dump recorded (drive paths only, no network paths) and in the local folders of _NT_SYMBOL_PATH. A file is taken only if it is that very module (build time, image size, RSDS); files are only read. Without this such modules have no code, exports or stacks past the first frame. Turn it off to work offline. A change applies to dumps opened after it.",
+        "Модули, чьих страниц нет в дампе (MiniDumpNormal), читаются из их файлов: по пути, записанному в дампе (только с буквой диска, сетевые пути — нет), и из локальных папок _NT_SYMBOL_PATH. Файл берётся, только если это тот самый модуль (время сборки, размер образа, RSDS); файлы только читаются. Без этого у таких модулей нет кода, экспортов и стеков дальше первого кадра. PDB образа, которого нет рядом с файлом, ищется там же: по пути, записанному компоновщиком, и в локальных хранилищах _NT_SYMBOL_PATH; берётся только PDB с тем же GUID и age. Для модулей самой Windows недостающий PDB скачивается с сервера символов Microsoft (для остальных — нет: запрос назвал бы серверу образец). Выключите для работы офлайн. Смена — для образов, открытых после неё.",
+        "Modules whose pages the dump does not hold (MiniDumpNormal) are read from their files: at the path the dump recorded (drive paths only, no network paths) and in the local folders of _NT_SYMBOL_PATH. A file is taken only if it is that very module (build time, image size, RSDS); files are only read. Without this such modules have no code, exports or stacks past the first frame. An image's PDB that is not next to the file is looked for the same way: at the path the linker recorded and in the local stores of _NT_SYMBOL_PATH; only a PDB with the same GUID and age is taken. For the modules of Windows itself a missing PDB is downloaded from the Microsoft symbol server (not for other images: the request would name the sample to the server). Turn it off to work offline. A change applies to images opened after it.",
     ),
     /// CAS-1: строка состояния — кэш образа текущей вкладки не служит.
     StatusCacheLowSpace => ("кэш анализа не пишется: на томе меньше 2 ГБ", "analysis cache not written: under 2 GB free"),

@@ -97,11 +97,11 @@ pub struct Image {
     /// прочитаны один раз в `open_pe` (IMG-5); дамп — каждого модуля с
     /// захваченными заголовками, с `importer` (R2).
     imports: Vec<crate::imports::Import>,
-    diagnostics: Vec<String>,
+    pub(crate) diagnostics: Vec<String>,
     /// Метаданные писателя дампа (`CommentStreamA/W`, `MiscInfoStream`).
     /// Заполняется в `open_minidump_path`; для PE — [`None`], и UI
     /// пропускает соответствующие строки баннера.
-    dump_meta: Option<crate::minidump::DumpMeta>,
+    pub(crate) dump_meta: Option<crate::minidump::DumpMeta>,
     /// Директории PE, прочитанные в `open_pe` один раз (IMG-5, R1), — как
     /// их отдал rdex, с отказами. Держатся ради [`Image::parsed`]: карта
     /// функций rdex (`FunctionMap::of_parsed`, R7) строится из них, не
