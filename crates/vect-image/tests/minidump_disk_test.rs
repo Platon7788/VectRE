@@ -9,17 +9,29 @@ use common::minidump::*;
 
 use vect_image::Image;
 
-/// Открыть дамп, для которого пользователь разрешил искать файлы модулей.
-fn open_searching(dump: &std::path::Path) -> Result<Image, Box<dyn std::error::Error>> {
-    vect_image::allow_module_files(dump)?;
-    Ok(Image::open_path(dump)?)
+/// Поиск файлов модулей — переключатель процесса: тесты этого файла
+/// открывают дампы под одним замком, каждый со своим положением.
+static SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Открыть дамп с поиском файлов модулей `on`.
+fn open_with(dump: &std::path::Path, on: bool) -> Result<Image, Box<dyn std::error::Error>> {
+    let _one = SWITCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    vect_image::set_module_files(on);
+    let image = Image::open_path(dump);
+    vect_image::set_module_files(true);
+    Ok(image?)
 }
 
-/// Где файл модуля, говорит сам дамп: без разрешения пользователя файл не
-/// ищется, даже если он на месте, — ни образом модуля, ни стеками. Дамп
-/// говорит, что не прочитано и почему.
+/// Открыть дамп с поиском (по умолчанию).
+fn open_searching(dump: &std::path::Path) -> Result<Image, Box<dyn std::error::Error>> {
+    open_with(dump, true)
+}
+
+/// Поиск файлов модулей включён по умолчанию: файл на месте — образ модуля
+/// с диска. Выключенный (офлайн) — не ищется, даже если файл на месте, и
+/// строка говорит, что не прочитано и почему.
 #[test]
-fn opening_a_dump_does_not_look_for_its_modules_files() {
+fn module_files_are_looked_for_by_default_and_not_when_offline() {
     let module = ModuleFile::write(&pe_fixture::x64().build());
     let path = module.0.to_string_lossy().into_owned();
     let base = pe_fixture::PREFERRED_BASE_64;
@@ -28,41 +40,23 @@ fn opening_a_dump_does_not_look_for_its_modules_files() {
         &[(window_at, &[0xC3u8; 0x10])],
         &[(base, pe_fixture::SIZE_OF_IMAGE, &path)],
     ));
-    let image = Image::open_path(&dump.0).expect("the dump opens");
-    let meta = image.dump_meta().expect("a dump");
-    assert!(!meta.module_files && !meta.headerless_modules[0].from_disk);
-    assert_eq!(image.bytes_at(base, 2), None);
-    let diag = image.diagnostics().join("\n").replace('-', "_");
-    // Строки читает и агент: как разрешить поиск, они не говорят.
-    assert!(diag.contains("not looked for") && !diag.contains("module_files"), "{diag}");
-
-    drop(image);
-
-    // Разрешение — на этот дамп: тот же файл теперь найден.
     let image = open_searching(&dump.0).expect("the dump opens");
-    assert!(image.dump_meta().expect("a dump").headerless_modules[0].from_disk);
+    let meta = image.dump_meta().expect("a dump");
+    assert!(meta.module_files && meta.headerless_modules[0].from_disk);
     assert_eq!(image.bytes_at(base, 2).as_deref(), Some(&b"MZ"[..]));
     drop(image);
 
-    // Другой дамп на том же месте и той же длины разрешения не получает; тот же
-    // дамп в другом месте — получает.
-    let bytes = std::fs::read(&dump.0).expect("the dump");
-    let moved = DumpFile::write(&bytes);
-    let mut other = bytes;
-    *other.last_mut().expect("a byte") ^= 1;
-    std::fs::write(&dump.0, other).expect("another dump");
-    for (file, searched) in [(&dump.0, false), (&moved.0, true)] {
-        let image = Image::open_path(file).expect("the dump opens");
-        let meta = image.dump_meta().expect("a dump");
-        assert_eq!((meta.module_files, meta.headerless_modules[0].from_disk), (searched, searched));
-    }
+    let image = open_with(&dump.0, false).expect("the dump opens");
+    let meta = image.dump_meta().expect("a dump");
+    assert!(!meta.module_files && !meta.headerless_modules[0].from_disk);
+    assert_eq!(image.bytes_at(base, 2), None);
+    let diag = image.diagnostics().join(
+        "
+",
+    );
+    assert!(diag.contains("not looked for") && diag.contains("turned off (offline)"), "{diag}");
 }
 
-/// RGN-2: диапазон, который пишет загрузчик или сам модуль после старта, —
-/// здесь секция `.mrdata` («изменяемые данные только для чтения») — у
-/// модуля без страниц в дампе из файла **не** берётся: значение файла там —
-/// не значение процесса. До RGN-2 старый вид rdex отдавал его байтами файла
-/// и «только для чтения», то есть доказанным значением.
 #[test]
 fn a_range_the_loader_writes_is_not_read_from_the_modules_file() {
     let mut pe_file = pe_fixture::x64().build();
@@ -182,7 +176,7 @@ fn a_dump_with_every_header_captured_reads_nothing_from_disk() {
         pe_fixture::SIZE_OF_IMAGE,
         r"C:\nowhere\full.dll",
     ));
-    let image = Image::open_path(&dump.0).expect("the dump opens");
+    let image = open_searching(&dump.0).expect("the dump opens");
     assert!(image.dump_meta().expect("a dump").headerless_modules.is_empty());
     assert_eq!(image.sections().len(), 1);
     assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
@@ -213,7 +207,7 @@ fn a_dump_knows_its_stretches_without_reading_pages() {
     assert_eq!(memory.stretch_at(end), Stretch::Absent { end: second });
     assert_eq!(memory.stretch_at(second + PAYLOAD.len() as u64), Stretch::Absent { end: u64::MAX });
 
-    let image = Image::open_path(&file.0).expect("the same dump as an image");
+    let image = open_searching(&file.0).expect("the same dump as an image");
     // F12b: у модуля нет страницы заголовков — образ читает дамп видом с
     // образами с диска, а тот до R26.3 на всё, чего дамп не держит, отвечал
     // `Unknown` («читай сам»), и обход вставал на первой дыре: второй

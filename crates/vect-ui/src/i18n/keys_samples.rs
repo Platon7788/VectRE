@@ -96,6 +96,16 @@ macro_rules! sample_keys {
         "Список функций, CFG, сигнатуры, строки, отпечатки и последние декомпиляции образца лежат в {path}. Ключ — содержимое образца, его семена и области, PDB и сборка VectRE: ответ с кэшем тот же, что без него, а после обновления VectRE кэш строится заново. Меньше 2 ГБ свободно на томе — кэш не пишется; сверх предела уходят давно не открытые образцы. Смена — для вкладок, открытых после неё.",
         "The function list, CFGs, signatures, strings, fingerprints and the latest decompilations of a sample live in {path}. The key is the sample's contents, its seeds and regions, the PDB and the VectRE build: an answer from the cache is the same as without it, and after a VectRE update the cache is rebuilt. Below 2 GB free on the volume the cache is not written; past the limit, samples not opened for longest go first. A change applies to tabs opened after it.",
     ),
+    /// Блок Настроек «Дампы»: файлы модулей с диска.
+    SettingsDumps => ("Дампы", "Dumps"),
+    SettingsModuleFilesOn => (
+        "Читать файлы модулей дампа с этого компьютера",
+        "Read a dump's module files from this computer",
+    ),
+    SettingsModuleFilesHint => (
+        "Модули, чьих страниц нет в дампе (MiniDumpNormal), читаются из их файлов: по пути, записанному в дампе (только с буквой диска, сетевые пути — нет), и из локальных папок _NT_SYMBOL_PATH. Файл берётся, только если это тот самый модуль (время сборки, размер образа, RSDS); файлы только читаются. Без этого у таких модулей нет кода, экспортов и стеков дальше первого кадра. Выключите для работы офлайн. Смена — для дампов, открытых после неё.",
+        "Modules whose pages the dump does not hold (MiniDumpNormal) are read from their files: at the path the dump recorded (drive paths only, no network paths) and in the local folders of _NT_SYMBOL_PATH. A file is taken only if it is that very module (build time, image size, RSDS); files are only read. Without this such modules have no code, exports or stacks past the first frame. Turn it off to work offline. A change applies to dumps opened after it.",
+    ),
     /// CAS-1: строка состояния — кэш образа текущей вкладки не служит.
     StatusCacheLowSpace => ("кэш анализа не пишется: на томе меньше 2 ГБ", "analysis cache not written: under 2 GB free"),
     StatusCacheMismatch => (

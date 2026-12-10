@@ -159,7 +159,6 @@ fn rejects_invalid_requests_and_never_uses_other_commands_disk_options() {
         ("above the default step ceiling", &["--steps", "1000001"]),
         ("disk profile", &["--prof", "profile.prof"]),
         ("extra measurement read", &["--perf"]),
-        ("module search", &["--module-files"]),
         ("raw-region settings", &["--base", "0x400000", "--bits", "64"]),
     ] {
         refused(&fixture.invoke(X64, args), case);

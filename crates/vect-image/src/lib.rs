@@ -220,7 +220,7 @@ pub use minidump::{
     DumpMeta, GuessedProtection, HeaderlessModule, HiddenEvidence, HiddenModuleInfo, LdrList,
     threads,
 };
-pub use module_files::{allow_module_files, allow_module_files_of};
+pub use module_files::{module_files, set_module_files};
 pub use pe::{ByteStretch, ForwardTarget, Image, ImageError, Module, Section};
 /// Ключ PDB (`RSDS`: GUID, age, записанный путь) — тип rdex как есть.
 pub use rdex::facts::PdbInfo;

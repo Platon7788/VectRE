@@ -174,6 +174,7 @@ fn show_program_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bo
     changed |= listing::show_listing_setting(ui, tokens, settings);
     changed |= memory::show_memory_setting(ui, tokens, settings);
     changed |= cache::show_cache_setting(ui, tokens, settings);
+    changed |= cache::show_module_files_setting(ui, tokens, settings);
     changed |= show_log_autosave(ui, tokens, settings);
     changed
 }

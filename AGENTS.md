@@ -195,13 +195,17 @@ local scratch and never required to build, test or pass a gate.
   `CrtHelpers` for the SEH and C++ EH prolog/epilog helpers, and
   `x86_cxx_frame` for a function's C++ EH data. VectRE writes no second
   parser of `FuncInfo` or scope tables.
-- **Opening a dump searches nothing on this machine.** `DiskImageOptions::new()`
-  looks nowhere, and a `MinidumpLoader`'s readers (call stacks,
-  `crash_summary`, `data_map_of_dump_module`, `census_of_dump`) follow
-  `with_disk_images`. The choice is the user's, one dump at a time:
-  `vect_image::allow_module_files` — by its contents, and never from an agent's
-  tool. Never call `memory_with_disk_images` or
-  `module_image_from_disk`: they search whatever the choice was.
+- **Opening a dump reads its module files from disk by default** (owner,
+  2026-12-10: what ordinary analysis needs is on out of the box). The loader
+  gets `DiskImageOptions::searching()` — the recorded drive-absolute path and
+  local `_NT_SYMBOL_PATH` stores, never `any_recorded_path` (UNC stays
+  refused) — and its readers (call stacks, `crash_summary`,
+  `data_map_of_dump_module`, `census_of_dump`) follow `with_disk_images`.
+  rdex accepts only the module itself (`TimeDateStamp`, `SizeOfImage`,
+  `RSDS`). Offline is one switch, `vect_image::set_module_files(false)`:
+  the GUI setting and `--no-module-files` of `vectre` and `vectre-mcp`. Never
+  call `memory_with_disk_images` or `module_image_from_disk` directly: they
+  bypass that switch.
 - **A refused data access** leaves RIP on the instruction, and CALL, PUSHF
   and LEAVE leave RSP alone when their stack access is refused.
 - **An executor** whose error `requires_discard()` is thrown away, not

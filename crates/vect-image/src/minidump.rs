@@ -14,8 +14,8 @@
 //! (`MinidumpLoader::snapshot`, RGN-2) с набором происхождений
 //! `OriginSet::IMAGE_STATIC`: байты дампа, а где их нет — внутри модуля, в
 //! его заголовках и секциях без права записи — байты файла модуля с диска.
-//! Файл ищется, только если пользователь разрешил это для дампа
-//! ([`crate::allow_module_files`]; без разрешения такой модуль не читается):
+//! Файл ищется, если поиск не выключен ([`crate::set_module_files`]; по
+//! умолчанию включён, выключенный — такой модуль не читается):
 //! путь, записанный в дампе, если он drive-absolute, затем локальные
 //! хранилища `_NT_SYMBOL_PATH`. Файл принимается, только если его
 //! `TimeDateStamp`, `SizeOfImage` и `RSDS` совпадают с записью дампа, а
@@ -172,8 +172,8 @@ pub struct DumpMeta {
     /// заголовков (`MiniDumpNormal` — все), по возрастанию базы: пришёл ли
     /// образ модуля с диска. Пусто у полного дампа.
     pub headerless_modules: Vec<HeaderlessModule>,
-    /// Пользователь разрешил искать файлы модулей этого дампа на диске
-    /// ([`crate::allow_module_files`]).
+    /// Файлы модулей этого дампа искались на диске (по умолчанию да;
+    /// выключатель — [`crate::set_module_files`]).
     pub module_files: bool,
     /// RGN-1: образ — папка дампа регионов, а не минидамп: паспорт папки
     /// (процесс, модули, регионы с подсказками дампера). У минидампа `None`.
@@ -468,7 +468,7 @@ pub(crate) fn open_path(
     path: &Path,
     cancel: &Cancel,
 ) -> Result<(DumpImage, Vec<Section>, Vec<Module>, DumpMeta), ImageError> {
-    // До конца разбора: читается тот самый дамп, для которого разрешено.
+    // До конца разбора: дамп открыт без права записи для других.
     let allowed = crate::module_files::allowed(path);
     let module_files = allowed.is_some();
     let loader = MinidumpLoader::load(path)

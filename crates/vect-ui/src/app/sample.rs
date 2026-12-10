@@ -460,7 +460,6 @@ impl App {
                         }
                     }
                     SampleTabEvent::RegionAnswer(iid) => self.ask_region_again(iid),
-                    SampleTabEvent::ModuleFiles(iid) => self.reopen_with_module_files(iid),
                     SampleTabEvent::Reordered(order) => {
                         self.view.reorder_images(&order);
                     }

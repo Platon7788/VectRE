@@ -1,80 +1,55 @@
-//! Файлы модулей дампа на этой машине — только по выбору пользователя.
+//! Файлы модулей дампа на этой машине — включены по умолчанию (решение
+//! владельца 2026-12-10: что нужно обычному анализу, включено сразу;
+//! эксперт выключает сам).
 //!
-//! Где искать файл модуля, написано в самом дампе, а его мог сделать кто
-//! угодно. Поэтому открытие дампа не ищет ничего. Без файлов теряются модули,
-//! чьих страниц в дампе нет (`MiniDumpNormal` — все): их код, `.pdata`,
-//! экспорты и стеки дальше захваченных байтов.
+//! Без файлов теряются модули, чьих страниц в дампе нет (`MiniDumpNormal` —
+//! все): их код, `.pdata`, экспорты и стеки дальше первого кадра. С файлами
+//! rdex (`DiskImageOptions::searching`) ищет образ по пути, записанному в
+//! дампе, и в локальных папках `_NT_SYMBOL_PATH`. Ограждения — у rdex и не
+//! выключаются: путь только с буквой диска (UNC — отказ `PE0077`,
+//! `any_recorded_path` не включается), файл принимается, только если это
+//! тот самый модуль (`TimeDateStamp`, `SizeOfImage`, `RSDS`), иначе —
+//! захваченные байты, как без файлов. Только чтение; ничего не пишется.
 //!
-//! Выбор — на содержимое одного дампа, в этом процессе: другой дамп,
-//! сохранённый на то же место, его не получает. Агенту этот выбор недоступен.
+//! Выключатель — [`set_module_files`]: настройка GUI «офлайн», флаг
+//! `--no-module-files` у `vectre` и `vectre-mcp`. Действует со следующего
+//! открытия дампа.
 
-use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rdex::facts::DiskImageOptions;
-use sha2::{Digest as _, Sha256};
 
-/// Длина и SHA-256 файла дампа.
-type DumpId = (u64, [u8; 32]);
+/// Искать ли файлы модулей дампов. По умолчанию — да.
+static ON: AtomicBool = AtomicBool::new(true);
 
-/// Разрешённые дампы.
-static ALLOWED: Mutex<Option<HashSet<DumpId>>> = Mutex::new(None);
-
-/// Пользователь разрешил искать файлы модулей дампа, который сейчас лежит в
-/// `path`: по путям, записанным в дампе, и в `_NT_SYMBOL_PATH`. Действует со
-/// следующего открытия.
-///
-/// # Errors
-/// Файл не читается.
-pub fn allow_module_files(path: &Path) -> std::io::Result<()> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    allow_module_files_of(len, sha256(&mut file)?);
-    Ok(())
+/// Включить или выключить поиск файлов модулей дампов (со следующего
+/// открытия).
+pub fn set_module_files(on: bool) {
+    ON.store(on, Ordering::Relaxed);
 }
 
-/// [`allow_module_files`] для дампа, чьи длина и SHA-256 уже известны.
-pub fn allow_module_files_of(len: u64, sha256: [u8; 32]) {
-    let mut allowed = ALLOWED.lock().unwrap_or_else(PoisonError::into_inner);
-    allowed.get_or_insert_default().insert((len, sha256));
+/// Ищутся ли файлы модулей дампов.
+#[must_use]
+pub fn module_files() -> bool {
+    ON.load(Ordering::Relaxed)
 }
 
-/// Разрешён ли поиск файлов модулей дампа `path`. Ответ — файл, который никто
-/// не изменит, пока он открыт: разрешено то, что прочитано.
+/// Держатель дампа `path` на время разбора, если файлы модулей ищутся:
+/// `FILE_SHARE_READ` — пока он открыт, никто в дамп не пишет, и rdex читает
+/// тот самый файл. `None` — выключено или файл не открыть.
 pub(crate) fn allowed(path: &Path) -> Option<File> {
-    let asked = |len: u64, sha: Option<&[u8; 32]>| {
-        let allowed = ALLOWED.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut dumps = allowed.iter().flatten();
-        dumps.any(|(l, s)| *l == len && sha.is_none_or(|sha| sha == s))
-    };
-    // Дамп другой длины — другой: хешировать его незачем.
-    if !asked(std::fs::metadata(path).ok()?.len(), None) {
+    if !module_files() {
         return None;
     }
     let mut options = File::options();
-    // `FILE_SHARE_READ`: пока файл открыт, никто в него не пишет.
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
-    let mut file = options.read(true).open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    asked(len, Some(&sha256(&mut file).ok()?)).then_some(file)
+    options.read(true).open(path).ok()
 }
 
-fn sha256(file: &mut File) -> std::io::Result<[u8; 32]> {
-    use std::io::Read as _;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        match file.read(&mut buf)? {
-            0 => return Ok(hasher.finalize().into()),
-            n => hasher.update(&buf[..n]),
-        }
-    }
-}
-
-/// Что rdex ищет на диске: ничего, пока пользователь не разрешил.
-pub(crate) fn search(allowed: bool) -> DiskImageOptions {
-    if allowed { DiskImageOptions::searching() } else { DiskImageOptions::new() }
+/// Что rdex ищет на диске.
+pub(crate) fn search(on: bool) -> DiskImageOptions {
+    if on { DiskImageOptions::searching() } else { DiskImageOptions::new() }
 }

@@ -51,7 +51,7 @@ struct Cli {
     headless: bool,
     /// Operator-approved, absolute local PE. This starts a dedicated stdio
     /// handler and leaves every other VectRE tool off this connection.
-    #[arg(long, value_name = "PE", requires_all = ["stdio", "headless", "allow_emulate_va"], conflicts_with_all = ["no_token", "module_files"])]
+    #[arg(long, value_name = "PE", requires_all = ["stdio", "headless", "allow_emulate_va"], conflicts_with_all = ["no_token", "no_module_files"])]
     allow_emulate_file: Option<std::path::PathBuf>,
     /// Exact operator-approved absolute VA (hex); no later target selection.
     #[arg(long, value_name = "HEX", requires = "allow_emulate_file", value_parser = parse_approved_va)]
@@ -86,12 +86,12 @@ struct Cli {
     /// пересчитывается при возврате). Под давлением памяти сужается до 16.
     #[arg(long, value_name = "FUNCTIONS", default_value_t = vect_db::INTERACTIVE_WORKING_SET)]
     working_set: std::num::NonZeroUsize,
-    /// Искать на этом компьютере файлы модулей дампа `DUMP`, чьих страниц в нём
-    /// нет (можно повторять): по путям, записанным в дампе, и в
-    /// `_NT_SYMBOL_PATH`. Решает тот, кто запускает сервер: у агента такого
-    /// выбора нет. У моста к GUI — меню вкладки дампа.
-    #[arg(long, value_name = "DUMP")]
-    module_files: Vec<std::path::PathBuf>,
+    /// Офлайн: не искать на этом компьютере файлы модулей дампов, чьих страниц
+    /// в дампе нет. По умолчанию ищутся — по пути, записанному в дампе (только
+    /// с буквой диска), и в локальных папках `_NT_SYMBOL_PATH`; принимается
+    /// только тот самый модуль (проверяет rdex). У моста к GUI — настройка GUI.
+    #[arg(long)]
+    no_module_files: bool,
 }
 
 /// Стек каждого потока рантайма — рабочих и блокирующих (`spawn_blocking`).
@@ -151,7 +151,7 @@ async fn serve() -> anyhow::Result<()> {
 
 async fn serve_with(cli: Cli) -> anyhow::Result<()> {
     match (cli.allow_emulate_file.as_ref(), cli.allow_emulate_va) {
-        (Some(file), Some(entry)) if cli.stdio && cli.headless && cli.module_files.is_empty() => {
+        (Some(file), Some(entry)) if cli.stdio && cli.headless => {
             // No discovery, bridge, ordinary router or module provider in this branch.
             return vect_mcp::serve_approved_stdio(file.clone(), entry).await;
         }
@@ -161,9 +161,8 @@ async fn serve_with(cli: Cli) -> anyhow::Result<()> {
     if let Some(done) = keys_and_check(&cli).await {
         return done;
     }
-    for dump in &cli.module_files {
-        vect_image::allow_module_files(dump)
-            .with_context(|| format!("--module-files {}", dump.display()))?;
+    if cli.no_module_files {
+        vect_image::set_module_files(false);
     }
     // Один токен на остановку: транспорт SDK (дочерний, в `router`),
     // переписи обычных инструментов (смотрят между функциями) и задачи

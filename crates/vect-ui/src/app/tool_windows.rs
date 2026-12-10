@@ -117,6 +117,7 @@ impl App {
             self.sync_name_display();
             self.sync_memory_ceiling();
             self.sync_cache_config();
+            self.sync_module_files();
         }
     }
 

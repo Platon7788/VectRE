@@ -481,6 +481,7 @@ impl App {
         }
         let app = Self::with_settings(settings, true, wake);
         app.sync_cache_config();
+        app.sync_module_files();
         app
     }
 
@@ -490,6 +491,7 @@ impl App {
     pub(crate) fn headless(settings: Settings, wake: impl Fn() + Send + 'static) -> Self {
         let app = Self::with_settings(settings, false, wake);
         app.sync_cache_config();
+        app.sync_module_files();
         app
     }
 

@@ -19,7 +19,7 @@ use super::drop::sample_dialog;
 use crate::confirm::{AskedSample, ConfirmChoice, ConfirmKind};
 use crate::i18n::Key;
 use crate::project_hub::same_path;
-use crate::view::{ImageTab, is_scratch, record_of};
+use crate::view::{ImageTab, record_of};
 use crate::worker::Job;
 
 pub(super) const DLG_LOCATE: &str = "app.locate_sample";
@@ -183,28 +183,6 @@ impl App {
                 let text = self.locale().t(Key::RecordedPathNotSaved).replace("{err}", &err);
                 self.toasts.push_warn(text);
             }
-        }
-    }
-
-    /// Меню вкладки дампа: искать файлы его модулей на этом компьютере —
-    /// дамп открывается заново. Выбор — о содержимом вкладки: хеш, записанный в
-    /// проекте, годится, только если файл с ним сошёлся.
-    pub(super) fn reopen_with_module_files(&mut self, image_id: u64) {
-        let Some(tab) = self.view.images().iter().find(|i| i.image_id == image_id).cloned() else {
-            return;
-        };
-        let checked = is_scratch(image_id) || self.verified_files.contains_key(&image_id);
-        let len = std::fs::metadata(&tab.path).map(|m| m.len());
-        let (true, Ok(len)) = (checked, len) else {
-            self.toasts.push_warn(self.locale().t(Key::ModuleFilesOtherDump).to_owned());
-            return;
-        };
-        vect_image::allow_module_files_of(len, tab.sha256);
-        self.close_sample_tab(image_id);
-        if is_scratch(image_id) {
-            self.queue_open(tab.path);
-        } else {
-            self.open_project_sample_named(image_id, Some(NamedFile::opened(tab.path)));
         }
     }
 }

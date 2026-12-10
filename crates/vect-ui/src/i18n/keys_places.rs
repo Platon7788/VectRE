@@ -148,11 +148,6 @@ macro_rules! place_keys {
     ),
     RegionOpenFolder => ("Открыть папку дампа", "Open the dump folder"),
     TabMenuRegionAnswer => ("База и разрядность…", "Base and bitness…"),
-    TabMenuModuleFiles => ("Искать файлы модулей и открыть заново", "Look for module files and reopen"),
-    TabMenuModuleFilesTip => (
-        "Код модулей, которых нет в дампе, читается из их файлов на этом компьютере. Где они, записано в дампе, поэтому без вашего выбора VectRE их не ищет.",
-        "Code of modules the dump does not hold is read from their files on this computer. The dump says where they are, so VectRE does not look for them unless you choose to.",
-    ),
     /// Записанный путь образца не открывается без вопроса (`app/recorded.rs`).
     RecordedPathTitle => ("Открыть образец по записанному пути?", "Open the sample at its recorded path?"),
     RecordedPathBody => (
@@ -174,10 +169,6 @@ macro_rules! place_keys {
     RecordedPathStale => (
         "Проект, о котором был вопрос, уже закрыт.",
         "The project the question was about is closed.",
-    ),
-    ModuleFilesOtherDump => (
-        "Файл дампа изменился или ещё проверяется. Откройте его заново и выберите снова.",
-        "The dump's file changed or is still being checked. Open it again and choose again.",
     ),
     RecordedPathLocate => ("Указать файл…", "Locate the file…"),
     RecordedPathOpen => ("Открыть этот путь", "Open this path"),

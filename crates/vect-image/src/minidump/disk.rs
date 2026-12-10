@@ -225,8 +225,7 @@ pub(crate) fn headerless_lines(meta: &DumpMeta) -> Vec<String> {
     if n > 0 && !meta.module_files {
         out.push(format!(
             "{n} module(s) have no page of their headers in the dump — not read: {list}. Their \
-             files were not looked for: the dump says where they are, and that search is the \
-             user's choice"
+             files were not looked for: module files from disk are turned off (offline)"
         ));
     } else if n > 0 {
         out.push(format!(

@@ -99,39 +99,27 @@ fn dump_of_a_module_on_disk() -> (minidump::ModuleFile, minidump::DumpFile) {
     (module, dump)
 }
 
-/// Файлы модулей дампа ищутся только по выбору пользователя: аргумент агента
-/// ничего не разрешает, и ответы не говорят, как разрешить.
+/// Файлы модулей дампа ищутся по умолчанию — и для дампа, открытого
+/// агентом (решение владельца 2026-12-10; ограждения — у rdex: путь с
+/// буквой диска, только тот самый модуль).
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agent_cannot_have_the_files_of_a_dumps_modules_looked_for() {
+async fn module_files_are_looked_for_by_default() {
     let (_module, dump) = dump_of_a_module_on_disk();
     let live = start().await;
-    let headers = async || {
-        let asked =
-            serde_json::json!({ "path": dump.0.display().to_string(), "module_files": true });
-        let opened = call(&live, "open", asked).await;
-        let image = opened.structured_content.unwrap()["image"].as_str().unwrap().to_owned();
-        let about = serde_json::json!({ "image": image });
-        let modules = text(&call(&live, "modules", about.clone()).await);
-        let lines = text(&call(&live, "diagnostics", about.clone()).await).replace('-', "_");
-        assert!(!lines.contains("module_files"), "{lines}");
-        call(&live, "close", about).await;
-        !modules.contains("(no headers)")
-    };
-    assert!(!headers().await, "the agent's argument allows nothing");
-    // Как `--module-files` при запуске сервера.
-    vect_image::allow_module_files(&dump.0).unwrap();
-    assert!(headers().await, "the user's choice does");
+    let opened =
+        call(&live, "open", serde_json::json!({ "path": dump.0.display().to_string() })).await;
+    let image = opened.structured_content.unwrap()["image"].as_str().unwrap().to_owned();
+    let modules = text(&call(&live, "modules", serde_json::json!({ "image": image })).await);
+    assert!(!modules.contains("(no headers)"), "{modules}");
 }
 
-/// `--module-files` разрешает названный дамп и только его.
+/// `--no-module-files` (офлайн): файлы модулей не ищутся.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_startup_option_allows_the_dump_it_names() {
+async fn offline_does_not_look_for_module_files() {
     let (_module, dump) = dump_of_a_module_on_disk();
-    let other = minidump::DumpFile::write(&minidump::minidump_with_ranges(&[], 0, 0, "a.exe"));
-    for (allowed, headerless) in [(&dump, false), (&other, true)] {
+    {
         let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_vectre-mcp")).configure(|cmd| {
-            cmd.args(["--stdio", "--headless", "--module-files"])
-                .arg(&allowed.0)
+            cmd.args(["--stdio", "--headless", "--no-module-files"])
                 .env(vect_mcp::credentials::APP_DIR_ENV, vect_perf::app_dir::for_tests())
                 .kill_on_drop(true);
         });
@@ -143,7 +131,7 @@ async fn the_startup_option_allows_the_dump_it_names() {
         let opened = ask("open", serde_json::json!({ "path": dump.0.display().to_string() })).await;
         let image = opened.structured_content.unwrap()["image"].clone();
         let modules = text(&ask("modules", serde_json::json!({ "image": image })).await);
-        assert_eq!(modules.contains("(no headers)"), headerless, "{modules}");
+        assert!(modules.contains("(no headers)"), "{modules}");
         client.cancel().await.unwrap();
     }
 }

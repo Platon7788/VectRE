@@ -56,8 +56,8 @@ pub struct Threads {
     pub threads: Vec<Thread>,
     /// Почему у нити без стека его нет: rdex раскручивает только x64.
     pub no_stack: &'static str,
-    /// Раскрутка упёрлась в нечитаемую `.pdata` модуля, а файлы модулей с
-    /// диска не разрешены: с ними стек может пойти дальше.
+    /// Раскрутка упёрлась в нечитаемую `.pdata` модуля, а поиск файлов
+    /// модулей выключен (офлайн): с ними стек может пойти дальше.
     pub module_files_would_help: bool,
 }
 
@@ -119,7 +119,7 @@ pub fn threads_text(t: &Threads) -> String {
     let _ = writeln!(s, "{} threads", t.threads.len());
     if t.module_files_would_help {
         s.push_str(
-            "note: walks that end at table_unreadable may go further with module files from disk (off; CLI and vectre-mcp: --module-files; GUI: the tab menu «Look for module files and reopen»)\n",
+            "note: walks that end at table_unreadable may go further with module files from disk (turned off: drop --no-module-files, or turn off the GUI's offline setting)\n",
         );
     }
     for th in &t.threads {

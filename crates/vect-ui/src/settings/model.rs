@@ -73,6 +73,9 @@ pub struct ApplicationSettings {
     /// CAS-1: предел кэша в ГиБ (`analysis_cache_gib`); `0` — min(10 ГБ,
     /// 5 % тома).
     pub analysis_cache_gib: u32,
+    /// Файлы модулей дампа с диска (`module_files`): по умолчанию ищутся;
+    /// `false` — офлайн (`vect_image::set_module_files`).
+    pub module_files: bool,
 }
 
 impl Default for ApplicationSettings {
@@ -91,6 +94,7 @@ impl Default for ApplicationSettings {
             memory_ceiling_gib: 0,
             analysis_cache: true,
             analysis_cache_gib: 0,
+            module_files: true,
         }
     }
 }
@@ -447,6 +451,7 @@ impl Settings {
             .get_int("application", "memory_ceiling_gib")
             .map_or(0, |n| n.clamp(0, i64::from(MEMORY_CEILING_MAX_GIB)) as u32);
         let analysis_cache = doc.get_bool("application", "analysis_cache").unwrap_or(true);
+        let module_files = doc.get_bool("application", "module_files").unwrap_or(true);
         let analysis_cache_gib = doc
             .get_int("application", "analysis_cache_gib")
             .map_or(0, |n| n.clamp(0, i64::from(ANALYSIS_CACHE_MAX_GIB)) as u32);
@@ -482,6 +487,7 @@ impl Settings {
                 memory_ceiling_gib,
                 analysis_cache,
                 analysis_cache_gib,
+                module_files,
             },
             layout,
             mcp: McpSettings {
@@ -555,6 +561,9 @@ impl Settings {
         }
         if !self.application.analysis_cache {
             doc.set("application", "analysis_cache", Value::Bool(false));
+        }
+        if !self.application.module_files {
+            doc.set("application", "module_files", Value::Bool(false));
         }
         if self.application.analysis_cache_gib != 0 {
             let gib = i64::from(self.application.analysis_cache_gib);

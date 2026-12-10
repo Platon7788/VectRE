@@ -5,7 +5,6 @@
 use super::*;
 use crate::app::recorded::DLG_LOCATE;
 use crate::confirm::{AskedSample, ConfirmChoice, ConfirmKind};
-use crate::minidump_fixture as minidump;
 
 /// Такой путь правило не пропускает, а сеть для него не нужна.
 fn odd(name: &str) -> PathBuf {
@@ -231,41 +230,6 @@ fn scratch_tab(name: &str) -> crate::view::ImageTab {
     let sha = [0x31; 32];
     let id = crate::view::scratch_image_id(&sha);
     crate::view::ImageTab::from_path_with_hash(id, Path::new(name), ImageKind::Pe, sha)
-}
-
-/// Файлы модулей дампа ищутся по выбору в меню его вкладки — дамп открывается
-/// заново. Выбор — о проверенном содержимом, а не о хеше, который записал
-/// автор проекта.
-#[test]
-fn looking_for_module_files_is_a_choice_for_the_dump_that_was_checked() {
-    let dump = minidump::minidump_with_modules(
-        &[(0x1000, &[0xC3; 0x10])],
-        &[(0x1000, 0x1000, r"C:\none\m.dll")],
-    );
-    let dump = minidump::DumpFile::write(&dump);
-    let allowed = || {
-        let image = vect_image::Image::open_path(&dump.0).unwrap();
-        image.dump_meta().unwrap().module_files
-    };
-    let sha256 = vect_project::hash_file(&dump.0).unwrap();
-    let mut app = app_with_sample("module-files", dump.0.clone());
-    let record = crate::view::ImageTab {
-        path: dump.0.clone(),
-        sha256,
-        kind: ImageKind::Minidump,
-        ..project_tab(7, "d.dmp")
-    };
-    let result = Ok(vec![record]);
-    app.handle_msg(Msg::ProjectImages { path: project_file("module-files"), result });
-    app.open_project_sample(7);
-    app.reopen_with_module_files(7);
-    assert!(!allowed(), "the file is not checked against the recorded hash yet");
-
-    let verified = vect_project::FileMeta::of(&dump.0).ok();
-    app.handle_msg(Msg::ChecksumVerified { image_id: 7, warning: None, verified });
-    app.reopen_with_module_files(7);
-    assert!(allowed());
-    assert_eq!(app.view.current_tab(), Some(7), "the dump is open again");
 }
 
 /// PDB рядом с образом положил автор папки: ссылка за пределы правила не

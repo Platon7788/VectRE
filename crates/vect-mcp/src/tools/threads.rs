@@ -24,7 +24,7 @@ pub struct ThreadsOut {
     /// Почему у нити с `stop: null` нет стека.
     pub no_stack: &'static str,
     /// Раскрутка упёрлась в `table_unreadable`, а файлы модулей с диска не
-    /// разрешены (`--module-files`): с ними стек может пойти дальше.
+    /// ищутся (офлайн, `--no-module-files`): с ними стек может пойти дальше.
     pub module_files_would_help: bool,
 }
 

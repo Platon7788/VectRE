@@ -48,3 +48,20 @@ pub(super) fn show_cache_setting(ui: &mut Ui, tokens: &Tokens, settings: &mut Se
     }
     (settings.application.analysis_cache, settings.application.analysis_cache_gib) != before
 }
+
+/// Блок «Дампы»: файлы модулей с диска (по умолчанию ищутся; выключено —
+/// офлайн). Применяется к дампам, открытым после смены
+/// (`App::sync_module_files`); `true` — сменилось.
+pub(super) fn show_module_files_setting(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    settings: &mut Settings,
+) -> bool {
+    let loc = settings.application.language;
+    heading(ui, tokens, loc.t(Key::SettingsDumps), false);
+    let changed = ui
+        .checkbox(&mut settings.application.module_files, loc.t(Key::SettingsModuleFilesOn))
+        .changed();
+    hint(ui, tokens, loc.t(Key::SettingsModuleFilesHint));
+    changed
+}

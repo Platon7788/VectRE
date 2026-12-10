@@ -71,28 +71,17 @@ struct Cli {
     /// (обнаружение функций от начала региона).
     #[arg(long, global = true)]
     data: bool,
-    /// Искать на этом компьютере файлы модулей дампа, чьих страниц в нём нет
-    /// (`MiniDumpNormal`): по путям, записанным в дампе, и в
-    /// `_NT_SYMBOL_PATH`. Без флага открытие дампа не ищет ничего.
+    /// Офлайн: не искать на этом компьютере файлы модулей дампа, чьих
+    /// страниц в нём нет (`MiniDumpNormal`). По умолчанию ищутся — по пути,
+    /// записанному в дампе (только с буквой диска), и в локальных папках
+    /// `_NT_SYMBOL_PATH`; принимается только тот самый модуль (проверяет rdex).
     #[arg(long, global = true)]
-    module_files: bool,
+    no_module_files: bool,
     #[command(subcommand)]
     command: Command,
 }
 
 impl Cli {
-    /// `--module-files` — выбор для дампа этой команды.
-    fn allow_module_files(&self) -> Result<()> {
-        if self.module_files {
-            let Some(path) = self.command.region_path() else {
-                bail!("--module-files is about a dump; this command opens none");
-            };
-            vect_image::allow_module_files(std::path::Path::new(path))
-                .with_context(|| format!("--module-files {path}"))?;
-        }
-        Ok(())
-    }
-
     /// RGN-3: ответ «база и разрядность» из флагов — для файла команды
     /// (`vect_image::remember_region`). Флаги порознь — ошибка с тем, чего
     /// не хватает.
@@ -411,7 +400,9 @@ fn main() -> Result<()> {
     vect_perf::set_build_from_env!();
     let cli = Cli::parse();
     cli.remember_region()?;
-    cli.allow_module_files()?;
+    if cli.no_module_files {
+        vect_image::set_module_files(false);
+    }
     let command = match cli.command {
         Command::Emulate(options) => {
             if cli.prof.is_some() || cli.perf {
@@ -486,7 +477,9 @@ fn run(command: Command) -> Result<()> {
         Command::Frame { path, addr } => function_cmd::frame(&path, addr),
         Command::High { path, addr } => function_cmd::high(&path, addr),
         Command::Structure { path, addr } => function_cmd::structure(&path, addr),
-        Command::Decompile { path, addr, project } => function_cmd::decompile(&path, addr, project.as_deref()),
+        Command::Decompile { path, addr, project } => {
+            function_cmd::decompile(&path, addr, project.as_deref())
+        }
         Command::Deobf { path, addr } => function_cmd::deobf(&path, addr),
         Command::Types { path, addr } => function_cmd::types(&path, addr),
         Command::Census { path, top, intrinsics } => image_cmd::census(&path, top, intrinsics),

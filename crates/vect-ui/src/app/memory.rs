@@ -49,6 +49,12 @@ impl App {
         crate::worker::cache::configure(crate::worker::cache::Config { root, cap });
     }
 
+    /// Настройка «файлы модулей дампа с диска» — открытию дампов (со
+    /// следующего открытия).
+    pub(crate) fn sync_module_files(&self) {
+        vect_image::set_module_files(self.settings.application.module_files);
+    }
+
     /// Настройка потолка сменилась — сторож (и Job Object) берут новый.
     pub(super) fn sync_memory_ceiling(&self) {
         if let Some(gov) = vect_perf::governor::global() {
