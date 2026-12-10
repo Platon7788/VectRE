@@ -154,7 +154,7 @@ local scratch and never required to build, test or pass a gate.
   `../../VsProjects/xhook/ipc` — `XIPC_SOURCE_DIR` в `.cargo/config.toml`
   (CMake + MSVC, сборка в OUT_DIR под target). Не редактировать.
 
-### Using remu64 / rdex (synced at remu64 `002cf276`, FACTS 42)
+### Using remu64 / rdex (synced at remu64 `03e3f1d5`, FACTS 53)
 - **Only the versioned facade.** VectRE reads rdex through `rdex::facts` and
   pins `FACTS_VERSION` (`vect-image/src/lib.rs`); the test
   `vect-image/tests/rdex_facade_only.rs` refuses a path into the crate root. A symbol that is
@@ -181,6 +181,12 @@ local scratch and never required to build, test or pass a gate.
   `ProbeEnding`) and every `BudgetResource` has its own reason. The guest gets
   no host path, file provider or world. The other runs (oracle3,
   summary_oracle, `ret_dyn`, `sample_probe`) keep their own instruction limits.
+- **Run report** (FACTS 53): `vect_image::emulate::report::build` reduces
+  `Emulated::stats`, `HandlerEnd` and `last_measured()` into one `Report`
+  (exact figures, measured timing, build stamp) that MCP `diagnostics`, the
+  GUI and the CLI print row for row ([docs/emulate.md](docs/emulate.md)
+  «Run report»). Every `ProbeEnding` keeps its own `Stop`; a new one shows as
+  `unrecognised_ending`, never folded into another.
 - **Neighbour exports** (FACTS 41): `mapped_data_directory`,
   `MAX_EXPORT_ENTRIES`, `MAX_EXPORT_NAME_LENGTH` from `rdex::facts`
   (`vect-image/src/snapshot/neighbour_names.rs`); a name that is not UTF-8
@@ -216,6 +222,24 @@ local scratch and never required to build, test or pass a gate.
   `sample_probe.rs`, `SizeOfImage` in `appendix.rs`, `exception_directory_at`,
   `NORETURN_IMPORTS`, `virtual_slot`.
 
+
+## Docs travel with the push
+
+Every push, to the private Gitea or a public release, carries documentation
+that matches the code it pushes. Docs may trail the code by no more than the
+push in flight.
+- The code and its docs go in the same push. A new or changed CLI command or
+  flag, MCP tool or field, GUI panel, check step or gate, file format, FACTS
+  pin or remu64 behaviour we rely on updates its page (`docs/mcp.md`,
+  `docs/emulate.md`, `docs/files.md`, `docs/ida.md`, …) and the matching
+  section of this file.
+- Version marks in docs, such as a remu64 sha, `FACTS_VERSION`, counts or the
+  list of check steps, are refreshed when they move.
+- Before each push, read the diff against the remote branch
+  (`git diff <remote>/<branch>...HEAD --stat`) and name the doc that covers
+  each changed area. A stale passage found on the way is fixed in this push,
+  not noted for later.
+- The push report names the docs it updated, or says why none needed it.
 
 ## Build storage and private working data
 
