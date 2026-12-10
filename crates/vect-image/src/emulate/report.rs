@@ -10,14 +10,14 @@
 mod build;
 mod rows;
 mod stop;
-mod text;
 
 pub use build::build;
 pub use rows::{Quality, Row, Section, Value};
 pub use stop::{Stop, budget_reason};
-pub use text::GuestText;
 
 use std::time::Duration;
+
+use crate::GuestText;
 
 /// Longest lists kept; the rest is counted in a `*_cut` figure.
 pub const MAX_IMPORTS: usize = 32;

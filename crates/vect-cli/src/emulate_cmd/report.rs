@@ -71,7 +71,7 @@ mod tests {
     #[test]
     fn every_report_row_is_printed() {
         let stop = Stop::UnmodelledImport {
-            name: vect_image::emulate::report::GuestText::new("Evil[2J"),
+            name: vect_image::GuestText::new("Evil[2J"),
             libraries: Vec::new(),
             call_site: 0x401000,
             by_dispatcher: false,

@@ -190,6 +190,8 @@ mod directories;
 #[cfg(feature = "emulate")]
 pub mod emulate;
 mod exports;
+mod guest_text;
+pub mod triage;
 mod guard;
 pub mod heap_words;
 mod heaps;
@@ -211,6 +213,7 @@ pub use data_map::DataMapDoor;
 pub use debug_dir::{PdbKeyError, pdb_basename};
 pub use directories::{ExportedSymbol, FunctionBounds, NOT_THIS_MACHINE};
 pub use guard::GuardSlots;
+pub use guest_text::GuestText;
 pub use heaps::{HeapWalk, heap_diagnostics, width_bits};
 pub use imports::Import;
 pub use minidump::{

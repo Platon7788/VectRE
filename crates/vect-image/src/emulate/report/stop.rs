@@ -7,7 +7,7 @@ use rdex::facts::{
 };
 use remu64::AccessKind;
 
-use super::text::GuestText;
+use crate::GuestText;
 
 /// Where and why a run stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]

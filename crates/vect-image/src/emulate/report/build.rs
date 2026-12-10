@@ -9,7 +9,7 @@ use super::{
     MAX_HANDLERS, MAX_HOT, MAX_IMPORTS, Registers, Report, Spent, Stamp, Steps, Stop, Timing, Used,
     Writes,
 };
-use crate::emulate::report::GuestText;
+use crate::GuestText;
 
 /// Build the report of one run. `is_code` says whether a virtual address is
 /// inside one of the image's executable sections.
