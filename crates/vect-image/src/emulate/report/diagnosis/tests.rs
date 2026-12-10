@@ -20,7 +20,7 @@ fn unmapped(address: u64, kind: &'static str) -> Stop {
 #[test]
 fn a_method_read_through_an_unset_ecx_is_named_with_thiscall() {
     // Engine.dll 0x20001006: mov edx,[ecx+0Ch], ECX = 0x5EED0100.
-    let d = diagnose(&unmapped(0x5EED_010C, "read"), &x86_regs(), x86(Convention::Cdecl, 0))
+    let d = plain(&unmapped(0x5EED_010C, "read"), &x86_regs(), x86(Convention::Cdecl, 0))
         .expect("diagnosis");
     assert_eq!(
         d.cause,
@@ -39,7 +39,7 @@ fn a_method_read_through_an_unset_ecx_is_named_with_thiscall() {
 
 #[test]
 fn under_thiscall_an_unset_ecx_is_the_missing_object() {
-    let d = diagnose(&unmapped(0x5EED_0108, "write"), &x86_regs(), x86(Convention::Thiscall, 0))
+    let d = plain(&unmapped(0x5EED_0108, "write"), &x86_regs(), x86(Convention::Thiscall, 0))
         .expect("diagnosis");
     let Cause::Unset { argument, .. } = d.cause else { panic!("{d:?}") };
     assert_eq!(argument, Some(1));
@@ -49,7 +49,7 @@ fn under_thiscall_an_unset_ecx_is_the_missing_object() {
 #[test]
 fn a_negative_offset_stays_with_its_register() {
     // [ecx-4]: 0x5EED00FC — не EAX+0xFC.
-    let d = diagnose(&unmapped(0x5EED_00FC, "read"), &x86_regs(), x86(Convention::Fastcall, 0))
+    let d = plain(&unmapped(0x5EED_00FC, "read"), &x86_regs(), x86(Convention::Fastcall, 0))
         .expect("diagnosis");
     let Cause::Unset { slot, offset, via, argument, .. } = d.cause else { panic!("{d:?}") };
     assert_eq!((slot, offset, via, argument), (Slot::Register(1), -4, Some(1), Some(1)));
@@ -61,8 +61,8 @@ fn a_stack_word_past_the_arguments_is_the_next_argument() {
     // не метки, слот выводится из адреса.
     let mut regs = x86_regs();
     regs.gpr = vec![0; 8];
-    let d = diagnose(&unmapped(0x5EED_1100, "read"), &regs, x86(Convention::Cdecl, 0))
-        .expect("diagnosis");
+    let d =
+        plain(&unmapped(0x5EED_1100, "read"), &regs, x86(Convention::Cdecl, 0)).expect("diagnosis");
     let Cause::Unset { slot, offset, via, argument, certain, .. } = d.cause else {
         panic!("{d:?}")
     };
@@ -79,7 +79,7 @@ fn a_register_derived_from_a_marker_is_followed() {
     let mut regs = x86_regs();
     regs.gpr[6] = 0x5EED_010C;
     regs.gpr[1] = 0;
-    let d = diagnose(&unmapped(0x5EED_0110, "read"), &regs, x86(Convention::Stdcall, 1))
+    let d = plain(&unmapped(0x5EED_0110, "read"), &regs, x86(Convention::Stdcall, 1))
         .expect("diagnosis");
     let Cause::Unset { slot, offset, via, certain, .. } = d.cause else { panic!("{d:?}") };
     assert_eq!((slot, offset, via, certain), (Slot::Register(1), 0x10, Some(6), false));
@@ -94,10 +94,10 @@ fn a_win64_register_argument_and_an_odd_register_are_told_apart() {
     let shape =
         CallShape { bits: 64, abi: Convention::Win64, args: 1, image: (0x1_4000_0000, 0x1000) };
     let at = plain_sentinel(2) + 8;
-    let d = diagnose(&unmapped(at, "read"), &regs, shape).expect("diagnosis");
+    let d = plain(&unmapped(at, "read"), &regs, shape).expect("diagnosis");
     assert_eq!(d.hints, vec![Hint::PassPointer { n: 2 }]);
     let at = plain_sentinel(3);
-    let d = diagnose(&unmapped(at, "read"), &regs, shape).expect("diagnosis");
+    let d = plain(&unmapped(at, "read"), &regs, shape).expect("diagnosis");
     assert_eq!(d.hints, vec![Hint::RegisterInput { register: 3 }]);
 }
 
@@ -105,9 +105,9 @@ fn a_win64_register_argument_and_an_odd_register_are_told_apart() {
 fn null_and_foreign_addresses_are_named() {
     let regs = x86_regs();
     let shape = x86(Convention::Cdecl, 0);
-    let d = diagnose(&unmapped(0x10, "read"), &regs, shape).expect("diagnosis");
+    let d = plain(&unmapped(0x10, "read"), &regs, shape).expect("diagnosis");
     assert_eq!(d.cause, Cause::NullPointer { address: 0x10, access: "read" });
-    let d = diagnose(&unmapped(0x1501_1840, "fetch"), &regs, shape).expect("diagnosis");
+    let d = plain(&unmapped(0x1501_1840, "fetch"), &regs, shape).expect("diagnosis");
     assert_eq!(d.cause, Cause::OutsideImage { address: 0x1501_1840, access: "fetch" });
     assert_eq!(d.hints, vec![Hint::ProcessContext]);
 }
@@ -116,21 +116,52 @@ fn null_and_foreign_addresses_are_named() {
 fn limits_suggest_a_tenfold_raise_up_to_the_ceiling() {
     let regs = x86_regs();
     let shape = x86(Convention::Cdecl, 0);
-    let d = diagnose(&Stop::InstructionLimit { steps: 1000 }, &regs, shape).expect("diagnosis");
+    let d = plain(&Stop::InstructionLimit { steps: 1000 }, &regs, shape).expect("diagnosis");
     assert_eq!(d.hints, vec![Hint::RaiseSteps { to: 10_000 }]);
     let ceiling = LimitResource::Instructions.ceiling();
-    let d = diagnose(&Stop::InstructionLimit { steps: ceiling }, &regs, shape).expect("diagnosis");
+    let d = plain(&Stop::InstructionLimit { steps: ceiling }, &regs, shape).expect("diagnosis");
     assert!(d.hints.is_empty());
 }
 
 #[test]
 fn an_exception_is_named() {
     let stop = Stop::GuestException { code: 0xC000_0094, at: 0x2000_1000, depth: 0 };
-    let d = diagnose(&stop, &x86_regs(), x86(Convention::Cdecl, 0)).expect("diagnosis");
+    let d = plain(&stop, &x86_regs(), x86(Convention::Cdecl, 0)).expect("diagnosis");
     assert_eq!(d.cause, Cause::Exception { code: 0xC000_0094, name: Some("INT_DIVIDE_BY_ZERO") });
 }
 
 #[test]
 fn a_return_has_no_diagnosis() {
-    assert_eq!(diagnose(&Stop::Returned, &x86_regs(), x86(Convention::Cdecl, 0)), None);
+    assert_eq!(plain(&Stop::Returned, &x86_regs(), x86(Convention::Cdecl, 0)), None);
+}
+
+fn plain(stop: &Stop, registers: &Registers, shape: CallShape) -> Option<Diagnosis> {
+    diagnose(stop, registers, shape, None)
+}
+
+#[test]
+fn a_call_into_another_module_hidden_by_handlers_is_named() {
+    // Engine.dll 0x20046f40 calls Core.dll 0x150fafcc; the access violation
+    // runs the function's own SEH handler until the engine stops.
+    let stop = Stop::EngineStopped { at: 0x0747_0AD1, reason: "hook" };
+    let d = diagnose(
+        &stop,
+        &x86_regs(),
+        x86(Convention::Thiscall, 0),
+        Some((0xC000_0005, 0x150F_AFD0)),
+    )
+    .expect("diagnosed");
+    assert_eq!(d.cause, Cause::OutsideImage { address: 0x150F_AFD0, access: "fetch" });
+    assert_eq!(d.hints, vec![Hint::ProcessContext]);
+    // A fault inside the image says nothing more than the stop.
+    assert!(
+        diagnose(
+            &stop,
+            &x86_regs(),
+            x86(Convention::Thiscall, 0),
+            Some((0xC000_0005, 0x2000_1000))
+        )
+        .is_none()
+    );
+    assert!(plain(&stop, &x86_regs(), x86(Convention::Thiscall, 0)).is_none());
 }

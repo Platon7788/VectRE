@@ -117,7 +117,10 @@ grouped by section:
   unset ECX under cdecl or stdcall suggests `abi=thiscall`: a C++ method
   without its object. An address outside the image that is no marker is
   code or data of another module of the process; a run of one PE does not
-  have it (`process_context`).
+  have it (`process_context`). The same holds when the stop itself says
+  nothing (an engine stop after SEH handlers looped) but the first access
+  violation was outside the image: the function called into another
+  module, and its own handler only hid that (`outside_image`, `fetch`).
 - **steps**: instructions in total, the guest's own, and API steps.
 - **limits**: used of each limit of the call: instructions, data
   accesses, bytes written, the commit peak, the written-range list, and
