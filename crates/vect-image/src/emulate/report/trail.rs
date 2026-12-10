@@ -48,7 +48,7 @@ pub struct WrittenRange {
     pub freed: bool,
     pub rewritten: bool,
     /// Самая длинная строка в байтах (`ascii:` или `utf16:`), от
-    /// [`MIN_STRING`] символов.
+    /// четырёх символов.
     pub text: Option<GuestText>,
 }
 
