@@ -14,27 +14,30 @@ pub enum PdbStatus {
 /// Validate supplied bytes against the image's RSDS GUID and linker age.
 pub fn validate_pdb(image: &vect_image::Image, bytes: Option<&[u8]>) -> PdbStatus {
     let Some(bytes) = bytes else { return PdbStatus::Absent };
-    let result = (|| {
-        let identity =
-            vect_symbols::pdb_identity(bytes).map_err(|e| format!("invalid PDB: {e}"))?;
-        let rsds = image
-            .pdb_key()
-            .map_err(|e| format!("PDB linkage: {e}"))?
-            .ok_or("PDB linkage unavailable: image has no supported RSDS identity")?;
-        // One rule, rdex's: GUID exact, information age not older than the
-        // image's, DBI linker age exact when recorded.
-        if !rsds.matches_pdb_identity(identity.guid, identity.info_age, identity.linker_age) {
-            return Err(format!(
-                "PDB GUID/age mismatch: image {:02x?}/{}; PDB {:02x?}/{} (DBI {:?})",
-                rsds.guid, rsds.age, identity.guid, identity.info_age, identity.linker_age
-            ));
-        }
-        Ok(())
-    })();
+    let result = image
+        .pdb_key()
+        .map_err(|e| format!("PDB linkage: {e}"))
+        .and_then(|k| {
+            k.ok_or_else(|| "PDB linkage unavailable: image has no supported RSDS identity".into())
+        })
+        .and_then(|rsds| pdb_matches(&rsds, bytes));
     match result {
         Ok(()) => PdbStatus::Accepted,
         Err(message) => PdbStatus::Rejected(message),
     }
+}
+
+/// One rule, rdex's: GUID exact, information age not older than the key's,
+/// DBI linker age exact when recorded.
+pub(crate) fn pdb_matches(rsds: &rdex::facts::PdbInfo, bytes: &[u8]) -> Result<(), String> {
+    let identity = vect_symbols::pdb_identity(bytes).map_err(|e| format!("invalid PDB: {e}"))?;
+    if !rsds.matches_pdb_identity(identity.guid, identity.info_age, identity.linker_age) {
+        return Err(format!(
+            "PDB GUID/age mismatch: image {:02x?}/{}; PDB {:02x?}/{} (DBI {:?})",
+            rsds.guid, rsds.age, identity.guid, identity.info_age, identity.linker_age
+        ));
+    }
+    Ok(())
 }
 
 /// Shared high-durability identity check, recomputed if supplied bytes change.
@@ -156,7 +159,7 @@ pub(crate) fn locate_pdb(
         && vect_symsrv::is_windows_module(path)
     {
         let mut notes = notes;
-        match download_pdb(image, key) {
+        match download_pdb(key) {
             Ok(Some((bytes, line))) => return (Some(bytes), vec![line]),
             Ok(None) => {}
             Err(line) => notes.push(line),
@@ -169,8 +172,7 @@ pub(crate) fn locate_pdb(
 /// SYM-1: PDB модуля Windows с сервера символов: скачать, сверить с образом
 /// тем же правилом, что любой PDB, и положить в хранилище VectRE. `Ok(None)`
 /// — скачивание выключено (по умолчанию в библиотеке; бинари включают).
-fn download_pdb(
-    image: &vect_image::Image,
+pub(crate) fn download_pdb(
     key: &rdex::facts::PdbInfo,
 ) -> Result<Option<(Vec<u8>, String)>, String> {
     let Some(server) = vect_symsrv::server().map_err(|e| format!("PDB download: {e}"))? else {
@@ -181,7 +183,7 @@ fn download_pdb(
     let store_key = vect_symsrv::store_key(&key.guid, key.age);
     let bytes = vect_symsrv::download(&server, name, &store_key)
         .map_err(|e| format!("PDB download: {e}"))?;
-    if let PdbStatus::Rejected(why) = validate_pdb(image, Some(&bytes)) {
+    if let Err(why) = pdb_matches(key, &bytes) {
         return Err(format!("PDB download: {name} from {} is refused: {why}", server.host));
     }
     let stored = vect_perf::locations::symbols_dir()
@@ -200,6 +202,7 @@ pub fn open_path_with_sidecar(
     cancel: &vect_image::Cancel,
 ) -> Result<(crate::Database, ImageInput), crate::OpenError> {
     let mut image = vect_image::Image::open_path_with(path, cancel)?;
+    crate::module_pdb_query::attach_dump_symbols(&mut image);
     let (pdb, notes) = locate_pdb(path, &image);
     // Where the PDB was looked for: found once here, at open, not by a
     // query (a query must not depend on the file system).

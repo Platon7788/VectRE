@@ -155,6 +155,7 @@ mod objects_query;
 pub mod oracle;
 mod outside_query;
 mod pages;
+mod module_pdb_query;
 mod pdb_query;
 mod perf_facts;
 mod plausibility;
@@ -252,6 +253,7 @@ pub use names_query::{
 pub use outside_query::{Outside, neighbour_names, outside, outside_noreturn};
 pub use pages::{HALO, PAGE, Page, PageBytes, PageMap, PageSource, PatchError, patch};
 /// SYM-1: скачивание PDB модулей Windows (бинари включают при запуске).
+pub use module_pdb_query::attach_dump_symbols;
 pub use vect_symsrv::{set_symbol_download, symbol_download};
 pub use pdb_query::{
     PdbStatus, open_path_with_sidecar, pdb_function_symbols, pdb_status, sidecar_pdb_for_image,

@@ -11,8 +11,8 @@
 //! он сверяет их с образом (GUID, age) и только тогда кладёт в хранилище
 //! ([`put`]), раскладкой Microsoft — её же читает rdex `find_pdb`.
 //!
-//! Чего нет: сжатых `.pd_` (CAB через `expand.exe`) — сервер Microsoft
-//! отдаёт `.pdb` напрямую; `file.ptr`; повторных попыток.
+//! Нет `.pdb` (404) — берётся сжатый `.pd_` (CAB) и распаковывается
+//! системным `expand.exe` ([`cab`]). Чего нет: `file.ptr`, повторных попыток.
 //!
 //! Выключено, пока не включат ([`set_symbol_download`]): так библиотека в
 //! тестах не ходит в сеть, а `vectre`, `vectre-mcp` и GUI включают его при
@@ -22,6 +22,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod cab;
 mod winhttp;
 
 /// Сервер символов Microsoft.
@@ -140,8 +141,17 @@ pub fn download(server: &Server, name: &str, key: &str) -> Result<Vec<u8>, Strin
         return Err(format!("PDB key {key:?} is not a GUID and age"));
     }
     let path = format!("{}/{name}/{key}/{name}", server.base);
-    winhttp::get(server, &path, MAX_PDB)
-        .map_err(|e| format!("{name} from {}: {e}", server.host))
+    match winhttp::get(server, &path, MAX_PDB) {
+        Ok(bytes) => Ok(bytes),
+        // Нет `.pdb` — сервер может хранить его сжатым (`.pd_`, CAB).
+        Err(e) if e == "HTTP 404" => {
+            let packed = format!("{}_", &name[..name.len() - 1]);
+            let cab = winhttp::get(server, &format!("{}/{name}/{key}/{packed}", server.base), MAX_PDB)
+                .map_err(|e2| format!("{name} from {}: {e}; {packed}: {e2}", server.host))?;
+            cab::unpack(&cab, name).map_err(|e| format!("{packed} from {}: {e}", server.host))
+        }
+        Err(e) => Err(format!("{name} from {}: {e}", server.host)),
+    }
 }
 
 /// Положить проверенные байты в хранилище `store` раскладкой Microsoft

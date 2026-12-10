@@ -86,6 +86,12 @@ fn read_of(entries: Result<Vec<DebugEntry>, PeDebugError>) -> DebugRead {
     DebugRead { key, entries: notes }
 }
 
+/// Ключ PDB разобранного PE-файла (SYM-2: сверка модуля дампа с файлом
+/// системы); `None` — нет ключа или их несколько.
+pub(crate) fn key_of_pe(pe: &rdex::facts::PeImage) -> Option<PdbInfo> {
+    read_of(read_pe_debug_directory_typed(pe)).key.ok().flatten()
+}
+
 impl Image {
     fn debug_read(&self) -> DebugRead {
         match &self.inner {

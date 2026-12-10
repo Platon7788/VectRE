@@ -101,3 +101,51 @@ fn server_urls_parse() {
     assert!(Server::parse("ftp://x").is_err());
     assert!(Server::parse("http://:80").is_err());
 }
+
+/// A `.pdb` the server does not have (404) is fetched as `.pd_` and
+/// unpacked; the cabinet is made here by the system's `makecab.exe`.
+#[test]
+fn a_packed_pdb_is_fetched_and_unpacked_when_the_plain_one_is_missing() {
+    let dir = std::env::temp_dir().join(format!("vectre-symsrv-cab-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let body: Vec<u8> = (0..50_000u32).map(|i| (i % 7) as u8).collect();
+    std::fs::write(dir.join("app.pdb"), &body).unwrap();
+    let root = std::env::var_os("SystemRoot").unwrap();
+    let made = std::process::Command::new(Path::new(&root).join("System32").join("makecab.exe"))
+        .arg(dir.join("app.pdb"))
+        .arg(dir.join("app.pd_"))
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let cab = std::fs::read(dir.join("app.pd_")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let thread = std::thread::spawn(move || {
+        let mut asked = Vec::new();
+        for (status, payload) in [("404 Not Found", Vec::new()), ("200 OK", cab)] {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let mut stream = stream;
+            write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len())
+                .unwrap();
+            stream.write_all(&payload).unwrap();
+            asked.push(first.trim_end().to_owned());
+        }
+        asked
+    });
+    let server = Server::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+    assert_eq!(download(&server, "app.pdb", KEY).unwrap(), body);
+    let asked = thread.join().unwrap();
+    assert!(asked[0].contains(&format!("/app.pdb/{KEY}/app.pdb ")), "{asked:?}");
+    assert!(asked[1].contains(&format!("/app.pdb/{KEY}/app.pd_ ")), "{asked:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

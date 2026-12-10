@@ -154,6 +154,9 @@ pub struct DumpMeta {
     /// только x64): x86-дамп или WoW64-процесс. Кадр 0 — EIP с модулем.
     /// Пусто у 64-битного процесса.
     pub contexts32: Vec<threads::Context32>,
+    /// SYM-2: имена функций из PDB модулей дампа, по возрастанию адреса
+    /// (кладёт `Image::attach_module_symbols` после открытия).
+    pub module_symbols: Vec<crate::ModuleSymbol>,
     /// "Где упало" за один запрос: exception record, faulting thread,
     /// её call stack, модуль и функция faulting address. `None` для
     /// дампа без exception stream (running-process snapshot).
@@ -542,6 +545,7 @@ fn meta_from_loader(
         unloaded_modules,
         call_stacks,
         contexts32,
+        module_symbols: Vec::new(),
         crash_summary,
         hidden_modules,
         // Заполняет `open_path` из того же прохода, что строит секции.

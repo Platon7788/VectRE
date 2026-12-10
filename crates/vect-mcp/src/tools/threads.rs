@@ -82,6 +82,9 @@ pub struct FrameOut {
     pub function: Option<u64>,
     /// `context`, `unwound`, `leaf_return`, `scanned_return_address`.
     pub how: &'static str,
+    /// Имя из PDB модуля со смещением (`RtlUserThreadStart+0x21`); `null`
+    /// — PDB модуля нет.
+    pub symbol: Option<String>,
 }
 
 fn out(t: &Threads) -> ThreadsOut {
@@ -110,6 +113,7 @@ fn out(t: &Threads) -> ThreadsOut {
                         at: f.at.clone(),
                         function: f.function,
                         how: f.how,
+                        symbol: f.symbol.clone(),
                     })
                     .collect(),
                 context32: th.context32.as_ref().map(|c| Context32Out {

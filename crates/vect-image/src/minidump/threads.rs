@@ -51,6 +51,9 @@ pub struct FrameView {
     pub function: Option<u64>,
     /// `context`, `unwound`, `leaf_return`, `scanned_return_address`.
     pub how: &'static str,
+    /// SYM-2: имя из PDB модуля и смещение (`RtlUserThreadStart+0x21`);
+    /// `None` — PDB модуля нет или адрес вне его функций.
+    pub symbol: Option<String>,
 }
 
 /// V7: регистры 32-битного мира нити, у которой нет стека (rdex
@@ -145,7 +148,9 @@ pub fn threads_of(meta: &DumpMeta, bits: u32) -> Threads {
                     .find(|(t, _)| *t == tid)
                     .map(|(_, n)| GuestText::line(n)),
                 crashed: crashed == Some(tid),
-                frames: stack.map(|f| f.iter().map(frame).collect()).unwrap_or_default(),
+                frames: stack
+                    .map(|f| f.iter().map(|f| frame(f, &meta.module_symbols)).collect())
+                    .unwrap_or_default(),
                 stop: stack.map(|f| f.last().and_then(|l| l.stop.as_ref()).map_or("none", stop)),
                 context32: meta.contexts32.iter().find(|c| c.tid == tid).cloned(),
             }
@@ -217,6 +222,9 @@ pub fn threads_text(t: &Threads) -> String {
             if let Some(at) = &f.at {
                 let _ = write!(s, " {at}");
             }
+            if let Some(sym) = &f.symbol {
+                let _ = write!(s, " {sym}");
+            }
             if let Some(func) = f.function {
                 let _ = write!(s, " fn={func:#x}");
             }
@@ -231,8 +239,16 @@ fn hit(module: &str, offset: u64) -> String {
     format!("{}+{offset:#x}", GuestText::new(name).display())
 }
 
-fn frame(f: &Frame) -> FrameView {
+fn named(symbols: &[crate::ModuleSymbol], addr: u64) -> Option<String> {
+    crate::symbol_at(symbols, addr).map(|(name, off)| {
+        let name = GuestText::line(name).display();
+        if off == 0 { name } else { format!("{name}+{off:#x}") }
+    })
+}
+
+fn frame(f: &Frame, symbols: &[crate::ModuleSymbol]) -> FrameView {
     FrameView {
+        symbol: named(symbols, f.rip),
         rip: f.rip,
         rsp: f.rsp,
         at: f.module.as_ref().map(|m| hit(&m.name, m.offset)),

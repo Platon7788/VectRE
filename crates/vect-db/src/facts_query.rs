@@ -107,6 +107,16 @@ pub(crate) fn discovery_facts_compute(db: &dyn Db, img: ImageInput) -> String {
         h.0.update(b"\naccepted-pdb\n");
         h.0.update(digest);
     }
+    // SYM-2: имена из PDB модулей дампа — в строках функций; их появление
+    // (скачали, положили в хранилище) тоже меняет отпечаток.
+    if !image.module_symbols().is_empty() {
+        h.0.update(b"\nmodule-symbols\n");
+        for s in image.module_symbols() {
+            h.0.update(s.addr.to_le_bytes());
+            h.0.update(s.name.as_bytes());
+            h.0.update([0]);
+        }
+    }
     let digest = h.0.finalize();
     let mut out = String::with_capacity(DISCOVERY_FACTS_FORMAT.len() + 65);
     out.push_str(DISCOVERY_FACTS_FORMAT);
