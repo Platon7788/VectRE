@@ -471,6 +471,12 @@ impl Image {
         &self.diagnostics
     }
 
+    /// Добавить строку диагностики, найденную при открытии вне разбора
+    /// (где искали PDB) — до того, как образ уйдёт в базу.
+    pub fn push_diagnostic(&mut self, line: String) {
+        self.diagnostics.push(line);
+    }
+
     fn open_pe(file: &[u8], cancel: &Cancel) -> Result<Self, ImageError> {
         // F30 (rdex «wave 6 task 1», просьба VectRE): загрузка для анализа —
         // `load_lenient`. Релокации не читаются (дамп, сохранённый как PE, с

@@ -97,14 +97,29 @@ pub(crate) fn pdb_fingerprint(db: &dyn Db, img: ImageInput) -> Option<[u8; 32]> 
     accepted_pdb(db, img).map(|bytes| sha2::Sha256::digest(bytes.as_ref()).into())
 }
 
-/// Locate a local PDB using the recorded basename first, then the legacy
-/// image basename. Prefer a matching candidate; preserve a rejection if
+/// Locate the image's PDB: next to the file under the recorded basename,
+/// then under the image's own basename, then — unless module files from
+/// disk are off (offline) — where rdex looks ([`vect_image::find_pdb`]):
+/// the drive-absolute path the linker recorded, then the local stores of
+/// `_NT_SYMBOL_PATH`. Prefer a matching candidate; preserve a rejection if
 /// none match so callers receive a diagnostic instead of silent absence.
 pub fn sidecar_pdb_for_image(path: &std::path::Path, image: &vect_image::Image) -> Option<Vec<u8>> {
+    locate_pdb(path, image).0
+}
+
+/// [`sidecar_pdb_for_image`] with the lines naming where rdex looked and
+/// found nothing (`PDB search: …`); empty when a PDB was found, the image
+/// names none, or module files from disk are off.
+pub(crate) fn locate_pdb(
+    path: &std::path::Path,
+    image: &vect_image::Image,
+) -> (Option<Vec<u8>>, Vec<String>) {
     let recorded = image.pdb_key().ok().flatten();
     let mut candidates = Vec::new();
-    if let Some(name) = recorded.as_ref().and_then(|r| vect_image::pdb_basename(&r.filename)) {
-        candidates.push(path.parent()?.join(name));
+    if let Some(name) = recorded.as_ref().and_then(|r| vect_image::pdb_basename(&r.filename))
+        && let Some(dir) = path.parent()
+    {
+        candidates.push(dir.join(name));
     }
     let legacy = path.with_extension("pdb");
     if !candidates.contains(&legacy) {
@@ -115,14 +130,28 @@ pub fn sidecar_pdb_for_image(path: &std::path::Path, image: &vect_image::Image) 
         // Имя выбрал автор образа: ссылка под ним может вести на сервер.
         if let Ok(bytes) = vect_perf::recorded_path::read_own(&candidate) {
             if validate_pdb(image, Some(&bytes)) == PdbStatus::Accepted {
-                return Some(bytes);
+                return (Some(bytes), Vec::new());
             }
             if rejected.is_none() {
                 rejected = Some(bytes);
             }
         }
     }
-    rejected
+    let Some(key) = recorded.as_ref() else { return (rejected, Vec::new()) };
+    let (found, notes) = vect_image::find_pdb(key);
+    // The path may come from the linker's record, which the image's
+    // author wrote: read it under the same rule as the candidates above.
+    if let Some(bytes) = found.and_then(|f| vect_perf::recorded_path::read_own(&f).ok()) {
+        // rdex matched GUID and age already; the bytes are checked again
+        // by the one rule every attached PDB goes through.
+        if validate_pdb(image, Some(&bytes)) == PdbStatus::Accepted {
+            return (Some(bytes), Vec::new());
+        }
+        if rejected.is_none() {
+            rejected = Some(bytes);
+        }
+    }
+    (rejected, notes)
 }
 
 /// Parse the image once, then locate its PDB next to the file.
@@ -130,7 +159,12 @@ pub fn open_path_with_sidecar(
     path: &std::path::Path,
     cancel: &vect_image::Cancel,
 ) -> Result<(crate::Database, ImageInput), crate::OpenError> {
-    let image = Arc::new(vect_image::Image::open_path_with(path, cancel)?);
-    let pdb = sidecar_pdb_for_image(path, &image);
-    crate::build_database(image, pdb.as_deref(), crate::default_fixpoint_cap())
+    let mut image = vect_image::Image::open_path_with(path, cancel)?;
+    let (pdb, notes) = locate_pdb(path, &image);
+    // Where the PDB was looked for: found once here, at open, not by a
+    // query (a query must not depend on the file system).
+    for note in notes {
+        image.push_diagnostic(note);
+    }
+    crate::build_database(Arc::new(image), pdb.as_deref(), crate::default_fixpoint_cap())
 }

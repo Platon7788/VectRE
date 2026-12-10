@@ -48,6 +48,30 @@ pub struct ThreadOut {
     /// Почему раскрутка кончилась; `null` — стека нет.
     pub stop: Option<&'static str>,
     pub frames: Vec<FrameOut>,
+    /// Регистры 32-битного мира у нити без стека (x86-дамп, WoW64):
+    /// кадр 0; `null` — стек есть или регистров нет.
+    pub context32: Option<Context32Out>,
+}
+
+/// Регистры 32-битной нити.
+#[derive(Serialize, JsonSchema)]
+pub struct Context32Out {
+    pub eip: u32,
+    /// `module+0xoffset` EIP; `null` — вне модулей.
+    pub at: Option<String>,
+    pub eax: u32,
+    pub ecx: u32,
+    pub edx: u32,
+    pub ebx: u32,
+    pub esp: u32,
+    pub ebp: u32,
+    pub esi: u32,
+    pub edi: u32,
+    pub eflags: u32,
+    /// `recorded` (запись дампа; у упавшей нити — момент падения),
+    /// `wow64_cpu_area` / `wow64_frame` (что сохранил `wow64cpu`; момент
+    /// записи дампа).
+    pub source: &'static str,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -88,6 +112,20 @@ fn out(t: &Threads) -> ThreadsOut {
                         how: f.how,
                     })
                     .collect(),
+                context32: th.context32.as_ref().map(|c| Context32Out {
+                    eip: c.eip,
+                    at: c.at.clone(),
+                    eax: c.regs[0],
+                    ecx: c.regs[1],
+                    edx: c.regs[2],
+                    ebx: c.regs[3],
+                    esp: c.regs[4],
+                    ebp: c.regs[5],
+                    esi: c.regs[6],
+                    edi: c.regs[7],
+                    eflags: c.eflags,
+                    source: c.source,
+                }),
             })
             .collect(),
         no_stack: t.no_stack,

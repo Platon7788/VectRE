@@ -53,3 +53,24 @@ pub(crate) fn allowed(path: &Path) -> Option<File> {
 pub(crate) fn search(on: bool) -> DiskImageOptions {
     if on { DiskImageOptions::searching() } else { DiskImageOptions::new() }
 }
+
+/// PDB этого образа из мест rdex (`find_pdb`, FACTS 55): путь, записанный
+/// в `RSDS` (только с буквой диска; UNC — заметка `PE0077`), затем
+/// локальные хранилища `_NT_SYMBOL_PATH` (`<имя>\<GUID><age>\<имя>`).
+/// Тот же выключатель, что у файлов модулей: офлайн — ничего не ищется.
+///
+/// Ответ — путь найденного файла и строки диагностики о местах, где его
+/// не оказалось (`Ok((None, строки))`). Тождество (GUID, age) rdex уже
+/// сверил; вызывающий сверяет байты ещё раз, когда их прочтёт.
+pub fn find_pdb(key: &rdex::facts::PdbInfo) -> (Option<std::path::PathBuf>, Vec<String>) {
+    if !module_files() {
+        return (None, Vec::new());
+    }
+    match search(true).find_pdb_with_diagnostics(key) {
+        Ok((found, diagnostics)) => (
+            found.map(|f| f.path),
+            diagnostics.iter().map(|d| format!("PDB search: {d}")).collect(),
+        ),
+        Err(e) => (None, vec![format!("PDB search: {e}")]),
+    }
+}

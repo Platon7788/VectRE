@@ -7,7 +7,9 @@
 
 use std::fmt::Write as _;
 
-use rdex::facts::{Frame, FrameKind, WalkStop};
+use rdex::facts::{
+    ContextSource, Frame, FrameKind, MinidumpLoader, ProcessArchitecture, TebWidth, WalkStop,
+};
 
 use super::DumpMeta;
 use crate::GuestText;
@@ -35,6 +37,8 @@ pub struct Thread {
     /// Почему раскрутка остановилась; `None` — стека нет (раскрутка
     /// отказалась или контекста нет).
     pub stop: Option<&'static str>,
+    /// V7: регистры 32-битного мира, если стека нет.
+    pub context32: Option<Context32>,
 }
 
 /// Кадр стека.
@@ -47,6 +51,62 @@ pub struct FrameView {
     pub function: Option<u64>,
     /// `context`, `unwound`, `leaf_return`, `scanned_return_address`.
     pub how: &'static str,
+}
+
+/// V7: регистры 32-битного мира нити, у которой нет стека (rdex
+/// раскручивает только x64): кадр 0 и с чего раскрутка начнётся, когда она
+/// будет. Порядок `regs` — EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Context32 {
+    pub tid: u32,
+    pub eip: u32,
+    pub regs: [u32; 8],
+    pub eflags: u32,
+    /// `module+0xoffset` EIP; `None` — вне модулей.
+    pub at: Option<String>,
+    /// Откуда регистры: `recorded` — запись дампа (у упавшей нити — момент
+    /// падения), `wow64_cpu_area` / `wow64_frame` — что `wow64cpu` сохранил
+    /// при переходе в 64-битный мир (момент записи дампа).
+    pub source: &'static str,
+}
+
+/// Регистры 32-битного мира нитей `loader` без стека в `stacks`.
+/// У 64-битного процесса без WoW64 rdex отвечает отказом — пусто.
+pub(crate) fn contexts32(
+    loader: &MinidumpLoader<'_>,
+    stacks: &[(u32, Vec<Frame>)],
+) -> Vec<Context32> {
+    loader
+        .thread_ids()
+        .into_iter()
+        .filter(|tid| !stacks.iter().any(|(t, _)| t == tid))
+        .filter_map(|tid| {
+            let of = loader.thread_context_of_width(tid, TebWidth::Bits32).ok()?;
+            let c = of.context;
+            if c.architecture() != ProcessArchitecture::X86 {
+                return None;
+            }
+            // Только младшие 32 бита: у 32-битного контекста других нет.
+            let low = |v: u64| u32::try_from(v & 0xffff_ffff).unwrap_or_default();
+            let mut regs = [0u32; 8];
+            for (r, v) in regs.iter_mut().zip(c.gprs()) {
+                *r = low(*v);
+            }
+            Some(Context32 {
+                tid,
+                eip: low(c.rip),
+                regs,
+                eflags: low(c.rflags),
+                at: loader.find_module_for_address(c.rip).map(|m| hit(&m.name, m.offset)),
+                source: match of.source {
+                    ContextSource::Recorded => "recorded",
+                    ContextSource::CpuArea { .. } => "wow64_cpu_area",
+                    ContextSource::CompatibilityModeFrame { .. } => "wow64_frame",
+                    _ => "unrecognised",
+                },
+            })
+        })
+        .collect()
 }
 
 /// Нити дампа и падение.
@@ -87,6 +147,7 @@ pub fn threads_of(meta: &DumpMeta, bits: u32) -> Threads {
                 crashed: crashed == Some(tid),
                 frames: stack.map(|f| f.iter().map(frame).collect()).unwrap_or_default(),
                 stop: stack.map(|f| f.last().and_then(|l| l.stop.as_ref()).map_or("none", stop)),
+                context32: meta.contexts32.iter().find(|c| c.tid == tid).cloned(),
             }
         })
         .collect();
@@ -137,6 +198,19 @@ pub fn threads_text(t: &Threads) -> String {
             None => {
                 let _ = writeln!(s, ": no stack ({})", t.no_stack);
             }
+        }
+        if let Some(c) = &th.context32 {
+            let _ = write!(s, "  #0  {:#010x}", c.eip);
+            if let Some(at) = &c.at {
+                let _ = write!(s, " {at}");
+            }
+            let _ = writeln!(s, " (context, {})", c.source);
+            let names = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
+            s.push_str("      ");
+            for (n, v) in names.iter().zip(c.regs) {
+                let _ = write!(s, "{n}={v:08x} ");
+            }
+            let _ = writeln!(s, "efl={:08x}", c.eflags);
         }
         for (i, f) in th.frames.iter().enumerate() {
             let _ = write!(s, "  #{i:<2} {:#018x} sp={:#x}", f.rip, f.rsp);
@@ -251,6 +325,14 @@ mod tests {
                 crashed: true,
                 frames: Vec::new(),
                 stop: None,
+                context32: Some(super::Context32 {
+                    tid: 7,
+                    eip: 0x7700_1234,
+                    regs: [1, 2, 3, 4, 0x0019_ff00, 0x0019_ff40, 7, 8],
+                    eflags: 0x246,
+                    at: Some("ntdll.dll+0x1234".into()),
+                    source: "wow64_cpu_area",
+                }),
             }],
             no_stack: "rdex walks x64 stacks only",
             module_files_would_help: true,
@@ -262,6 +344,14 @@ mod tests {
         assert!(text.contains("\nnote: walks that end at table_unreadable"), "{text}");
         assert!(
             text.contains("thread 7 [crashed]: no stack (rdex walks x64 stacks only)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  #0  0x77001234 ntdll.dll+0x1234 (context, wow64_cpu_area)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("eax=00000001 ecx=00000002 edx=00000003 ebx=00000004 esp=0019ff00 ebp=0019ff40 esi=00000007 edi=00000008 efl=00000246\n"),
             "{text}"
         );
     }
