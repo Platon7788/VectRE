@@ -167,7 +167,7 @@ fn payload(tool: &str) -> Payload {
         "emulate_request" => Fields(&["ticket", "decision"]),
         "emulate_status" => Fields(&["decision"]),
         "triage" => Fields(&["image", "path", "rows"]),
-        "threads" => Fields(&["crash", "threads", "no_stack"]),
+        "threads" => Fields(&["crash", "threads", "no_stack", "module_files_would_help"]),
         other => panic!("{other}: no entry in `payload` - decide where its answer lives"),
     }
 }

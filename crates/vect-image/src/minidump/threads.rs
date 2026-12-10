@@ -56,6 +56,9 @@ pub struct Threads {
     pub threads: Vec<Thread>,
     /// Почему у нити без стека его нет: rdex раскручивает только x64.
     pub no_stack: &'static str,
+    /// Раскрутка упёрлась в нечитаемую `.pdata` модуля, а файлы модулей с
+    /// диска не разрешены: с ними стек может пойти дальше.
+    pub module_files_would_help: bool,
 }
 
 /// Вид нитей `meta` дампа разрядности `bits`: каждая нить списка дампа, со
@@ -69,7 +72,7 @@ pub fn threads_of(meta: &DumpMeta, bits: u32) -> Threads {
         function: c.faulting_function.map(|(begin, _)| begin),
     });
     let crashed = crash.as_ref().map(|c| c.thread);
-    let threads = meta
+    let threads: Vec<Thread> = meta
         .thread_ids
         .iter()
         .map(|&tid| {
@@ -92,7 +95,9 @@ pub fn threads_of(meta: &DumpMeta, bits: u32) -> Threads {
     } else {
         "no stack was recorded for this thread"
     };
-    Threads { crash, threads, no_stack }
+    let module_files_would_help =
+        !meta.module_files && threads.iter().any(|t: &Thread| t.stop == Some("table_unreadable"));
+    Threads { crash, threads, no_stack, module_files_would_help }
 }
 
 /// Текст, как его печатают `vectre threads` и MCP `threads`.
@@ -112,6 +117,11 @@ pub fn threads_text(t: &Threads) -> String {
         None => s.push_str("crash: none (no exception stream)\n"),
     }
     let _ = writeln!(s, "{} threads", t.threads.len());
+    if t.module_files_would_help {
+        s.push_str(
+            "note: walks that end at table_unreadable may go further with module files from disk (off; CLI and vectre-mcp: --module-files; GUI: the tab menu «Look for module files and reopen»)\n",
+        );
+    }
     for th in &t.threads {
         let _ = write!(s, "thread {}", th.tid);
         if let Some(n) = &th.name {
@@ -243,6 +253,7 @@ mod tests {
                 stop: None,
             }],
             no_stack: "rdex walks x64 stacks only",
+            module_files_would_help: false,
         };
         let text = threads_text(&t);
         assert!(text.starts_with(

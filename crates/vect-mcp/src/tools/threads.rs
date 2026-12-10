@@ -23,6 +23,9 @@ pub struct ThreadsOut {
     pub threads: Vec<ThreadOut>,
     /// Почему у нити с `stop: null` нет стека.
     pub no_stack: &'static str,
+    /// Раскрутка упёрлась в `table_unreadable`, а файлы модулей с диска не
+    /// разрешены (`--module-files`): с ними стек может пойти дальше.
+    pub module_files_would_help: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -88,6 +91,7 @@ fn out(t: &Threads) -> ThreadsOut {
             })
             .collect(),
         no_stack: t.no_stack,
+        module_files_would_help: t.module_files_would_help,
     }
 }
 
@@ -104,7 +108,12 @@ impl VectServer {
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
         let Some(meta) = slot.image().dump_meta() else {
-            let empty = ThreadsOut { crash: None, threads: Vec::new(), no_stack: "not a dump" };
+            let empty = ThreadsOut {
+                crash: None,
+                threads: Vec::new(),
+                no_stack: "not a dump",
+                module_files_would_help: false,
+            };
             let text = format!(
                 "{} is a PE file, not a minidump: threads belong to a captured process",
                 slot.path
