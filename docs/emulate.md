@@ -28,7 +28,8 @@ for each run (owner decision 2026-12-10). The guest stays inside the
 emulator: no network, no host files, no native execution. The agent picks
 the budget. On `budget_exhausted` it reads in `diagnostics` which limit ran
 out and repeats with a larger one, up to the host ceilings: 200 000 000
-instructions, 120 000 ms, 100 000 API calls, 2 GiB of guest backing. A PE32
+instructions, 120 000 ms, 100 000 API calls; guest backing stays at most
+512 MiB (rdex `MAX_GUEST_COMMIT`). A PE32
 call without `abi` runs as `stdcall` when the function pops its own
 arguments (`ret N`), otherwise `cdecl`. `emulate_request` still exists for a
 run the agent wants a person to see and approve in the GUI.
@@ -53,7 +54,8 @@ Invalid input and setup refusals are errors. Lower `--steps` to set a tighter
 instruction ceiling. Set tighter operation limits with `--wall-ms 1000`,
 `--api-calls 64`, or `--host-payload-bytes 67108864`. The defaults are
 1 000 000 instructions, 5 000 ms, 1 024 API calls and 512 MiB; a longer
-run can ask for up to 200 000 000, 120 000 ms, 100 000 and 2 GiB. Host payload means
+run can ask for up to 200 000 000, 120 000 ms and 100 000; guest backing
+stays at most 512 MiB (rdex `MAX_GUEST_COMMIT`). Host payload means
 backing bytes for guest mappings, not total process memory. Limits outside
 the supported range are refused, not silently clamped. It runs once,
 without retry.

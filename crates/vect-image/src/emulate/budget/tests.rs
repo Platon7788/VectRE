@@ -4,7 +4,7 @@ const MAXIMA: [(LimitResource, u64); 4] = [
     (LimitResource::Instructions, 200_000_000),
     (LimitResource::WallMs, 120_000),
     (LimitResource::ApiCalls, 100_000),
-    (LimitResource::HostPayloadBytes, 2 * 1024 * 1024 * 1024),
+    (LimitResource::HostPayloadBytes, rdex::facts::MAX_GUEST_COMMIT),
 ];
 
 fn one(resource: LimitResource, value: u64) -> RequestedLimits {

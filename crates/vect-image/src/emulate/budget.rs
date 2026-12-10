@@ -76,7 +76,11 @@ impl LimitResource {
             Self::Instructions => (1_000_000, 200_000_000),
             Self::WallMs => (5_000, 120_000),
             Self::ApiCalls => (1_024, 100_000),
-            Self::HostPayloadBytes => (512 * 1024 * 1024, 2 * 1024 * 1024 * 1024),
+            // A guest commits no more than rdex allows; a larger host
+            // budget would buy nothing.
+            Self::HostPayloadBytes => {
+                (rdex::facts::MAX_GUEST_COMMIT, rdex::facts::MAX_GUEST_COMMIT)
+            }
         };
         HostPolicy { default, ceiling }
     }

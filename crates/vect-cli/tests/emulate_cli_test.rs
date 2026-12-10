@@ -188,8 +188,8 @@ fn explicit_operation_budgets_are_admitted_or_refused_by_resource() {
         ("--api-calls", "100001", "api_calls: requested 100001 exceeds the host ceiling 100000"),
         (
             "--host-payload-bytes",
-            "2147483649",
-            "host_payload_bytes: requested 2147483649 exceeds the host ceiling 2147483648",
+            "536870913",
+            "host_payload_bytes: requested 536870913 exceeds the host ceiling 536870912",
         ),
     ] {
         let out = not_pe.invoke(X64, &[flag, value]);
