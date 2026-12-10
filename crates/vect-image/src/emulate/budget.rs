@@ -73,7 +73,8 @@ impl LimitResource {
         // agent room to ask for a longer run when the first one ran out
         // (owner 2026-12-10: agents choose their own budget, within these).
         let (default, ceiling) = match self {
-            Self::Instructions => (1_000_000, 200_000_000),
+            // rdex refuses a run above its own step ceiling; read it.
+            Self::Instructions => (1_000_000, rdex::facts::PROBE_MAX_STEPS_CEILING),
             Self::WallMs => (5_000, 120_000),
             Self::ApiCalls => (1_024, 100_000),
             // A guest commits no more than rdex allows; a larger host

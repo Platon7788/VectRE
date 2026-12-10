@@ -10,8 +10,8 @@ use rdex::facts::probe_from_flag;
 use vect_image::Image;
 use vect_image::emulate::budget::{LimitResource, RequestedLimits, ValidatedLimits};
 use vect_image::emulate::{
-    Convention, MAX_ARGUMENTS, MAX_STEPS, Outcome, Refusal, Request, Returned, parse_argument,
-    run_image_with_limits,
+    Convention, DEFAULT_STEPS, MAX_ARGUMENTS, MAX_STEPS, Outcome, Refusal, Request, Returned,
+    parse_argument, run_image_with_limits,
 };
 use vect_mcp::EmulationProposal;
 
@@ -110,7 +110,7 @@ impl App {
         self.emulation.dialog = Some(Dialog {
             target,
             abi,
-            steps: MAX_STEPS,
+            steps: DEFAULT_STEPS,
             arguments: String::new(),
             invalid: None,
             result: None,
