@@ -234,7 +234,11 @@ push in flight.
   `docs/emulate.md`, `docs/files.md`, `docs/ida.md`, …) and the matching
   section of this file.
 - Version marks in docs, such as a remu64 sha, `FACTS_VERSION`, counts or the
-  list of check steps, are refreshed when they move.
+  list of check steps, are refreshed when they move. The FACTS mark is
+  enforced: `vect-image/tests/docs_facts_mark.rs` (step `tests` of
+  `cargo xtask check`) fails when a page that names the current FACTS
+  version differs from the pin, or loses its mark. A new page with such a
+  mark joins its `MARKS` table.
 - Before each push, read the diff against the remote branch
   (`git diff <remote>/<branch>...HEAD --stat`) and name the doc that covers
   each changed area. A stale passage found on the way is fixed in this push,
