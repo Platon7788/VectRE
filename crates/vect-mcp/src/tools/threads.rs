@@ -81,9 +81,9 @@ pub struct FrameOut {
     pub at: Option<String>,
     pub function: Option<u64>,
     /// `context`, `unwound`, `leaf_return`, `frame_pointer_chain` (x86),
-    /// `scanned_return_address`.
+    /// `stack_height` (x86), `scanned_return_address`.
     pub how: &'static str,
-    /// Кадр — догадка (цепочка EBP x86 или скан стека), не таблица и не
+    /// Кадр — догадка (цепочка EBP x86, высота стека x86 или скан стека), не таблица и не
     /// контекст нити: между двумя такими кадрами может не хватать
     /// функции без указателя кадра.
     pub heuristic: bool,
@@ -147,7 +147,7 @@ fn out(t: &Threads) -> ThreadsOut {
 impl VectServer {
     #[tool(
         name = "threads",
-        description = "Нити дампа со стеками (модуль+смещение, имя из PDB модуля, начало функции, как получен кадр, почему раскрутка кончилась) и «где упало»: код и адрес исключения, нить, модуль и функция. У 32-битного процесса стек — по проверенной цепочке EBP (`frame_pointer_chain`, `heuristic: true`), без кадров — `context32`: регистры и кадр 0. Тот же вид, что Debug-панель GUI и `vectre threads`. У PE — пусто и `status` `not_applicable`/`not_a_dump` (не ошибка). Подробно — `vectre://help/threads`.",
+        description = "Нити дампа со стеками (модуль+смещение, имя из PDB модуля, начало функции, как получен кадр, почему раскрутка кончилась) и «где упало»: код и адрес исключения, нить, модуль и функция. У 32-битного процесса стек — по проверенной цепочке EBP (`frame_pointer_chain`) и по высоте стека из кода вызванных функций (`stack_height`), оба с `heuristic: true`, без кадров — `context32`: регистры и кадр 0. Тот же вид, что Debug-панель GUI и `vectre threads`. У PE — пусто и `status` `not_applicable`/`not_a_dump` (не ошибка). Подробно — `vectre://help/threads`.",
         output_schema = schema_for_type::<ThreadsOut>()
     )]
     async fn threads(

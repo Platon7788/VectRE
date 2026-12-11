@@ -50,10 +50,10 @@ pub struct FrameView {
     pub at: Option<String>,
     pub function: Option<u64>,
     /// `context`, `unwound`, `leaf_return`, `frame_pointer_chain`,
-    /// `scanned_return_address` ([`frame_how`]).
+    /// `stack_height`, `scanned_return_address` ([`frame_how`]).
     pub how: &'static str,
     /// Кадр — догадка, а не таблица или контекст нити (цепочка EBP x86,
-    /// найденный сканом адрес возврата): показывать как «вероятно».
+    /// высота стека x86, найденный сканом адрес возврата): показывать как «вероятно».
     pub heuristic: bool,
     /// SYM-2: имя из PDB модуля и смещение (`RtlUserThreadStart+0x21`);
     /// `None` — PDB модуля нет или адрес вне его функций.
@@ -272,6 +272,7 @@ pub fn frame_how(how: FrameKind) -> &'static str {
         FrameKind::Unwound => "unwound",
         FrameKind::LeafReturn => "leaf_return",
         FrameKind::FramePointerChain => "frame_pointer_chain",
+        FrameKind::StackHeight => "stack_height",
         FrameKind::ScannedReturnAddress => "scanned_return_address",
         _ => "unrecognised",
     }
