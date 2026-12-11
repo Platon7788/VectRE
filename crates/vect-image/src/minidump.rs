@@ -263,6 +263,10 @@ pub(crate) struct DumpImage {
     pub(crate) process: std::sync::OnceLock<rdex::facts::ProcessSnapshot>,
     /// Кучи для прогона в контексте дампа, если вызывающий не дал своих
     /// (`emulate::DumpRun::heaps`): один обход на образ.
+    #[cfg_attr(
+        not(feature = "emulate"),
+        expect(dead_code, reason = "read only by the dump-context run, behind `emulate`")
+    )]
     pub(crate) run_heaps: std::sync::OnceLock<Option<std::sync::Arc<rdex::facts::DumpHeaps>>>,
 }
 

@@ -150,7 +150,7 @@ fn a_dump_without_a_proven_thread_and_an_unknown_thread_are_refused_by_name() {
     let file = DumpFile::write(&dump(&[(THREAD, TEB)]));
     let image = Image::open_path(&file.0).expect("open dump");
     let asked = DumpRun { thread: Some(7), heaps: None };
-    let refusal = run(&image, asked, request).err().expect("refused");
+    let refusal = run(&image, asked, request).expect_err("refused");
     assert!(matches!(refusal, Refusal::ThreadRefused { thread: 7, .. }), "{refusal:?}");
 }
 
