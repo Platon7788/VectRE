@@ -19,6 +19,8 @@ pub struct Context<'a> {
     pub is_code: &'a dyn Fn(u64) -> bool,
     /// The name of the section an RVA is in.
     pub section: &'a dyn Fn(u32) -> Option<String>,
+    /// The dump's process the call ran in; `None` for a PE alone.
+    pub process: Option<super::ProcessContext>,
 }
 
 /// Build the report of one run.
@@ -110,10 +112,12 @@ pub fn build(run: &Emulated, measured: Option<Measured>, cx: &Context<'_>) -> Re
         gpr: stats.registers.gpr.clone(),
         rip: stats.registers.rip,
         rflags: stats.registers.rflags,
+        sentinel_base: stats.sentinel_base,
     };
     let first_fault = exceptions.handlers.first().map(|h| (h.code, h.fault));
     let diagnosis = diagnosis::diagnose(&stop, &registers, cx.shape, first_fault);
     let exact = Exact {
+        process: cx.process,
         stop,
         steps: Steps { total: stats.steps.used, guest: stats.guest_steps, api: stats.api_steps },
         limits: Limits {

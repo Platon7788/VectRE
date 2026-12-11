@@ -4471,6 +4471,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcert"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "rdex"
 version = "0.1.0"
 dependencies = [
@@ -4482,6 +4491,7 @@ dependencies = [
  "memmap2",
  "minidump",
  "object 0.41.0",
+ "rcert",
  "rdex-cpp-demangle",
  "rdex-undname",
  "remu64",

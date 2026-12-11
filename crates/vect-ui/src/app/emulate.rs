@@ -9,8 +9,8 @@ use rdex::facts::probe_from_flag;
 use vect_image::Image;
 use vect_image::emulate::budget::{LimitResource, RequestedLimits, ValidatedLimits};
 use vect_image::emulate::{
-    Convention, DEFAULT_STEPS, MAX_ARGUMENTS, MAX_STEPS, Outcome, Refusal, Request,
-    format_argument, parse_argument, run_image_with_limits,
+    Convention, DEFAULT_STEPS, DumpRun, MAX_ARGUMENTS, MAX_STEPS, Outcome, Refusal, Request,
+    format_argument, parse_argument, run_dump_with_limits, run_image_with_limits,
 };
 use vect_mcp::EmulationProposal;
 
@@ -97,11 +97,14 @@ impl App {
 
     fn emulation_image(&self, image_id: u64, entry: u64) -> Option<&Arc<Image>> {
         let tab = self.view.images().iter().find(|tab| tab.image_id == image_id)?;
-        if tab.kind != vect_project::ImageKind::Pe {
+        // PE — функция одна; минидамп и папка дампа — в процессе дампа. У
+        // сырого региона процесса нет.
+        if tab.kind == vect_project::ImageKind::Region {
             return None;
         }
         let image = self.slot_images.get(&image_id)?;
-        if image.is_region() || image.pe().is_none() || !image.is_executable(entry) {
+        let runs = image.pe().is_some() || image.is_dump() && !image.is_region();
+        if !runs || !image.is_executable(entry) {
             return None;
         }
         Some(image)
@@ -376,7 +379,13 @@ impl Emulation {
             {
                 Completion::CredentialRevoked
             } else {
-                Completion::Answer(run_image_with_limits(&image, request, limits, Some(probe)))
+                let answer = if image.is_dump() {
+                    // Кучи дампа образ обходит раз и держит (`DumpRun::heaps`).
+                    run_dump_with_limits(&image, DumpRun::default(), request, limits, Some(probe))
+                } else {
+                    run_image_with_limits(&image, request, limits, Some(probe))
+                };
+                Completion::Answer(answer)
             };
             let _ = tx.send(completion);
             repaint.request_repaint();

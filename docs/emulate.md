@@ -9,9 +9,10 @@ limit and enter one argument per line; **More limits** sets the wall time
 (ms), API calls and guest backing memory (bytes). **Run** starts one bounded
 call of the loaded PE snapshot in the background. **Stop** requests
 cancellation; the dialog waits for the actual outcome. The file and the
-project are not changed. Dump and raw-region tabs cannot start this action;
-the menu item is offered only in the Functions list, and only while no other
-run is in progress.
+project are not changed. A minidump or dump-folder tab runs the function in
+the dump's process (see [In a dump's process](#in-a-dumps-process)); a
+raw-region tab cannot start this action. The menu item is offered only in
+the Functions list, and only while no other run is in progress.
 
 A finished run opens its own result window, apart from the form; several
 results can stay open side by side (the oldest of more than six closes).
@@ -59,12 +60,14 @@ instructions, 120 000 ms, 100 000 API calls; guest backing stays at most
 512 MiB (rdex `MAX_GUEST_COMMIT`). A PE32
 call without `abi` runs as `stdcall` when the function pops its own
 arguments (`ret N`), otherwise `cdecl`. `emulate_request` still exists for a
-run the agent wants a person to see and approve in the GUI.
+run the agent wants a person to see and approve in the GUI. For a dump,
+`thread` names the thread whose TEB the guest sees; without it the first
+thread with a proven TEB is taken.
 
 ## CLI
 
 ```text
-vectre emulate <file.exe> <hex-va> [--abi win64|cdecl|stdcall|fastcall|thiscall] [--arg 19] [--arg 0x17] [--steps 1000000]
+vectre emulate <file.exe|dump.dmp|dump-folder> <hex-va> [--abi win64|cdecl|stdcall|fastcall|thiscall] [--arg 19] [--arg 0x17] [--steps 1000000] [--thread ID]
 ```
 
 Choose the function's virtual address, not a file offset. The default ABI is
@@ -87,6 +90,27 @@ backing bytes for guest mappings, not total process memory. Limits outside
 the supported range are refused, not silently clamped. It runs once,
 without retry.
 
+### In a dump's process
+
+A minidump or dump folder runs the function in the dump's process, not
+alone: the guest sees the dump's modules and memory, the TEB of one of its
+threads (`--thread`, MCP `thread`; by default the first thread whose TEB
+rdex proves by its own self-pointer, `NtTib.Self`), and, for a minidump,
+the heaps the heap walk proved, so `HeapFree` and the like answer for the
+dump's own heap handles. The heaps are walked once per image. The
+function's module image is read back out of the dump's memory, so a
+protector's rewritten code is what runs. The call frame is still fresh: no
+captured register is resumed. A pointer into the dump (an object on its
+heap, a thread's ECX) is a plain word argument: `--arg 0x0050a1c0` with
+`--abi thiscall` runs a method on a live object. The report names the
+thread, its TEB and how rdex proved it (`process.thread`, `process.teb`,
+`process.teb_proof`: `listed`, `wow64_sibling`, …), the module base and
+the number of heaps (`process.module`, `process.heaps`). A dump with no
+thread whose TEB is proven, an unknown thread, an address in no module
+and a module without readable headers are refused by name
+(`no_proven_thread`, `thread_refused`, `entry_outside_modules`,
+`module_headers`); a raw region has no process (`no_process`).
+
 ## Run report
 
 Every run that started, returned or not, carries a run report. The GUI
@@ -97,12 +121,15 @@ grouped by section:
 - **verdict**: why the run stopped (`stop.reason`) and where. Each of
   rdex's endings keeps its own reason, for example `exited`,
   `reached_address`, `written_code`, `stack_out_of_range`, `fast_fail`,
-  `unbound_import_slot` and `shim_refused`. An ending this build does not
+  `unbound_import_slot`, `shim_refused` and `handler_loop` (one exception
+  went to one guest handler several times in a row, and the handler
+  resumed into the same instruction: `stop.code`, `stop.handler`,
+  `stop.repeats`). An ending this build does not
   know is `unrecognised_ending`, never a guess.
 - **diagnosis**: what to change for the next run, when the stop allows a
   reading. `diagnosis.cause` is one of `unset_value`, `null_pointer`,
-  `outside_image`, `step_limit`, `wall_limit`, `exception`,
-  `stack_out_of_range`; `diagnosis.summary` says it in one English
+  `outside_image`, `not_captured`, `handler_loop`, `step_limit`,
+  `wall_limit`, `exception`, `stack_out_of_range`; `diagnosis.summary` says it in one English
   sentence, and each `diagnosis.hint` is one change: `abi=thiscall`,
   `pass_pointer_argument=N`, `register_input=N`, `raise_steps=N`,
   `raise_wall_ms=N`, `process_context`, `check_convention`.
@@ -120,7 +147,15 @@ grouped by section:
   have it (`process_context`). The same holds when the stop itself says
   nothing (an engine stop after SEH handlers looped) but the first access
   violation was outside the image: the function called into another
-  module, and its own handler only hid that (`outside_image`, `fetch`).
+  module, and its own handler only hid that (`outside_image`, `fetch`);
+  a `handler_loop` stop whose fault is outside the image reads the same
+  way. Inside the image the loop itself is the cause (`handler_loop`).
+  In a dump's process the neighbouring modules are present, so an
+  address that is no marker and no null pointer is memory the dump did
+  not capture (`not_captured`), and `process_context` never appears. When
+  the process maps the plain markers' range, rdex moves every marker by
+  `registers.sentinel_base` (a multiple of 16 MiB); the markers are read
+  after that base is taken off.
 - **steps**: instructions in total, the guest's own, and API steps.
 - **limits**: used of each limit of the call: instructions, data
   accesses, bytes written, the commit peak, the written-range list, and
@@ -167,6 +202,7 @@ This command opens only the selected PE and runs guest code in Remu.
 The input path is explicitly chosen by the user; ordinary file links and
 network share paths are handled by the host just for that input. Device
 paths are refused. Guest I/O is not forwarded to the host. The file, project, and app directory
-stay unchanged. The command does not open dumps, use file-provider or
-raw-region options, or record a profile. It does not initialize arbitrary
+stay unchanged. A minidump (a file that starts with `MDMP`) or a dump
+folder runs in its process (above). The command does not use file-provider
+or raw-region options, or record a profile. It does not initialize arbitrary
 application state before the selected function.

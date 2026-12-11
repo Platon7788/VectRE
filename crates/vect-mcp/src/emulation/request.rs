@@ -144,8 +144,13 @@ impl Admitted {
         mut self,
         image: &Image,
     ) -> Result<(Request, ValidatedLimits), AdmissionError> {
-        let pe = image.pe().ok_or(Refusal::NotPe)?;
-        let x64 = pe.is_64_bit();
+        // A dump runs in its process (`run_dump_with_limits`): its width and
+        // executable memory are the image's.
+        let x64 = match image.pe() {
+            Some(pe) => pe.is_64_bit(),
+            None if image.is_dump() => image.bits() == 64,
+            None => return Err(Refusal::NotPe.into()),
+        };
         let abi =
             self.request.abi.unwrap_or(if x64 { Convention::Win64 } else { Convention::Cdecl });
         if x64 != (abi == Convention::Win64) {
@@ -159,8 +164,14 @@ impl Admitted {
             return Err(Refusal::ArgumentWidth { argument: i + 1 }.into());
         }
         let va = self.request.entry;
-        let rva = va.checked_sub(pe.base()).and_then(|delta| u32::try_from(delta).ok());
-        if !rva.is_some_and(|rva| pe.is_code_rva(rva)) {
+        let executable = match image.pe() {
+            Some(pe) => va
+                .checked_sub(pe.base())
+                .and_then(|delta| u32::try_from(delta).ok())
+                .is_some_and(|rva| pe.is_code_rva(rva)),
+            None => image.is_executable(va),
+        };
+        if !executable {
             return Err(Refusal::EntryNotExecutable { va }.into());
         }
         self.request.abi = Some(abi);

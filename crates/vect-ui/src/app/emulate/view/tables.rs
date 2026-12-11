@@ -93,7 +93,7 @@ impl Cx<'_> {
         if i == 4 {
             return loc.t(Key::EmuRegStack).to_owned();
         }
-        if let Some((slot, d)) = marker(value, self.bits) {
+        if let Some((slot, d)) = marker(value, self.bits, r.sentinel_base) {
             if slot == Slot::Register(u8::try_from(i).unwrap_or(u8::MAX)) && d == 0 {
                 return loc.t(Key::EmuRegUnset).to_owned();
             }

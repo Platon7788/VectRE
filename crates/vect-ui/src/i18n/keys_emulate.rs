@@ -40,6 +40,7 @@ macro_rules! emulate_keys {
             EmulateUnsupported => ("неподдерживаемая инструкция", "unsupported instruction"),
             EmulateUnmapped => ("обращение к неотображённой памяти", "unmapped memory access"),
             EmulateImport => ("неподдерживаемый импорт", "unsupported import"),
+            EmulateHandlerLoop => ("цикл обработчика исключений", "exception handler loop"),
             EmulateOtherStop => ("эмулятор не подтвердил возврат", "emulator did not confirm a return"),
             EmulateAgentOffer => ("{agent} предлагает выполнить функцию {address}", "{agent} requests execution of function {address}"),
             EmulateReview => ("Посмотреть запрос…", "Review request…"),

@@ -82,6 +82,21 @@ pub fn minidump_with_info(
     modules: &[(u64, u32, &str)],
     info: &[(u64, u64, u32)],
 ) -> Vec<u8> {
+    minidump_with_threads(ranges, modules, info, &[])
+}
+
+/// `THREAD_LIST_STREAM`.
+pub const THREAD_LIST_STREAM: u32 = 3;
+
+/// То же, что [`minidump_with_info`], и `ThreadListStream` с записью
+/// `MINIDUMP_THREAD` (48 байт: id и TEB; стека и контекста нет) на каждую
+/// пару `(id, TEB)` из `threads`; пустой — поток не пишется, байты те же.
+pub fn minidump_with_threads(
+    ranges: &[(u64, &[u8])],
+    modules: &[(u64, u32, &str)],
+    info: &[(u64, u64, u32)],
+    threads: &[(u32, u64)],
+) -> Vec<u8> {
     let mut names: Vec<Vec<u8>> = Vec::new();
     for (_, _, module_name) in modules {
         let mut name = Vec::new();
@@ -93,7 +108,7 @@ pub fn minidump_with_info(
         names.push(name);
     }
 
-    let stream_count = if info.is_empty() { 3u32 } else { 4 };
+    let stream_count = 3u32 + u32::from(!info.is_empty()) + u32::from(!threads.is_empty());
     let dir_rva = 32u32;
     let body_rva = dir_rva + stream_count * 12;
 
@@ -111,7 +126,10 @@ pub fn minidump_with_info(
     let info_rva = name_rva + names_len as u32;
     let info_size = if info.is_empty() { 0 } else { 16 + 48 * info.len() as u32 };
 
-    let mut f = vec![0u8; (info_rva + info_size) as usize];
+    let thread_rva = info_rva + info_size;
+    let thread_size = if threads.is_empty() { 0 } else { 4 + 48 * threads.len() as u32 };
+
+    let mut f = vec![0u8; (thread_rva + thread_size) as usize];
     put32(&mut f, 0, MDMP);
     put32(&mut f, 4, MDMP_VERSION);
     put32(&mut f, 8, stream_count);
@@ -175,6 +193,18 @@ pub fn minidump_with_info(
             put32(&mut f, e + 32, 0x1000); // MEM_COMMIT
             put32(&mut f, e + 36, protect);
             put32(&mut f, e + 40, 0x2_0000); // MEM_PRIVATE
+        }
+    }
+    if !threads.is_empty() {
+        let entry = dir_rva as usize + 12 * (3 + usize::from(!info.is_empty()));
+        put32(&mut f, entry, THREAD_LIST_STREAM);
+        put32(&mut f, entry + 4, thread_size);
+        put32(&mut f, entry + 8, thread_rva);
+        put32(&mut f, thread_rva as usize, threads.len() as u32);
+        for (i, &(id, teb)) in threads.iter().enumerate() {
+            let t = thread_rva as usize + 4 + i * 48;
+            put32(&mut f, t, id);
+            put64(&mut f, t + 16, teb);
         }
     }
     f

@@ -209,6 +209,7 @@ pub(crate) fn open(folder: &Path, cancel: &Cancel) -> Result<Opened, ImageError>
         bytes_read,
     )
     .with_import_views(import_views);
+    let _ = dump.process.set(snap.clone());
     let meta = DumpMeta { snapshot: Some(Box::new(info)), ..DumpMeta::default() };
     Ok(Opened { dump, sections: built.sections, modules, meta, diagnostics, seeds })
 }

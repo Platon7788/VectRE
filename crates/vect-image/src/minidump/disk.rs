@@ -67,6 +67,7 @@ pub(super) fn with_disk_images(
         }
     };
     let view = snapshot.memory(OriginSet::IMAGE_STATIC);
+    let _ = dump.process.set(snapshot.clone());
     let mut captured: Vec<(u64, u64)> = sections.iter().map(|s| (s.start, s.end)).collect();
     captured.sort_unstable();
     let mut out = Vec::with_capacity(headerless.len());

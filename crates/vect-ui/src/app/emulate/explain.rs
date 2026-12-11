@@ -40,6 +40,7 @@ pub(super) fn stop_label(loc: Locale, stop: &Stop) -> String {
         Stop::UnmappedAccess { .. } => Key::EmulateUnmapped,
         Stop::UnsupportedInstruction { .. } => Key::EmulateUnsupported,
         Stop::UnmodelledImport { .. } | Stop::UnboundSlot { .. } => Key::EmulateImport,
+        Stop::HandlerLoop { .. } => Key::EmulateHandlerLoop,
         _ => Key::EmulateOtherStop,
     };
     loc.t(key).to_owned()
@@ -120,6 +121,20 @@ pub(super) fn cause_text(loc: Locale, cause: &Cause, bits: u32) -> (String, Opti
                 None,
             )
         }
+        Cause::NotCaptured { address, access } => (
+            loc.t(Key::EmuCauseNotCaptured)
+                .replace("{access}", access_word(loc, access))
+                .replace("{address}", &addr(*address)),
+            None,
+        ),
+        Cause::HandlerLoop { code, fault, handler, repeats } => (
+            loc.t(Key::EmuCauseHandlerLoop)
+                .replace("{code}", &vect_image::exception_label(*code))
+                .replace("{address}", &addr(*fault))
+                .replace("{handler}", &addr(*handler))
+                .replace("{repeats}", &repeats.to_string()),
+            None,
+        ),
         Cause::Steps { limit } => {
             (loc.t(Key::EmuCauseSteps).replace("{limit}", &group(*limit)), None)
         }

@@ -14,7 +14,7 @@ mod stop;
 mod trail;
 
 pub use build::{Context, build};
-pub use diagnosis::{CallShape, Cause, Diagnosis, Hint, Slot, marker};
+pub use diagnosis::{CallShape, Cause, Diagnosis, Hint, Slot, Space, marker};
 pub use rows::{Quality, Row, Section, Value};
 pub use stop::{Stop, budget_reason};
 pub use trail::{LoggedCall, MAX_CALL_LOG, MAX_WRITE_BYTES, MAX_WRITE_LIST, WrittenRange};
@@ -53,6 +53,26 @@ pub struct Exact {
     /// Why the run stopped, in terms of what to change for the next one;
     /// `None` when the stop says it all.
     pub diagnosis: Option<Diagnosis>,
+    /// The dump's process the call ran in; `None` for a PE alone.
+    pub process: Option<ProcessContext>,
+}
+
+/// A call in a dump's process: the thread whose TEB, stack world and
+/// environment the guest sees, and how rdex proved its TEB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessContext {
+    /// The thread id, as the dump lists it.
+    pub thread: u32,
+    /// Its TEB in the call's world.
+    pub teb: u64,
+    /// `listed`, `wow64_sibling`, `listed_width_proven_by_other_threads`,
+    /// `declared_by_producer`, `unverified` or `unrecognised`.
+    pub teb_proof: &'static str,
+    /// The base of the module the function is in.
+    pub module_base: u64,
+    /// Heaps of the dump the heap API answers for (0: the walk found none
+    /// or was not available).
+    pub heaps: u64,
 }
 
 const GPR64: [&str; 16] = [
@@ -212,6 +232,10 @@ pub struct Registers {
     pub gpr: Vec<u64>,
     pub rip: u64,
     pub rflags: u64,
+    /// What rdex added to every unset marker of this run: 0, unless the
+    /// process maps the plain markers' range (a dump), then the first
+    /// multiple of 16 MiB that leaves them all unmapped.
+    pub sentinel_base: u64,
 }
 
 impl Registers {
@@ -291,6 +315,7 @@ impl Report {
                     returned: used(80, 1 << 16),
                     calls_listed: used(4, 1024),
                 },
+                process: None,
                 coverage: Coverage {
                     distinct: 12,
                     in_code: 11,
@@ -355,7 +380,12 @@ impl Report {
                     }],
                     cut: 0,
                 },
-                registers: Registers { gpr: vec![0; 8], rip: 0x401050, rflags: 0x246 },
+                registers: Registers {
+                    gpr: vec![0; 8],
+                    rip: 0x401050,
+                    rflags: 0x246,
+                    sentinel_base: 0,
+                },
                 diagnosis: Some(Diagnosis {
                     cause: Cause::Unset {
                         address: 0x5EED_010C,
