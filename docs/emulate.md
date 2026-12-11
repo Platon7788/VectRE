@@ -138,7 +138,9 @@ rdex models run on, a fault or `int3` goes to the process's own
 `KiUserExceptionDispatcher` as the kernel sends it (so the dump's SEH
 handlers run as captured, and such runs have no `handler_loop`), and any
 other service stops the run by its own name (`guest_environment`,
-`stop.service`).
+`stop.service`). `NtQueryInformationProcess(ProcessVmCounters)` is answered from the
+dump's own counters (`ProcessVmCountersStream`) when the dump has them;
+without them it stops by name with `stop.class` 3.
 
 Which `this` to pass to a method: `vectre receivers dump.dmp <method>` (MCP
 `receivers`) lists the objects of the dump's object census the method can
@@ -221,7 +223,8 @@ grouped by section:
   image's code (self-modifying code). The first 64 ranges follow as
   `writes.range` rows: address, length, region (`heap`, `image`,
   `own_frame`, `buffer`, …) with `section=` for the image and `buffer=`
-  for a buffer argument, who wrote last (`guest` or `api`), `freed` or
+  for a buffer argument, who wrote last (`guest`; `api`, a call's answer; `exception`, the record,
+  context and dispatcher frame an exception's delivery lays on the stack), `freed` or
   `rewritten`, and the longest ASCII or UTF-16LE string in the bytes
   (`ascii:"…"`, `utf16:"…"`, four characters or more) — a decryptor's
   output shows here (`writes.list_cut` counts listed ranges past the 64).
