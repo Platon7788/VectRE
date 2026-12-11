@@ -33,6 +33,8 @@ mod probe;
 mod registry;
 mod rows;
 mod split;
+#[cfg(test)]
+mod test_api;
 
 /// Сплиттер хаба для тестов: доля по умолчанию, ‰.
 #[cfg(test)]
@@ -316,7 +318,12 @@ impl ProjectModalState {
     }
 
     /// Список образов проектов изменился — перечитать при показе.
+    /// Во время плана — нет: конец плана забывает их один раз, а не каждый
+    /// ответ писателя перечитывает все раскрытые проекты.
     pub fn forget_peeks(&mut self) {
+        if self.exec.is_some() {
+            return;
+        }
         self.peeks.clear();
         self.peeks_gen += 1;
     }
@@ -534,6 +541,22 @@ impl ProjectModalState {
     /// полёте: его действие, успех и эффекты.
     pub fn exec_reply(&mut self, tag: u64, outcome: Result<(), &str>) -> Option<Claim> {
         self.exec.as_mut()?.reply(tag, outcome)
+    }
+
+    /// Ответ шага «добавить» по файлу ([`Exec::reply_parts`]).
+    pub fn exec_reply_parts(
+        &mut self,
+        tag: u64,
+        parts: &[(PathBuf, Result<(), String>)],
+    ) -> Option<Claim> {
+        self.exec.as_mut()?.reply_parts(tag, parts)
+    }
+
+    /// Файлы шага в полёте, отказанные до отправки ([`Exec::refuse_parts`]).
+    pub fn exec_refuse_parts(&mut self, refused: Vec<(PathBuf, String)>) {
+        if let Some(exec) = self.exec.as_mut() {
+            exec.refuse_parts(refused);
+        }
     }
 
     /// Поиск по всем проектам ещё читает их списки: `(прочитано, всего)`.

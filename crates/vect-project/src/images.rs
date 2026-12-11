@@ -17,17 +17,28 @@ impl Project {
     /// Сырой регион без ответа «база и разрядность» — отказ: такую запись не
     /// прочитать.
     pub fn add_prepared(&self, image: &PreparedImage) -> Result<u64, Error> {
-        if image.kind == ImageKind::Region && image.region.is_none() {
-            return Err(Error::MissingPath(format!(
-                "{}: the base and bitness of this raw region are not known",
-                image.path
-            )));
+        let ids = self.add_prepared_many(std::slice::from_ref(image))?;
+        ids.first().copied().ok_or_else(|| Error::NotAVectre("no image id written".into()))
+    }
+
+    /// Записать подготовленные образы одной транзакцией (одна фиксация на
+    /// диск на всех), номера — в порядке `images`. Сырой регион без ответа
+    /// — отказ всей записи: проверяйте [`PreparedImage::recordable`] до.
+    ///
+    /// # Errors
+    /// Сырой регион без ответа; запись проекта не удалась.
+    pub fn add_prepared_many(&self, images: &[PreparedImage]) -> Result<Vec<u64>, Error> {
+        for image in images {
+            image.recordable()?;
         }
         let txn = self.write()?;
-        let kind = image.kind.record_text(image.region);
-        let id = insert_image(&txn, &image.path, &kind, image.pdb.as_deref(), &image.sha256)?;
+        let mut ids = Vec::with_capacity(images.len());
+        for image in images {
+            let kind = image.kind.record_text(image.region);
+            ids.push(insert_image(&txn, &image.path, &kind, image.pdb.as_deref(), &image.sha256)?);
+        }
         txn.commit().map_err(Error::from_redb)?;
-        Ok(id)
+        Ok(ids)
     }
 
     /// Файл образа `image_id` теперь — `image`: записывается его путь. Только то
@@ -206,6 +217,21 @@ pub struct PreparedImage {
 }
 
 impl PreparedImage {
+    /// Можно ли записать образ: у сырого региона нужен ответ «база и
+    /// разрядность» — без него запись не прочитать.
+    ///
+    /// # Errors
+    /// Сырой регион без ответа.
+    pub fn recordable(&self) -> Result<(), Error> {
+        if self.kind == ImageKind::Region && self.region.is_none() {
+            return Err(Error::MissingPath(format!(
+                "{}: the base and bitness of this raw region are not known",
+                self.path
+            )));
+        }
+        Ok(())
+    }
+
     /// Образ, уже захешированный вызывающим (вкладка GUI знает путь, вид и
     /// sha256 с открытия): файл не читается — вызывающий ручается за хеш.
     ///

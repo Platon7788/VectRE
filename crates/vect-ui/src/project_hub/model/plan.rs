@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use super::apply::{apply, base_view};
 use super::{
-    Action, Base, Deletion, Effect, FreeEntry, Op, Plan, Reject, SamplesView, Seq, Src, Step, View,
-    file_label, project_label, same_path, unix_now,
+    Action, AddItem, Base, Deletion, Effect, FreeEntry, Op, Plan, Reject, SamplesView, Seq, Src,
+    Step, View, file_label, project_label, same_path, unix_now,
 };
 use crate::worker::ProjectFileOp;
 
@@ -301,11 +301,23 @@ impl Plan {
                         Src::Free => vec![Effect::FreeRemove(meta.path.clone())],
                         Src::File | Src::Stored { .. } => Vec::new(),
                     };
-                    steps.push(Step {
-                        action: Some(Action::Add { project: to.clone(), path: meta.path.clone() }),
-                        on_ok,
+                    let item = AddItem {
+                        path: meta.path.clone(),
                         label: format!("{} → {}", meta.name(), project_label(to)),
-                    });
+                        on_ok,
+                    };
+                    // Подряд в один проект — один шаг: хеши параллельно,
+                    // одна запись на все файлы.
+                    match steps.last_mut().and_then(|s| s.action.as_mut()) {
+                        Some(Action::Add { project, items }) if same_path(project, to) => {
+                            items.push(item);
+                        }
+                        _ => steps.push(Step {
+                            action: Some(Action::Add { project: to.clone(), items: vec![item] }),
+                            on_ok: Vec::new(),
+                            label: project_label(to),
+                        }),
+                    }
                 }
                 Op::Detach { project, image_id, meta } => steps.push(Step {
                     action: Some(Action::Remove { project: project.clone(), image_id: *image_id }),

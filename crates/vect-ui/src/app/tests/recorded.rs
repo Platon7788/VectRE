@@ -186,7 +186,7 @@ fn a_moved_sample_is_asked_about_or_opened_where_the_user_opened_it() {
 fn a_recorded_path_is_never_added_to_a_project_wherever_it_lies() {
     let project = project_file("none");
     let path = odd("free.exe");
-    let add = project_hub::Action::Add { project, path: path.clone() };
+    let add = project_hub::Action::add_one(project, path.clone());
     for released in [false, true] {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
@@ -212,7 +212,7 @@ fn a_file_the_user_opened_is_added_to_a_project_without_a_question() {
     let mut app = app_with_sample("mine", path.clone());
     let image = crate::view::ImageTab { path: path.clone(), ..scratch_tab("mine.exe") };
     app.handle_msg(Msg::OpenedScratch { image });
-    let add = project_hub::Action::Add { project: project_file("none"), path: path.clone() };
+    let add = project_hub::Action::add_one(project_file("none"), path.clone());
     app.project_modal.exec_for_test(vec![add]);
     app.drive_hub();
     assert!(app.project_modal.inflight_tag().is_some(), "sent to the writer");

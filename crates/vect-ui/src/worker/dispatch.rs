@@ -20,7 +20,7 @@ use crate::project_writer::Session;
 pub(super) fn is_project_job(job: &Job) -> bool {
     match job {
         Job::Open { path } => is_vectre_path(path),
-        // `AddImage` — на пуле: хеш образа не держит ни файл, ни писателя
+        // `AddImage(s)` — на пуле: хеш образа не держит ни файл, ни писателя
         // (RV-D 15); запись — короткий вызов писателя.
         Job::RemoveImage { .. }
         | Job::MoveImage { .. }
@@ -345,6 +345,7 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
     match job {
         Job::Open { .. } => zone!("job::open", category = "job"),
         Job::AddImage { .. } => zone!("job::add_image", category = "job"),
+        Job::AddImages { .. } => zone!("job::add_images", category = "job"),
         Job::RelocateImage { .. } => zone!("job::relocate_image", category = "job"),
         Job::RemoveImage { .. } => zone!("job::remove_image", category = "job"),
         Job::MoveImage { .. } => zone!("job::move_image", category = "job"),
@@ -516,6 +517,7 @@ pub(super) fn panic_fallback(job: &Job) -> PanicFallback {
     match job {
         Job::Open { .. }
         | Job::AddImage { .. }
+        | Job::AddImages { .. }
         | Job::RelocateImage { .. }
         | Job::RemoveImage { .. }
         | Job::MoveImage { .. } => PanicFallback::OpenFailed,

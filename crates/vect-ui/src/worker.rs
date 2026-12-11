@@ -34,6 +34,7 @@ mod names_parity_test;
 mod neighbour_names_test;
 mod opened;
 mod perf;
+mod project_add;
 mod project_delete;
 mod project_jobs;
 mod protocol;

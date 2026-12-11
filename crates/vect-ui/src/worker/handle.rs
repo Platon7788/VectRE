@@ -10,9 +10,9 @@ use super::discovery::{cached_rows, load_functions, stopped_discovery};
 use super::dispatch::{emit_progress, is_project_job};
 use super::name_views::{View, name_view};
 use super::opened::{open_slot_with, slot_for};
+use super::project_add::{add_image_to_project, add_images_to_project};
 use super::project_jobs::{
-    add_image_to_project, file_image_id, load_user_seeds, open_scratch, relocate_image,
-    try_load_function_index,
+    file_image_id, load_user_seeds, open_scratch, relocate_image, try_load_function_index,
 };
 use super::protocol::{Job, Msg};
 use super::slots::Slots;
@@ -61,6 +61,33 @@ pub(super) fn handle_job(
                 Ok((image, existed)) => Msg::AddedImage { image, existed, project: project_path },
                 Err(refusal) => refusal.into_msg(path, Some(project_path)),
             }
+        }
+        Job::AddImages { project: project_path, paths } => {
+            let progress = |done: usize, total: usize| {
+                let _ = emit_progress(
+                    msgs,
+                    &wake,
+                    AnalysisTask::Open,
+                    AnalysisPhase::Reading,
+                    Some(done as f32 / total.max(1) as f32),
+                    format!("{done} / {total}"),
+                );
+            };
+            let added = add_images_to_project(project, &project_path, &paths, &progress);
+            let parts = paths
+                .into_iter()
+                .zip(added)
+                .map(|(path, added)| {
+                    let msg = match added {
+                        Ok((image, existed)) => {
+                            Msg::AddedImage { image, existed, project: project_path.clone() }
+                        }
+                        Err(refusal) => refusal.into_msg(path.clone(), Some(project_path.clone())),
+                    };
+                    (path, msg)
+                })
+                .collect();
+            Msg::AddedImages { parts }
         }
         Job::RelocateImage { project: file, image_id, path } => {
             Msg::ImageRelocated { result: relocate_image(project, &file, image_id, &path) }

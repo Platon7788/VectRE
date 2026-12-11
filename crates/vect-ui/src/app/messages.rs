@@ -143,6 +143,13 @@ impl App {
                 // DUP-1: образец уже открыт — его вкладка (`one_tab`).
                 let _ = self.opened_scratch(image, false);
             }
+            // Ответ шага хаба, пришедший без его метки (шаг уже снят): каждый
+            // файл — как отдельный ответ.
+            Msg::AddedImages { parts } => {
+                for (_, part) in parts {
+                    self.handle_msg(part);
+                }
+            }
             Msg::AddedImage { image, existed, project } => {
                 self.analysis.finish();
                 self.error = None;
@@ -683,6 +690,7 @@ pub(super) fn job_image(job: &Job) -> Option<u64> {
         | Job::Agent { image_id, .. } => Some(*image_id),
         Job::Open { .. }
         | Job::AddImage { .. }
+        | Job::AddImages { .. }
         | Job::RelocateImage { .. }
         | Job::RemoveImage { .. }
         | Job::MoveImage { .. }
@@ -751,6 +759,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::OpenFailed { .. }
         | Msg::RegionAsk { .. }
         | Msg::AddedImage { .. }
+        | Msg::AddedImages { .. }
         | Msg::ImageRelocated { .. }
         | Msg::KnowledgeDone { .. }
         | Msg::KnowledgeKept { .. }

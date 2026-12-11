@@ -17,7 +17,9 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::model::{Action, Effect, Step};
+use std::path::PathBuf;
+
+use super::model::{Action, AddItem, Effect, Step};
 
 /// Бит метки задания хаба (в поле эпохи задания/ответа воркера).
 pub const HUB_TAG: u64 = 1 << 62;
@@ -60,18 +62,36 @@ pub struct Claim {
 pub struct Exec {
     steps: VecDeque<Step>,
     inflight: Option<(u64, Step)>,
+    /// Файлы шага в полёте, отказанные до отправки (App, выбор пути).
+    refused: Vec<(PathBuf, String)>,
     total: usize,
     done: usize,
     errors: Vec<String>,
+}
+
+/// Сколько единиц хода в шаге: у «добавить» — по файлу.
+fn weight(step: &Step) -> usize {
+    match &step.action {
+        Some(Action::Add { items, .. }) => items.len().max(1),
+        _ => 1,
+    }
+}
+
+fn items_of(step: &Step) -> &[AddItem] {
+    match &step.action {
+        Some(Action::Add { items, .. }) => items,
+        _ => &[],
+    }
 }
 
 impl Exec {
     #[must_use]
     pub fn new(steps: Vec<Step>) -> Self {
         Self {
-            total: steps.len(),
+            total: steps.iter().map(weight).sum(),
             steps: steps.into(),
             inflight: None,
+            refused: Vec::new(),
             done: 0,
             errors: Vec::new(),
         }
@@ -109,7 +129,7 @@ impl Exec {
         };
         match step.action.clone() {
             None => {
-                self.done += 1;
+                self.done += weight(&step);
                 Next::Effects(step.on_ok)
             }
             Some(action) => {
@@ -128,14 +148,68 @@ impl Exec {
         }
         let (_, step) = self.inflight.take()?;
         let action = step.action.clone()?;
-        self.done += 1;
+        self.done += weight(&step);
+        self.refused.clear();
         Some(match outcome {
-            Ok(()) => Claim { action, ok: true, effects: step.on_ok },
+            Ok(()) => {
+                let mut effects = step.on_ok.clone();
+                effects.extend(items_of(&step).iter().flat_map(|i| i.on_ok.iter().cloned()));
+                Claim { action, ok: true, effects }
+            }
             Err(err) => {
-                self.errors.push(format!("{}: {err}", step.label));
+                match items_of(&step) {
+                    [] => self.errors.push(format!("{}: {err}", step.label)),
+                    items => {
+                        self.errors.extend(items.iter().map(|i| format!("{}: {err}", i.label)))
+                    }
+                }
                 Claim { action, ok: false, effects: Vec::new() }
             }
         })
+    }
+
+    /// Файлы шага в полёте, которые App отказал до отправки, — их ответы
+    /// придут с ответом шага ([`Self::reply_parts`]).
+    pub fn refuse_parts(&mut self, refused: Vec<(PathBuf, String)>) {
+        self.refused = refused;
+    }
+
+    /// Ответ шага «добавить» по файлу: эффекты — у добавленных, ошибки — у
+    /// остальных (и у тех, на кого ответа нет). `None` — не метка шага в полёте.
+    pub fn reply_parts(
+        &mut self,
+        tag: u64,
+        parts: &[(PathBuf, Result<(), String>)],
+    ) -> Option<Claim> {
+        if self.inflight_tag() != Some(tag) {
+            return None;
+        }
+        let (_, step) = self.inflight.take()?;
+        let action = step.action.clone()?;
+        self.done += weight(&step);
+        let refused = std::mem::take(&mut self.refused);
+        let answer = |path: &PathBuf| -> Result<(), String> {
+            let same = |p: &PathBuf| super::model::same_path(p, path);
+            if let Some((_, why)) = refused.iter().find(|(p, _)| same(p)) {
+                return Err(why.clone());
+            }
+            match parts.iter().find(|(p, _)| same(p)) {
+                Some((_, r)) => r.clone(),
+                None => Err("no answer from the project writer".into()),
+            }
+        };
+        let mut effects = step.on_ok.clone();
+        let mut ok = false;
+        for item in items_of(&step) {
+            match answer(&item.path) {
+                Ok(()) => {
+                    ok = true;
+                    effects.extend(item.on_ok.iter().cloned());
+                }
+                Err(err) => self.errors.push(format!("{}: {err}", item.label)),
+            }
+        }
+        Some(Claim { action, ok, effects })
     }
 }
 
@@ -147,10 +221,11 @@ mod tests {
     use std::path::PathBuf;
 
     fn add(project: &str, path: &str, on_ok: Vec<Effect>) -> Step {
+        let item = AddItem { path: path.into(), label: path.into(), on_ok };
         Step {
-            action: Some(Action::Add { project: project.into(), path: path.into() }),
-            on_ok,
-            label: path.into(),
+            action: Some(Action::Add { project: project.into(), items: vec![item] }),
+            on_ok: Vec::new(),
+            label: project.into(),
         }
     }
 
@@ -234,5 +309,45 @@ mod tests {
         assert!(exec.reply(t1, Ok(())).is_none(), "a late reply of the first step");
         assert!(exec.reply(t2, Ok(())).is_some());
         assert_eq!(exec.into_errors(), ["A: denied"]);
+    }
+
+    /// Подряд добавленные файлы — один шаг: эффекты — у добавленных, ошибки
+    /// — у отказанных писателем, у отказанных до отправки и у тех, на кого
+    /// ответа нет; ход — по файлу.
+    #[test]
+    fn an_add_step_is_answered_per_file() {
+        let item = |path: &str| AddItem {
+            path: path.into(),
+            label: path.into(),
+            on_ok: vec![Effect::FreeRemove(path.into())],
+        };
+        let items = vec![item("/b/a.exe"), item("/b/b.exe"), item("/b/c.exe"), item("/b/d.exe")];
+        let step = Step {
+            action: Some(Action::Add { project: "/p/B.vectre".into(), items }),
+            on_ok: Vec::new(),
+            label: "B".into(),
+        };
+        let mut exec = Exec::new(vec![step]);
+        assert_eq!(exec.progress(), (0, 4), "progress counts files");
+        let (tag, _) = send(&mut exec);
+        exec.refuse_parts(vec![(PathBuf::from("/b/c.exe"), "a recorded path".into())]);
+        let parts = vec![
+            (PathBuf::from("/B/A.EXE"), Ok(())),
+            (PathBuf::from("/b/b.exe"), Err("not a PE".to_owned())),
+        ];
+        assert!(exec.reply_parts(tag + 1, &parts).is_none(), "not this step's tag");
+        let claim = exec.reply_parts(tag, &parts).expect("ours");
+        assert!(claim.ok);
+        assert_eq!(claim.effects, vec![Effect::FreeRemove("/b/a.exe".into())]);
+        assert_eq!(exec.next(), Next::Done);
+        assert_eq!(exec.progress(), (4, 4));
+        assert_eq!(
+            exec.errors(),
+            [
+                "/b/b.exe: not a PE",
+                "/b/c.exe: a recorded path",
+                "/b/d.exe: no answer from the project writer"
+            ]
+        );
     }
 }

@@ -292,9 +292,11 @@ pub enum Effect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     File(ProjectFileOp),
+    /// Добавить файлы в проект одним заданием (`Job::AddImages`): подряд
+    /// идущие добавления в один проект — один шаг, ответ — по файлу.
     Add {
         project: PathBuf,
-        path: PathBuf,
+        items: Vec<AddItem>,
     },
     Remove {
         project: PathBuf,
@@ -306,6 +308,24 @@ pub enum Action {
         image_id: u64,
         to: PathBuf,
     },
+}
+
+/// Файл шага «добавить»: путь, подпись в ошибке, эффекты, если он добавлен.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddItem {
+    pub path: PathBuf,
+    pub label: String,
+    pub on_ok: Vec<Effect>,
+}
+
+#[cfg(test)]
+impl Action {
+    /// Добавить один файл без эффектов, подпись — его путь.
+    #[must_use]
+    pub fn add_one(project: PathBuf, path: PathBuf) -> Self {
+        let item = AddItem { label: path.display().to_string(), path, on_ok: Vec::new() };
+        Self::Add { project, items: vec![item] }
+    }
 }
 
 /// Шаг исполнения плана.

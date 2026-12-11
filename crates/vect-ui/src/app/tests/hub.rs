@@ -53,7 +53,7 @@ fn hub_steps_touch_only_their_project_and_a_failed_step_keeps_the_hub_open() {
     assert!(!app.project_open, "all steps done — the hub closes");
 
     app.project_open = true;
-    let add = project_hub::Action::Add { project: other.clone(), path: "C:/x/b.exe".into() };
+    let add = project_hub::Action::add_one(other.clone(), "C:/x/b.exe".into());
     app.project_modal.exec_for_test(vec![add]);
     app.drive_hub();
     let tag = app.project_modal.inflight_tag().expect("the add in flight");
