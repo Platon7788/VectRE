@@ -231,6 +231,44 @@ impl App {
         self.emulation.poll();
     }
 
+    /// Снимки: прогнать функцию (`None` — точку входа образа) сразу, без
+    /// формы, с умолчаниями и открыть
+    /// окно результата на вкладке `page` (0 — Сводка, 2 — Память с первой
+    /// строкой). `false` — функции нет или прогон отказан.
+    #[cfg(feature = "test-harness")]
+    pub(crate) fn harness_emulation_result(
+        &mut self,
+        image_id: u64,
+        entry: Option<u64>,
+        page: u8,
+    ) -> bool {
+        let Some(entry) =
+            entry.or_else(|| self.slot_images.get(&image_id).and_then(|i| i.entry_point()))
+        else {
+            return false;
+        };
+        let Some(target) = self.emulation_target(image_id, entry) else { return false };
+        let request = Request { entry, abi: None, args: Vec::new(), steps: DEFAULT_STEPS };
+        let Ok(limits) =
+            RequestedLimits { instructions: Some(DEFAULT_STEPS), ..Default::default() }.validate()
+        else {
+            return false;
+        };
+        let answer = if target.image.is_dump() {
+            run_dump_with_limits(&target.image, DumpRun::default(), request.clone(), limits, None)
+        } else {
+            run_image_with_limits(&target.image, request.clone(), limits, None)
+        };
+        let Ok(outcome) = answer else { return false };
+        self.emulation.views.clear();
+        self.emulation.next_view += 1;
+        let mut view =
+            RunView::new(self.emulation.next_view, target, request, limits, outcome, false);
+        view.harness_page(page);
+        self.emulation.views.push(view);
+        true
+    }
+
     #[cfg(feature = "test-harness")]
     pub(crate) fn harness_approve_emulation(&mut self) -> bool {
         if self.emulation.pending.is_none() {

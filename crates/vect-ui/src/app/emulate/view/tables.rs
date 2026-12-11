@@ -11,7 +11,7 @@ use vect_image::Image;
 use vect_image::emulate::Report;
 use vect_image::emulate::report::{Slot, marker};
 
-use super::super::explain::{offset_text, slot_text};
+use super::super::explain::{offset_text, place, slot_text};
 use crate::i18n::{Key, Locale};
 use crate::vtable::{dim_cell, filter_matches};
 
@@ -50,7 +50,8 @@ impl Cx<'_> {
     }
 
     /// Куда ведёт строка (двойной клик, Enter): место вызова, начало
-    /// диапазона, адрес исключения, значение регистра — если оно в образе.
+    /// диапазона, адрес исключения, значение регистра — если у образа
+    /// есть байт по нему (листинг его покажет).
     pub(super) fn jump_of(&self, ix: Ix) -> Option<u64> {
         let i = ix.0 as usize;
         let x = &self.report.exact;
@@ -60,16 +61,16 @@ impl Cx<'_> {
             Table::Exceptions => x.exceptions.handlers.get(i)?.fault,
             Table::Registers => self.register(i)?.1,
         };
-        self.section_of(va).is_some().then_some(va)
+        self.image.bytes_at(va, 1).is_some().then_some(va)
     }
 
-    /// Секция образа, в которой лежит `va`.
-    pub(super) fn section_of(&self, va: u64) -> Option<&str> {
-        self.image.sections().iter().find(|s| s.contains(va)).map(|s| s.name.as_str())
+    /// Адрес по разрядности образа, как в листинге и таблицах приложения.
+    fn va(&self, va: u64) -> String {
+        crate::shell::format_va(va, self.bits)
     }
 
     /// Регистр строки `i`: имя и значение (`rip`, `rflags` — последние).
-    fn register(&self, i: usize) -> Option<(&'static str, u64)> {
+    pub(super) fn register(&self, i: usize) -> Option<(&'static str, u64)> {
         let r = &self.report.exact.registers;
         let n = r.gpr.len();
         match i {
@@ -84,7 +85,7 @@ impl Cx<'_> {
     }
 
     /// Что значит значение регистра строки `i`.
-    fn register_meaning(&self, i: usize, value: u64) -> String {
+    pub(super) fn register_meaning(&self, i: usize, value: u64) -> String {
         let r = &self.report.exact.registers;
         let loc = self.loc;
         if i == r.gpr.len() + 1 {
@@ -107,11 +108,11 @@ impl Cx<'_> {
         if i == r.gpr.len() {
             out.push_str(loc.t(Key::EmuRegInstruction));
         }
-        if let Some(section) = self.section_of(value) {
+        if let Some(place) = place(self.image, value) {
             if !out.is_empty() {
                 out.push_str(" · ");
             }
-            out.push_str(&loc.t(Key::EmuRegInImage).replace("{section}", section));
+            out.push_str(&loc.t(Key::EmuRegInImage).replace("{section}", &place));
         }
         out
     }
@@ -142,11 +143,12 @@ fn model_label(loc: Locale, model: &str) -> &'static str {
         "dispatcher" => Key::EmuModelDispatcher,
         "crt_contract" => Key::EmuModelCrt,
         "unchecked" => Key::EmuModelUnchecked,
+        "captured" => Key::EmuModelCaptured,
         _ => Key::EmuModelUnmodelled,
     })
 }
 
-fn region_label(loc: Locale, region: &str) -> &'static str {
+pub(super) fn region_label(loc: Locale, region: &str) -> &'static str {
     loc.t(match region {
         "heap" => Key::EmuRegionHeap,
         "image" => Key::EmuRegionImage,
@@ -156,7 +158,7 @@ fn region_label(loc: Locale, region: &str) -> &'static str {
         "peb" => Key::EmuRegionPeb,
         "scratch" => Key::EmuRegionScratch,
         "buffer" => Key::EmuRegionBuffer,
-        _ => Key::EmulateOtherStop,
+        _ => Key::EmuEndOther,
     })
 }
 
@@ -212,7 +214,7 @@ pub(super) fn columns(table: Table, loc: Locale, bits: u32) -> Vec<ColumnDef> {
         Table::Writes => vec![
             hex(Key::EmuColAddress),
             num(Key::EmuColLength),
-            ColumnDef::new(loc.t(Key::EmuColWhere)).min(140.0),
+            ColumnDef::new(loc.t(Key::EmuColWhere)).min(220.0),
             ColumnDef::new(loc.t(Key::EmuColWho)).min(70.0),
             ColumnDef::new(loc.t(Key::EmuColString)).stretch(1.0).min(160.0).mono(true),
         ],
@@ -225,7 +227,7 @@ pub(super) fn columns(table: Table, loc: Locale, bits: u32) -> Vec<ColumnDef> {
         ],
         Table::Registers => vec![
             ColumnDef::new(loc.t(Key::EmuColRegister)).min(70.0).mono(true).hideable(false),
-            crate::vtable::hex_column(loc.t(Key::EmuColValue), 16),
+            crate::vtable::hex_column(loc.t(Key::EmuColValue), digits),
             ColumnDef::new(loc.t(Key::EmuColMeaning)).stretch(1.0).min(160.0),
         ],
     }
@@ -242,7 +244,7 @@ impl TableRowCtx<Cx<'_>> for Ix {
                 let Some(c) = x.calls.log.get(i) else { return };
                 let _ = match col {
                     C_STEP => write!(out, "{}", c.step),
-                    C_SITE => write!(out, "{:#x}", c.call_site),
+                    C_SITE => write!(out, "{}", cx.va(c.call_site)),
                     C_API => match &c.library {
                         Some(lib) => write!(out, "{}!{}", lib.display(), c.name.display()),
                         None => write!(out, "{}", c.name.display()),
@@ -251,9 +253,16 @@ impl TableRowCtx<Cx<'_>> for Ix {
                         let args: Vec<String> = c.args.iter().map(|a| format!("{a:#x}")).collect();
                         write!(out, "{}", args.join(", "))
                     }
-                    C_RESULT => match c.returned {
-                        Some(v) => write!(out, "{v:#x}"),
-                        None => write!(out, "—"),
+                    C_RESULT => match (c.returned, c.captured) {
+                        (Some(v), _) => write!(out, "{v:#x}"),
+                        (None, Some(target)) => {
+                            write!(
+                                out,
+                                "{}",
+                                loc.t(Key::EmuCapturedRuns).replace("{target}", &cx.va(target))
+                            )
+                        }
+                        (None, None) => write!(out, "—"),
                     },
                     C_MODEL => write!(out, "{}", model_label(loc, c.model)),
                     _ => Ok(()),
@@ -262,12 +271,14 @@ impl TableRowCtx<Cx<'_>> for Ix {
             Table::Writes => {
                 let Some(w) = x.writes.list.get(i) else { return };
                 let _ = match col {
-                    W_ADDR => write!(out, "{:#x}", w.va),
+                    W_ADDR => write!(out, "{}", cx.va(w.va)),
                     W_LEN => write!(out, "{}", w.len),
                     W_WHERE => {
                         out.push_str(region_label(loc, w.region));
-                        if let Some(section) = &w.section {
-                            let _ = write!(out, " {section}");
+                        if let Some(place) = place(cx.image, w.va) {
+                            let _ = write!(out, " · {place}");
+                        } else if let Some(section) = &w.section {
+                            let _ = write!(out, " · {section}");
                         }
                         if let Some(n) = w.buffer {
                             let _ = write!(out, " #{}", u32::from(n) + 1);
@@ -296,8 +307,8 @@ impl TableRowCtx<Cx<'_>> for Ix {
                 let _ = match col {
                     E_CODE => write!(out, "0x{:08X}", h.code),
                     E_NAME => write!(out, "{}", vect_image::exception_name(h.code).unwrap_or("—")),
-                    E_AT => write!(out, "{:#x}", h.fault),
-                    E_HANDLER => write!(out, "{:#x}", h.handler),
+                    E_AT => write!(out, "{}", cx.va(h.fault)),
+                    E_HANDLER => write!(out, "{}", cx.va(h.handler)),
                     E_END => write!(out, "{}", end_label(loc, h.end)),
                     _ => Ok(()),
                 };
@@ -306,9 +317,7 @@ impl TableRowCtx<Cx<'_>> for Ix {
                 let Some((name, value)) = cx.register(i) else { return };
                 match col {
                     R_NAME => out.push_str(name),
-                    R_VALUE => {
-                        let _ = write!(out, "{value:#x}");
-                    }
+                    R_VALUE => out.push_str(&cx.va(value)),
                     R_MEANING => out.push_str(&cx.register_meaning(i, value)),
                     _ => {}
                 }

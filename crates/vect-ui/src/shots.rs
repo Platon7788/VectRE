@@ -17,6 +17,7 @@
 //! всегда 1600 × 1000 при `pixels_per_point = 1`.
 
 mod dup;
+mod emu;
 mod gpu;
 mod mp;
 mod pop;
@@ -102,6 +103,7 @@ fn all_scenes() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
         .chain(set1::SCENES)
         .chain(str2::SCENES)
         .chain(pop::SCENES)
+        .chain(emu::SCENES)
         .chain(std::iter::once(last))
 }
 
@@ -467,6 +469,7 @@ impl Stage {
                 .or_else(|| self.scene_set1(other))
                 .or_else(|| self.scene_str2(other))
                 .or_else(|| self.scene_pop(other))
+                .or_else(|| self.scene_emu(other))
             {
                 Some(done) => done,
                 None => bail!("unknown scene {other:?}"),
