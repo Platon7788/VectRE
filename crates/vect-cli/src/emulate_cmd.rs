@@ -16,15 +16,18 @@ use request::open_file;
 
 pub(crate) fn run(options: Options) -> Result<Vec<u8>> {
     let thread = options.thread;
+    let stop_at_unmodelled = options.stop_at_unmodelled;
     let (path, request, limits) = options.into_request()?;
     request.validate()?;
     let cancel = vect_db::job_flag().map(probe_from_flag);
     let observed = if is_dump(&path)? {
         let image = Image::open_path(&path).context("opening the dump")?;
         ensure!(image.is_dump() && !image.is_region(), "the dump has no process to run in");
-        run_dump_with_limits(&image, DumpRun { thread, heaps: None }, request, limits, cancel)?
+        let dump = DumpRun { thread, heaps: None, stop_at_unmodelled };
+        run_dump_with_limits(&image, dump, request, limits, cancel)?
     } else {
         ensure!(thread.is_none(), "--thread is for a dump: a PE runs alone");
+        ensure!(!stop_at_unmodelled, "--stop-at-unmodelled is for a dump: a PE always stops there");
         let bytes = open_file(&path)?;
         run_file_bytes_with_limits(bytes, request, limits, cancel)?
     };

@@ -80,6 +80,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "project_samples",
             "project_save",
             "projects",
+            "receivers",
             "regions",
             "rename",
             "samples_recent",

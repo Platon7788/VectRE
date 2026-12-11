@@ -62,8 +62,9 @@ the invariants each stage protects.
   (directly or through a stub) carries the export's name in the listing,
   cross-references, graph and C, as in the CLI and MCP.
 - **Run one function.** `vectre emulate`, the GUI's «Run function…» in the
-  Functions list and MCP (`emulate_request` with the user's approval per
-  run, or the operator-enabled `emulate_once`) execute one PE function on
+  Functions list and MCP (`emulate`, or `emulate_request` for a run the
+  user approves in the GUI) execute one function of a PE, or in a dump's
+  own process (its modules, heaps, a thread's TEB, its SEH handlers), on
   chosen arguments in a bounded guest — [docs/emulate.md](docs/emulate.md).
 - **File triage.** `vectre triage`, MCP `triage` and the GUI's «Окна ▾ → Файл»
   show the same rows: SHA-256, authentihash, imphash, Rich hash and entries,
@@ -75,7 +76,9 @@ the invariants each stage protects.
   found, why the walk ended) and where the process crashed — the GUI's Debug
   pane shows the same. `vectre objects`, MCP `objects` and the GUI's heap
   census count the live C++ objects of a dump by class (RTTI name, state,
-  proof tier), with rdex's refusals by code. x86 stacks wait on rdex.
+  proof tier), with rdex's refusals by code. `vectre receivers` and MCP
+  `receivers` list the live objects a virtual method can be called on, with
+  the `this` to pass to `vectre emulate` in the dump's process.
 
 ## Requirements
 

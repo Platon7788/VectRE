@@ -31,6 +31,7 @@ fn dialog(code: &[u8], arguments: &str, steps: u64) -> Emulation {
         entry: image.base() + u64::from(crate::pe_fixture::TEXT_RVA),
         image,
         label: "add.exe".into(),
+        stop_at_unmodelled: false,
     };
     Emulation {
         dialog: Some(Dialog {

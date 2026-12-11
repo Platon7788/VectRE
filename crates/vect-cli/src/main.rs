@@ -128,6 +128,7 @@ impl Command {
             | Command::Triage { path }
             | Command::Threads { path }
             | Command::Objects { path }
+            | Command::Receivers { path, .. }
             | Command::Regions { path, .. } => Some(path),
             Command::Project { .. } | Command::Sigdb { .. } | Command::Emulate(_) => None,
         }
@@ -317,6 +318,13 @@ enum Command {
     /// W1: перепись живых объектов C++ дампа по классам (rdex K2) — как
     /// MCP `objects` и перепись окна «Кучи» GUI. Дорого на больших дампах.
     Objects { path: String },
+    /// Живые объекты дампа, на которых можно звать виртуальный метод, с
+    /// `this` для `vectre emulate … --abi thiscall` — как MCP `receivers`.
+    Receivers {
+        path: String,
+        #[arg(value_parser = parse_addr)]
+        method: u64,
+    },
     /// MEM-1b: области кода и решение о каждой (правдоподобие, решение
     /// пользователя из `--project`): исключённая — без межпроцедурного.
     Regions {
@@ -493,6 +501,7 @@ fn run(command: Command) -> Result<()> {
         Command::Triage { path } => triage_cmd::run(&path),
         Command::Threads { path } => dump_cmd::threads(&path),
         Command::Objects { path } => dump_cmd::objects(&path),
+        Command::Receivers { path, method } => dump_cmd::receivers(&path, method),
         Command::Regions { path, project } => regions::run(&path, project.as_deref()),
         Command::Sigdb { command } => sigdb_cmd::run(command),
         Command::Project { command } => match command {

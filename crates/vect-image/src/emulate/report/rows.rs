@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use super::{
     ByModel, Calls, Cause, Coverage, Diagnosis, Exact, Exceptions, Handler, Hot, Import, LastCall,
-    Limits, LoggedCall, Registers, Report, Spent, Stamp, Steps, Stop, Timing, Used, Writes,
-    WrittenRange, gpr_name,
+    Limits, LoggedCall, Registers, Report, Spent, Stamp, Steps, Stop, Syscall, Timing, Used,
+    Writes, WrittenRange, gpr_name,
 };
 
 /// Group of rows, in display order.
@@ -228,8 +228,15 @@ fn verdict(r: &mut Rows, stop: &Stop) {
             r.exact(S, "stop.code", Value::Hex(u64::from(*code)));
             r.exact(S, "stop.depth", Value::Count(*depth));
         }
-        Stop::EnvironmentRefused { at: _, what } => {
+        Stop::EnvironmentRefused { at: _, what, syscall } => {
             r.exact(S, "stop.detail", Value::Text((*what).to_owned()));
+            if let Some(Syscall { number, gate, service }) = syscall {
+                r.exact(S, "stop.number", Value::Hex(u64::from(*number)));
+                r.exact(S, "stop.gate", Value::Text((*gate).to_owned()));
+                if let Some(service) = service {
+                    r.exact(S, "stop.service", Value::Text(service.display()));
+                }
+            }
         }
         Stop::ShimRefused { at: _, api, reason } => {
             r.exact(S, "stop.import", Value::Text(api.display()));
@@ -396,18 +403,22 @@ fn call_rows(r: &mut Rows, calls: &Calls) {
         let t = format!("{} {call_site:#x} @{step}", name.display());
         r.push(S, "calls.last_listed", Value::Text(t), cut(*calls_cut > 0));
     }
-    for LoggedCall { step, call_site, name, library, args, model, returned } in log {
+    for LoggedCall { step, call_site, name, library, args, model, returned, captured } in log {
         let mut t = format!("@{step} {call_site:#x} ");
         if let Some(lib) = library {
             let _ = write!(t, "{}!", lib.display());
         }
         let args: Vec<String> = args.iter().map(|a| format!("{a:#x}")).collect();
         let _ = write!(t, "{}({})", name.display(), args.join(", "));
-        match returned {
-            Some(v) => {
+        match (returned, captured) {
+            (Some(v), _) => {
                 let _ = write!(t, " -> {v:#x}");
             }
-            None => t.push_str(" -> none"),
+            // The call went on as the dump's own code: no value came back here.
+            (None, Some(target)) => {
+                let _ = write!(t, " -> runs {target:#x}");
+            }
+            (None, None) => t.push_str(" -> none"),
         }
         let _ = write!(t, " [{model}]");
         r.exact(S, "calls.call", Value::Text(t));
@@ -416,7 +427,7 @@ fn call_rows(r: &mut Rows, calls: &Calls) {
 }
 
 fn models(m: &ByModel) -> String {
-    let ByModel { shim, world, dispatcher, crt_contract, unchecked, unmodelled } = *m;
+    let ByModel { shim, world, dispatcher, crt_contract, unchecked, unmodelled, captured } = *m;
     let mut t = String::new();
     for (name, n) in [
         ("shim", shim),
@@ -425,6 +436,7 @@ fn models(m: &ByModel) -> String {
         ("crt", crt_contract),
         ("unchecked", unchecked),
         ("unmodelled", unmodelled),
+        ("captured", captured),
     ] {
         if n > 0 {
             if !t.is_empty() {

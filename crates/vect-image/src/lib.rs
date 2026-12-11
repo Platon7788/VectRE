@@ -180,7 +180,7 @@
 // (`RichHeader`, `Anomaly`, `SecurityFeatures`, `ClrHeader`, DVRT),
 // сертификаты, load config с guard-таблицами, ресурсы и `string_tables` в
 // фасаде — только добавления.
-const _: () = assert!(rdex::facts::FACTS_VERSION == 55);
+const _: () = assert!(rdex::facts::FACTS_VERSION == 57);
 
 mod cancel;
 mod crt;

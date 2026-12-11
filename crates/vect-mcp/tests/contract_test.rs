@@ -180,6 +180,7 @@ fn payload(tool: &str) -> Payload {
             "next_cursor",
         ]),
         "threads" => Fields(&["crash", "threads", "no_stack", "module_files_would_help"]),
+        "receivers" => Fields(&["method", "receivers"]),
         other => panic!("{other}: no entry in `payload` - decide where its answer lives"),
     }
 }
@@ -257,11 +258,12 @@ async fn refusals_and_protocol_errors_carry_the_status_envelope() {
         call(&live, "entry", json!({ "image": image })).await.structured_content.unwrap()["addr"]
             .as_u64()
             .unwrap();
-    let cases: [(&'static str, Value, &str); 4] = [
+    let cases: [(&'static str, Value, &str); 5] = [
         ("xrefs", json!({ "image": image, "addr": base + 1 }), "not_a_function"),
         ("signature", json!({ "image": image, "addr": 1 }), "not_code"),
         ("heaps", json!({ "image": image }), "not_a_dump"),
         ("objects", json!({ "image": image }), "not_a_dump"),
+        ("receivers", json!({ "image": image, "addr": base }), "not_a_dump"),
     ];
     for (tool, args, code) in cases {
         let r = call(&live, tool, args.clone()).await;
@@ -312,6 +314,14 @@ async fn dump_heaps(live: &Live, schemas: &Map<String, Value>, seen: &mut BTreeS
             || !o["types_open"].as_array().unwrap().is_empty(),
         "{o}"
     );
+    // Объектов у переписи нет — `receivers` отказывает по имени rdex
+    // (`no_objects`), а не пустым списком. Форма ответа — в схеме
+    // (`schemas`), объектов C++ у фикстуры нет.
+    let rc = call(live, "receivers", json!({ "image": image, "addr": base })).await;
+    assert_eq!(rc.is_error, Some(true), "{rc:?}");
+    assert!(text(&rc).contains("no_objects"), "{}", text(&rc));
+    assert!(schemas["receivers"]["properties"].get("receivers").is_some());
+    seen.insert("receivers");
     // W1: у дампа файла PE нет — отказ `not_a_file`, не пустая сводка.
     let t = call(live, "triage", json!({ "image": image })).await;
     assert_eq!(t.is_error, Some(true), "{t:?}");

@@ -120,7 +120,7 @@ fn a_method_reads_its_object_out_of_the_dumps_memory() {
     assert_eq!(thread.section, Section::Verdict);
     assert_eq!(thread.value, Value::Count(u64::from(THREAD)));
     // The thread asked by id is the same thread.
-    let asked = DumpRun { thread: Some(THREAD), heaps: None };
+    let asked = DumpRun { thread: Some(THREAD), ..Default::default() };
     let again = run(&image, asked, method(vec![Argument::Word(OBJECT)])).expect("run");
     assert_eq!(again.returned.map(|r| r.value), Some(42));
 }
@@ -149,7 +149,7 @@ fn a_dump_without_a_proven_thread_and_an_unknown_thread_are_refused_by_name() {
 
     let file = DumpFile::write(&dump(&[(THREAD, TEB)]));
     let image = Image::open_path(&file.0).expect("open dump");
-    let asked = DumpRun { thread: Some(7), heaps: None };
+    let asked = DumpRun { thread: Some(7), ..Default::default() };
     let refusal = run(&image, asked, request).expect_err("refused");
     assert!(matches!(refusal, Refusal::ThreadRefused { thread: 7, .. }), "{refusal:?}");
 }

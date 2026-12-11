@@ -16,6 +16,7 @@ use vect_mcp::EmulationProposal;
 
 use super::App;
 use crate::i18n::{Key, Locale};
+use crate::overlay::Tip as _;
 
 mod explain;
 mod mcp;
@@ -37,6 +38,10 @@ struct Target {
     entry: u64,
     image: Arc<Image>,
     label: String,
+    /// Дамп: остановиться на импорте без модели, а не исполнять код, на
+    /// который указывал его слот при снятии (`DumpRun::stop_at_unmodelled`).
+    /// Едет с целью в прогон и повтор.
+    stop_at_unmodelled: bool,
 }
 
 struct Dialog {
@@ -92,7 +97,7 @@ impl App {
             Some(project) => format!("{path} · {}", shown_path(project)),
             None => path,
         };
-        Some(Target { id: image_id, entry, image, label })
+        Some(Target { id: image_id, entry, image, label, stop_at_unmodelled: false })
     }
 
     fn emulation_image(&self, image_id: u64, entry: u64) -> Option<&Arc<Image>> {
@@ -365,6 +370,7 @@ impl Emulation {
         };
         let target = dialog.target.clone();
         let image = Arc::clone(&target.image);
+        let dump = DumpRun { stop_at_unmodelled: target.stop_at_unmodelled, ..DumpRun::default() };
         let cancel = Arc::new(AtomicBool::new(false));
         let probe = probe_from_flag(Arc::clone(&cancel));
         let (tx, rx) = mpsc::channel();
@@ -381,7 +387,7 @@ impl Emulation {
             } else {
                 let answer = if image.is_dump() {
                     // Кучи дампа образ обходит раз и держит (`DumpRun::heaps`).
-                    run_dump_with_limits(&image, DumpRun::default(), request, limits, Some(probe))
+                    run_dump_with_limits(&image, dump, request, limits, Some(probe))
                 } else {
                     run_image_with_limits(&image, request, limits, Some(probe))
                 };
@@ -520,6 +526,16 @@ impl Dialog {
                 }
             }
         });
+        if self.target.image.is_dump() {
+            let captured = !self.target.stop_at_unmodelled;
+            let mut run = captured;
+            ui.checkbox(&mut run, loc.t(Key::EmulateCapturedCode))
+                .tip(loc.t(Key::EmulateCapturedCodeTip));
+            if run != captured {
+                self.target.stop_at_unmodelled = !run;
+                self.invalid = None;
+            }
+        }
         ui.horizontal(|ui| {
             ui.label(loc.t(Key::EmulateSteps));
             if ui.add(egui::DragValue::new(&mut self.steps).range(1..=MAX_STEPS)).changed() {
