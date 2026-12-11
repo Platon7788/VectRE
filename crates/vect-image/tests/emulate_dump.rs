@@ -38,10 +38,12 @@ fn mapped_module(code: &[u8]) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// An x86 minidump: the module, an object whose field at +4 is 42, and
-/// one thread whose TEB page names itself (`NtTib.Self`, +0x18).
+/// one thread whose TEB page names itself (`NtTib.Self`, +0x18) and
+/// ends its SEH chain as a live thread does (`ExceptionList` = -1).
 fn dump(threads: &[(u32, u64)]) -> Vec<u8> {
     let (headers, text) = mapped_module(FIELD);
     let mut teb = vec![0u8; 0x1000];
+    teb[0x00..0x04].copy_from_slice(&u32::MAX.to_le_bytes());
     teb[0x18..0x1C].copy_from_slice(&(TEB as u32).to_le_bytes());
     teb[0x24..0x28].copy_from_slice(&THREAD.to_le_bytes());
     let mut object = vec![0u8; 0x1000];
