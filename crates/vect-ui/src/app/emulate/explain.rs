@@ -28,6 +28,13 @@ pub(super) const OBJECT_BYTES: usize = 0x1000;
 
 /// Остановка одной строкой.
 pub(super) fn stop_label(loc: Locale, stop: &Stop) -> String {
+    if let Stop::EnvironmentRefused { syscall: Some(call), .. } = stop {
+        let name = match &call.service {
+            Some(service) => service.display(),
+            None => format!("{:#x}", call.number),
+        };
+        return format!("{}: {name}", loc.t(Key::EmulateService));
+    }
     let key = match stop {
         Stop::InstructionLimit { .. } => Key::EmulateStepLimit,
         Stop::Budget { resource, .. } => match resource {

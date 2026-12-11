@@ -40,6 +40,7 @@ pub mod heaps;
 mod image;
 mod images;
 pub mod objects;
+pub mod receivers;
 pub mod threads;
 pub mod triage;
 pub(crate) use images::image_line;

@@ -62,12 +62,16 @@ call without `abi` runs as `stdcall` when the function pops its own
 arguments (`ret N`), otherwise `cdecl`. `emulate_request` still exists for a
 run the agent wants a person to see and approve in the GUI. For a dump,
 `thread` names the thread whose TEB the guest sees; without it the first
-thread with a proven TEB is taken.
+thread with a proven TEB is taken; `stop_at_unmodelled: true` stops at an
+import no model answers instead of running the dump's code there. The
+`receivers` tool lists the live objects a virtual method can be called on,
+with the `this` to pass.
 
 ## CLI
 
 ```text
-vectre emulate <file.exe|dump.dmp|dump-folder> <hex-va> [--abi win64|cdecl|stdcall|fastcall|thiscall] [--arg 19] [--arg 0x17] [--steps 1000000] [--thread ID]
+vectre emulate <file.exe|dump.dmp|dump-folder> <hex-va> [--abi win64|cdecl|stdcall|fastcall|thiscall] [--arg 19] [--arg 0x17] [--steps 1000000] [--thread ID] [--stop-at-unmodelled]
+vectre receivers <dump.dmp> <hex-va>
 ```
 
 Choose the function's virtual address, not a file offset. The default ABI is
@@ -111,6 +115,26 @@ and a module without readable headers are refused by name
 (`no_proven_thread`, `thread_refused`, `entry_outside_modules`,
 `module_headers`); a raw region has no process (`no_process`).
 
+An import no model answers runs the dump's own code: the target its import
+slot held when the process was dumped. Such a call is `captured` in the
+call log (`-> runs 0x…`) and in `calls.by_model`. The GUI checkbox «An
+unmodelled import runs the dump's code», CLI `--stop-at-unmodelled` and MCP
+`stop_at_unmodelled` turn it off, and the run stops there as a PE does. In
+a 32-bit (WOW64) process the gate `ntdll!Wow64Transition` holds is the
+system call gate: `NtRaiseException`, `NtContinue` and the process queries
+rdex models run on, a fault or `int3` goes to the process's own
+`KiUserExceptionDispatcher` as the kernel sends it (so the dump's SEH
+handlers run as captured, and such runs have no `handler_loop`), and any
+other service stops the run by its own name (`guest_environment`,
+`stop.service`).
+
+Which `this` to pass to a method: `vectre receivers dump.dmp <method>` (MCP
+`receivers`) lists the objects of the dump's object census whose vftable
+holds the method, best first (live and complete objects, then by proof
+tier), each with `this`, the vftable and slot, where the slot count came
+from (`rtti` or `code_run`), its class and state. A method in no vftable of
+the census is refused as `not_virtual_in_census`.
+
 ## Run report
 
 Every run that started, returned or not, carries a run report. The GUI
@@ -124,7 +148,11 @@ grouped by section:
   `unbound_import_slot`, `shim_refused` and `handler_loop` (one exception
   went to one guest handler several times in a row, and the handler
   resumed into the same instruction: `stop.code`, `stop.handler`,
-  `stop.repeats`). An ending this build does not
+  `stop.repeats`). A system service no model answers is
+  `guest_environment` with `stop.detail` `unbound_syscall`, the number
+  (`stop.number`), the gate (`stop.gate`: `instruction` or
+  `wow64_transition`) and the process's own name for it from its `ntdll`
+  stub (`stop.service`, absent for a hooked stub). An ending this build does not
   know is `unrecognised_ending`, never a guess.
 - **diagnosis**: what to change for the next run, when the stop allows a
   reading. `diagnosis.cause` is one of `unset_value`, `null_pointer`,

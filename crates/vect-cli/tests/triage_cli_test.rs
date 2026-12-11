@@ -26,14 +26,19 @@ fn the_cli_prints_the_shared_rows() {
     assert_eq!(String::from_utf8(out.stdout).unwrap(), want);
 }
 
-/// W1: `vectre threads` and `vectre objects` refuse a PE by name: threads
-/// and objects belong to a captured process.
+/// W1: `vectre threads`, `vectre objects` and `vectre receivers` refuse a
+/// PE by name: threads and objects belong to a captured process.
 #[test]
 fn the_dump_commands_refuse_a_pe_by_name() {
     let path = corpus("calls-x64-O2.exe");
-    for (command, what) in [("threads", "threads"), ("objects", "objects")] {
+    for (command, what, extra) in [
+        ("threads", "threads", None),
+        ("objects", "objects", None),
+        ("receivers", "objects", Some("0x1000")),
+    ] {
         let out = vect_perf::app_dir::test_command(env!("CARGO_BIN_EXE_vectre"))
             .args([command, &path])
+            .args(extra)
             .output()
             .unwrap();
         assert!(!out.status.success(), "{command}");

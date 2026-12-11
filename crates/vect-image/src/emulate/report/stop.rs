@@ -3,7 +3,7 @@
 
 use rdex::facts::{
     BudgetResource, EngineStopKind, EngineStopReason, EnvironmentRefusal, ProbeEnding,
-    ShimRefusalReason, UnboundReason, UnsupportedInstructionKind, WorkBound,
+    ShimRefusalReason, SystemCallGate, UnboundReason, UnsupportedInstructionKind, WorkBound,
 };
 use remu64::AccessKind;
 
@@ -43,8 +43,9 @@ pub enum Stop {
     FastFail { code: u64, at: u64 },
     /// An exception no handler took.
     GuestException { code: u32, at: u64, depth: u64 },
-    /// The guest asked for something the environment does not offer.
-    EnvironmentRefused { at: u64, what: &'static str },
+    /// The guest asked for something the environment does not offer; for a
+    /// system service no model answers, which service.
+    EnvironmentRefused { at: u64, what: &'static str, syscall: Option<Syscall> },
     /// An API model refused its arguments.
     ShimRefused { at: u64, api: GuestText, reason: &'static str },
     /// An instruction the engine does not execute.
@@ -56,6 +57,21 @@ pub enum Stop {
     HandlerLoop { code: u32, fault: u64, handler: u64, repeats: u32 },
     /// An ending this build of VectRE does not know.
     Unrecognised,
+}
+
+/// A system service the run reached and no model answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Syscall {
+    /// The service number: the whole `eax` of the call.
+    pub number: u32,
+    /// How the call reached the environment: `instruction` (`syscall`,
+    /// `int 0x2e`, `sysenter`) or `wow64_transition` (a 32-bit process's
+    /// `ntdll!Wow64Transition`).
+    pub gate: &'static str,
+    /// The process's own name for the number, from its `ntdll.dll` stub
+    /// (`mov eax, imm32`); `None` when no stub names it (a hooked stub, or
+    /// a call made without one).
+    pub service: Option<GuestText>,
 }
 
 impl Stop {
@@ -158,9 +174,11 @@ impl From<&ProbeEnding> for Stop {
             ProbeEnding::GuestException { code, at, depth, .. } => {
                 Self::GuestException { code: *code, at: *at, depth: *depth as u64 }
             }
-            ProbeEnding::EnvironmentRefused { at, what, .. } => {
-                Self::EnvironmentRefused { at: *at, what: environment(what) }
-            }
+            ProbeEnding::EnvironmentRefused { at, what, .. } => Self::EnvironmentRefused {
+                at: *at,
+                what: environment(what),
+                syscall: syscall(what),
+            },
             ProbeEnding::ShimRefused { at, api, reason, .. } => {
                 Self::ShimRefused { at: *at, api: GuestText::new(api), reason: shim(*reason) }
             }
@@ -227,6 +245,21 @@ fn environment(what: &EnvironmentRefusal) -> &'static str {
         EnvironmentRefusal::InvalidSyscallNumber { .. } => "invalid_syscall_number",
         EnvironmentRefusal::UnboundSyscall { .. } => "unbound_syscall",
         _ => "unrecognised",
+    }
+}
+
+fn syscall(what: &EnvironmentRefusal) -> Option<Syscall> {
+    match what {
+        EnvironmentRefusal::UnboundSyscall { number, gate, service, .. } => Some(Syscall {
+            number: *number,
+            gate: match gate {
+                SystemCallGate::Instruction => "instruction",
+                SystemCallGate::Wow64Transition => "wow64_transition",
+                _ => "unrecognised",
+            },
+            service: service.as_deref().map(GuestText::line),
+        }),
+        _ => None,
     }
 }
 

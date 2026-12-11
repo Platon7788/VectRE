@@ -183,8 +183,13 @@ fn run_process(
     operation: ValidatedLimits,
     cancel: Option<CancelProbe>,
 ) -> Result<Outcome, Refusal> {
-    let place =
-        Place { process: &process, image: process.image(), heaps: None, process_context: None };
+    let place = Place {
+        process: &process,
+        image: process.image(),
+        heaps: None,
+        run_captured: false,
+        process_context: None,
+    };
     run_in(place, request, operation, cancel)
 }
 
@@ -196,6 +201,9 @@ struct Place<'a> {
     /// The dump's heaps, so the heap API answers for the dump's own heap
     /// handles; `None` for a PE alone.
     heaps: Option<Arc<DumpHeaps>>,
+    /// An import no model answers runs the code its slot held when the
+    /// process was dumped; a PE alone has none and stops there.
+    run_captured: bool,
     /// The dump's thread the call runs on; `None` for a PE alone.
     process_context: Option<report::ProcessContext>,
 }
@@ -221,6 +229,9 @@ fn run_in(
     limits.max_steps = operation.instructions();
     limits.max_returned = MAX_BUFFER_BYTES;
     let mut call = Call::new(request.entry, abi).limits(limits);
+    if place.run_captured {
+        call = call.run_captured();
+    }
     let mut buffers = Vec::new();
     for (i, arg) in request.args.into_iter().enumerate() {
         let argument = i + 1;

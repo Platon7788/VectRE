@@ -31,6 +31,10 @@ pub struct DumpRun {
     /// the walk cannot read (a folder) runs without them, and the heap API
     /// refuses the dump's own handles.
     pub heaps: Option<Arc<DumpHeaps>>,
+    /// Stop at an import no model answers, as on a PE alone. Off by
+    /// default: the call runs the dump's own code, the target the import
+    /// slot held when the process was dumped (calls `captured`).
+    pub stop_at_unmodelled: bool,
 }
 
 /// Run one function of `image`, a minidump or a dump folder, in the dump's
@@ -80,6 +84,7 @@ pub fn run_dump_with_limits(
         process: &source,
         image: &pe,
         heaps,
+        run_captured: !dump.stop_at_unmodelled,
         process_context: Some(ProcessContext {
             thread: teb.thread_id,
             teb: teb.address,

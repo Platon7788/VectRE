@@ -10,7 +10,7 @@ fn target() -> Target {
     let bytes = crate::pe_fixture::x86().with_text(vec![0xc3]).build();
     let image = Arc::new(Image::open_bytes(&bytes).unwrap());
     let entry = image.base() + u64::from(crate::pe_fixture::TEXT_RVA);
-    Target { id: 1, entry, image, label: "t.exe".into() }
+    Target { id: 1, entry, image, label: "t.exe".into(), stop_at_unmodelled: false }
 }
 
 fn view(stop: Stop) -> RunView {

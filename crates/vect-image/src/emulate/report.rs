@@ -16,7 +16,7 @@ mod trail;
 pub use build::{Context, build};
 pub use diagnosis::{CallShape, Cause, Diagnosis, Hint, Slot, Space, marker};
 pub use rows::{Quality, Row, Section, Value};
-pub use stop::{Stop, budget_reason};
+pub use stop::{Stop, Syscall, budget_reason};
 pub use trail::{LoggedCall, MAX_CALL_LOG, MAX_WRITE_BYTES, MAX_WRITE_LIST, WrittenRange};
 
 use std::time::Duration;
@@ -169,6 +169,9 @@ pub struct ByModel {
     pub crt_contract: u64,
     pub unchecked: u64,
     pub unmodelled: u64,
+    /// Calls that ran the dump's own code: the target the import slot held
+    /// when the process was dumped (`run_captured`).
+    pub captured: u64,
 }
 
 /// One import, with exact counts.
@@ -302,6 +305,7 @@ impl Report {
             crt_contract: 1,
             unchecked: 1,
             unmodelled: 0,
+            captured: 0,
         };
         Self {
             exact: Exact {
@@ -348,6 +352,7 @@ impl Report {
                         args: vec![0, 1, 2, 3],
                         model: "shim",
                         returned: Some(0x1234),
+                        captured: None,
                     }],
                     log_cut: 0,
                 },

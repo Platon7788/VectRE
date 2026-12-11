@@ -46,6 +46,12 @@ pub(crate) struct EmulateArgs {
     /// Только дамп: нить, чей TEB видит гость (`threads`); нет — первая
     /// нить с доказанным TEB.
     thread: Option<u32>,
+    /// Только дамп: остановиться на импорте, которого не отвечает ни одна
+    /// модель, как у PE. По умолчанию `false`: вызов идёт в собственный код
+    /// дампа — туда, куда указывал слот импорта при снятии (вызов
+    /// `captured` в `calls`).
+    #[serde(default)]
+    stop_at_unmodelled: bool,
 }
 
 fn receipt(
@@ -77,7 +83,7 @@ fn receipt(
 impl VectServer {
     #[tool(
         name = "emulate",
-        description = "Выполнить функцию открытого PE (x86/x64) или дампа (в процессе дампа: его модули, память, кучи, TEB нити `thread`) в эмуляторе rdex сразу, без подтверждения человека: регистр возврата, превью буферов-аргументов и отчёт о прогоне (`outcome.diagnostics`: остановка, лимиты, вызовы API, записи, исключения). Хост не трогается: ни сети, ни файлов, ни нативного исполнения. Бюджет выбирай сам: начни с умолчаний; `budget_exhausted` — повтори с кончившимся лимитом в 4–10 раз больше. У PE32 без `abi` функция с `ret N` идёт как `stdcall`. Потолки и советы — `vectre://help/emulate`.",
+        description = "Выполнить функцию открытого PE (x86/x64) или дампа (в процессе дампа: его модули, память, кучи, TEB нити `thread`; импорт без модели исполняет код дампа, если не задан `stop_at_unmodelled`) в эмуляторе rdex сразу, без подтверждения человека: регистр возврата, превью буферов-аргументов и отчёт о прогоне (`outcome.diagnostics`: остановка, лимиты, вызовы API, записи, исключения). Хост не трогается: ни сети, ни файлов, ни нативного исполнения. Бюджет выбирай сам: начни с умолчаний; `budget_exhausted` — повтори с кончившимся лимитом в 4–10 раз больше. У PE32 без `abi` функция с `ret N` идёт как `stdcall`. Потолки и советы — `vectre://help/emulate`.",
         output_schema = schema_for_type::<ReceiptOut>()
     )]
     async fn emulate(
@@ -125,11 +131,12 @@ impl VectServer {
             None
         };
         let thread = input.thread;
+        let stop_at_unmodelled = input.stop_at_unmodelled;
         let run_slot = Arc::clone(&slot);
         let result = tokio::task::spawn_blocking(move || {
             let image = run_slot.image();
             if image.is_dump() {
-                let dump = DumpRun { thread, heaps };
+                let dump = DumpRun { thread, heaps, stop_at_unmodelled };
                 run_dump_with_limits(image, dump, request, limits, Some(cancel))
             } else {
                 run_image_with_limits(image, request, limits, Some(cancel))

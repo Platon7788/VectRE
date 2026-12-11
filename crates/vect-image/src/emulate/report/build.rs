@@ -159,6 +159,7 @@ impl From<&CallsByModel> for ByModel {
             crt_contract: m.crt_contract,
             unchecked: m.unchecked,
             unmodelled: m.unmodelled,
+            captured: m.captured,
         }
     }
 }
@@ -171,6 +172,7 @@ impl ByModel {
         self.crt_contract += m.crt_contract;
         self.unchecked += m.unchecked;
         self.unmodelled += m.unmodelled;
+        self.captured += m.captured;
     }
 
     /// All calls counted.
@@ -181,6 +183,7 @@ impl ByModel {
             + self.crt_contract
             + self.unchecked
             + self.unmodelled
+            + self.captured
     }
 }
 

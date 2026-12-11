@@ -36,6 +36,9 @@ pub struct LoggedCall {
     /// Кто ответил: `shim`, `world`, `unchecked`, … (snake case).
     pub model: &'static str,
     pub returned: Option<u64>,
+    /// `captured`: the dump's own code the call ran, the target its import
+    /// slot held when the process was dumped.
+    pub captured: Option<u64>,
 }
 
 /// Один записанный диапазон.
@@ -69,6 +72,10 @@ pub(super) fn call(c: &ApiCalled) -> LoggedCall {
         args: c.args.iter().take(ARGS_SHOWN).copied().collect(),
         model: model(&c.answered),
         returned: c.returned,
+        captured: match c.answered {
+            CallModel::Captured { target, .. } => Some(target),
+            _ => None,
+        },
     }
 }
 
@@ -100,6 +107,7 @@ fn model(m: &CallModel) -> &'static str {
         CallModel::Unchecked { .. } => "unchecked",
         CallModel::Dispatcher => "dispatcher",
         CallModel::World => "world",
+        CallModel::Captured { .. } => "captured",
         _ => "unrecognised",
     }
 }

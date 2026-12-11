@@ -46,6 +46,11 @@ pub(crate) struct Options {
     /// default: the first thread with a proven TEB.
     #[arg(long)]
     pub(super) thread: Option<u32>,
+    /// A dump only: stop at an import no model answers, as a PE does.
+    /// Default: the call runs the dump's own code, the target the import
+    /// slot held when the process was dumped (calls `captured`).
+    #[arg(long)]
+    pub(super) stop_at_unmodelled: bool,
 }
 
 impl Options {

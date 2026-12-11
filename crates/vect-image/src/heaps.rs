@@ -20,7 +20,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rdex::facts::{Census, DumpHeaps, HeapRefusal, HeapWidth, census_of_dump, walk_dump_heaps};
+use rdex::facts::{
+    Census, DumpHeaps, HeapRefusal, HeapWidth, MethodReceiver, ReceiversRefusal, census_of_dump,
+    receivers_of, walk_dump_heaps,
+};
 
 use crate::cancel::{Cancel, Cancelled};
 use crate::pe::{Image, Inner};
@@ -95,6 +98,23 @@ impl Image {
         let Inner::Dump(dump) = &self.inner else { return Ok(None) };
         let Some(loader) = dump.loader() else { return Ok(None) };
         Ok(Some(census_of_dump(loader, heaps, &cancel.census_options())?))
+    }
+
+    /// Объекты переписи `census`, на которых можно звать виртуальный метод
+    /// `method`, лучшие первыми (rdex `receivers_of`): чья vftable держит
+    /// его в слоте, с `this` для вызова. Слоты vftable читаются из памяти
+    /// дампа: столько, сколько дал RTTI модуля (`rtti`: vftable → число
+    /// слотов), иначе пока слот указывает в исполняемую память образа. PE —
+    /// `None`; метод, которого нет ни в одной vftable переписи (не
+    /// виртуальный), — отказ по имени.
+    pub fn method_receivers(
+        &self,
+        census: &Census,
+        method: u64,
+        rtti: &[(u64, usize)],
+    ) -> Option<Result<Vec<MethodReceiver>, ReceiversRefusal>> {
+        let Inner::Dump(dump) = &self.inner else { return None };
+        Some(receivers_of(census, dump.memory(), method, &self.exec, rtti))
     }
 }
 

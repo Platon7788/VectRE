@@ -161,6 +161,7 @@ mod perf_facts;
 mod plausibility;
 mod purge_query;
 pub mod queries;
+mod receivers_query;
 pub mod reclaim;
 mod region_code;
 mod search;
@@ -232,6 +233,7 @@ pub use image_query::{Import, imports};
 pub use objects_query::{
     CLASSES_SHOWN, CensusClass, CensusSummary, ObjectCensus, census_text, object_census, summarize,
 };
+pub use receivers_query::{RECEIVERS_SHOWN, Receiver, Receivers, receivers, receivers_text};
 // An import's declaration by its name: the static table the analyses read
 // (the return-proof oracles read it as their input too).
 pub use import_sig::{import_signature, variadic_fixed_words};
