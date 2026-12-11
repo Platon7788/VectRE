@@ -169,7 +169,9 @@ grouped by section:
   `guest_environment` with `stop.detail` `unbound_syscall`, the number
   (`stop.number`), the gate (`stop.gate`: `instruction` or
   `wow64_transition`) and the process's own name for it from its `ntdll`
-  stub (`stop.service`, absent for a hooked stub). An ending this build does not
+  stub (`stop.service`, absent for a hooked stub); a query or set service
+  (`NtQueryInformationProcess`, `NtQuerySystemInformation`, ...) also names
+  the information class it was asked (`stop.class`). An ending this build does not
   know is `unrecognised_ending`, never a guess.
 - **diagnosis**: what to change for the next run, when the stop allows a
   reading. `diagnosis.cause` is one of `unset_value`, `null_pointer`,

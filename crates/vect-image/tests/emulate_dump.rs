@@ -6,7 +6,7 @@
 mod minidump;
 mod pe_fixture;
 
-use minidump::{DumpFile, PAGE_EXECUTE_READ, PAGE_READONLY, minidump_with_threads, put16};
+use minidump::{DumpFile, PAGE_EXECUTE_READ, PAGE_READONLY, minidump_with_threads, put16, put32};
 use vect_image::Image;
 use vect_image::emulate::budget::RequestedLimits;
 use vect_image::emulate::report::{Cause, ProcessContext, Section, Value};
@@ -160,4 +160,118 @@ fn a_pe_file_is_not_a_dump() {
     let image = Image::open_bytes(&file).expect("open pe");
     let refusal = run(&image, DumpRun::default(), method(vec![Argument::Word(OBJECT)])).err();
     assert_eq!(refusal, Some(Refusal::NotADump));
+}
+
+/// A second module whose export `Answer` no model knows: `mov eax, 16` /
+/// `ret`.
+const HELPER: u64 = 0x2000_0000;
+const ANSWER: &[u8] = &[0xb8, 0x10, 0x00, 0x00, 0x00, 0xc3];
+/// In `game.dll`'s `.text` page: the import descriptor, its lookup table,
+/// the bound IAT slot, the hint/name entry and the library name.
+const IMPORTS_RVA: u32 = 0x1100;
+const ILT_RVA: u32 = 0x1140;
+const IAT_RVA: u32 = 0x1150;
+const HINT_NAME_RVA: u32 = 0x1160;
+const LIBRARY_RVA: u32 = 0x1180;
+/// PE32 data directories in the fixture's headers: import (1) and IAT (12).
+const DIRECTORIES: usize = 0x80 + 4 + 20 + 0x60;
+
+/// An x86 minidump where `game.dll` calls `vecthelp.dll!Answer` through a
+/// slot the loader bound to the export when the process ran.
+fn dump_with_import() -> Vec<u8> {
+    let iat = BASE + u64::from(IAT_RVA);
+    let mut call = vec![0xff, 0x15];
+    call.extend_from_slice(&(iat as u32).to_le_bytes());
+    call.push(0xc3);
+    let (mut headers, mut text) = mapped_module(&call);
+    put32(&mut headers, DIRECTORIES + 8, IMPORTS_RVA);
+    put32(&mut headers, DIRECTORIES + 8 + 4, 40);
+    put32(&mut headers, DIRECTORIES + 12 * 8, IAT_RVA);
+    put32(&mut headers, DIRECTORIES + 12 * 8 + 4, 8);
+    let at = |rva: u32| (rva - pe_fixture::TEXT_RVA) as usize;
+    put32(&mut text, at(IMPORTS_RVA), ILT_RVA);
+    put32(&mut text, at(IMPORTS_RVA) + 12, LIBRARY_RVA);
+    put32(&mut text, at(IMPORTS_RVA) + 16, IAT_RVA);
+    put32(&mut text, at(ILT_RVA), HINT_NAME_RVA);
+    let answer = HELPER + u64::from(pe_fixture::TEXT_RVA);
+    put32(&mut text, at(IAT_RVA), answer as u32);
+    text[at(HINT_NAME_RVA) + 2..at(HINT_NAME_RVA) + 9].copy_from_slice(b"Answer\0");
+    text[at(LIBRARY_RVA)..at(LIBRARY_RVA) + 13].copy_from_slice(b"vecthelp.dll\0");
+
+    let helper = pe_fixture::x86()
+        .with_base(HELPER)
+        .with_text(ANSWER.to_vec())
+        .with_exports(vec![pe_fixture::Export::code("Answer", pe_fixture::TEXT_RVA)])
+        .build();
+    let page = |raw: usize, len: usize| {
+        let mut p = vec![0u8; 0x1000];
+        p[..len].copy_from_slice(&helper[raw..raw + len]);
+        p
+    };
+    let section = pe_fixture::FILE_ALIGNMENT as usize;
+    let raw = pe_fixture::SIZE_OF_HEADERS as usize;
+    let help_headers = page(0, raw);
+    let help_text = page(raw, section);
+    let help_edata = page(raw + 2 * section, section);
+
+    let mut teb = vec![0u8; 0x1000];
+    teb[0x00..0x04].copy_from_slice(&u32::MAX.to_le_bytes());
+    teb[0x18..0x1C].copy_from_slice(&(TEB as u32).to_le_bytes());
+    teb[0x24..0x28].copy_from_slice(&THREAD.to_le_bytes());
+    let text_va = BASE + u64::from(pe_fixture::TEXT_RVA);
+    let help_text_va = HELPER + u64::from(pe_fixture::TEXT_RVA);
+    let help_edata_va = HELPER + u64::from(pe_fixture::EDATA_RVA);
+    let ranges: [(u64, &[u8]); 6] = [
+        (BASE, &headers),
+        (text_va, &text),
+        (HELPER, &help_headers),
+        (help_text_va, &help_text),
+        (help_edata_va, &help_edata),
+        (TEB, &teb),
+    ];
+    let info = [
+        (BASE, 0x1000, PAGE_READONLY),
+        (text_va, 0x1000, PAGE_EXECUTE_READ),
+        (HELPER, 0x1000, PAGE_READONLY),
+        (help_text_va, 0x1000, PAGE_EXECUTE_READ),
+        (help_edata_va, 0x1000, PAGE_READONLY),
+        (TEB, 0x1000, PAGE_READWRITE),
+    ];
+    let modules = [
+        (BASE, pe_fixture::SIZE_OF_IMAGE, r"X:\vect-fixture\game.dll"),
+        (HELPER, pe_fixture::SIZE_OF_IMAGE, r"X:\vect-fixture\vecthelp.dll"),
+    ];
+    let mut bytes = minidump_with_threads(&ranges, &modules, &info, &[(THREAD, TEB)]);
+    x86(&mut bytes);
+    bytes
+}
+
+fn call_answer() -> Request {
+    Request {
+        entry: BASE + u64::from(pe_fixture::TEXT_RVA),
+        abi: Some(Convention::Cdecl),
+        args: Vec::new(),
+        steps: 10_000,
+    }
+}
+
+#[test]
+fn an_import_no_model_knows_runs_the_dumps_own_code() {
+    let file = DumpFile::write(&dump_with_import());
+    let image = Image::open_path(&file.0).expect("open dump");
+    let outcome = run(&image, DumpRun::default(), call_answer()).expect("run");
+    let returned = outcome.returned.as_ref().unwrap_or_else(|| {
+        panic!("stopped: {:?} {:?}", outcome.report.exact.stop, outcome.report.exact.diagnosis)
+    });
+    assert_eq!((returned.register, returned.value), ("eax", 16));
+    let calls = &outcome.report.exact.calls;
+    assert_eq!(calls.by_model.captured, 1, "{calls:?}");
+    let logged = calls.log.first().expect("logged call");
+    assert_eq!((logged.model, logged.captured), ("captured", Some(HELPER + 0x1000)));
+
+    // Asked to stop there, the run ends at the call instead.
+    let stop = DumpRun { stop_at_unmodelled: true, ..Default::default() };
+    let stopped = run(&image, stop, call_answer()).expect("run");
+    assert!(stopped.returned.is_none(), "{:?}", stopped.report.exact.stop);
+    assert_eq!(stopped.report.exact.calls.by_model.captured, 0);
 }

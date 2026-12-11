@@ -72,6 +72,10 @@ pub struct Syscall {
     /// (`mov eax, imm32`); `None` when no stub names it (a hooked stub, or
     /// a call made without one).
     pub service: Option<GuestText>,
+    /// The information class a query or set service was called with
+    /// (`NtQueryInformationProcess`'s second argument,
+    /// `NtQuerySystemInformation`'s first, ...); `None` for other services.
+    pub class: Option<u32>,
 }
 
 impl Stop {
@@ -250,15 +254,18 @@ fn environment(what: &EnvironmentRefusal) -> &'static str {
 
 fn syscall(what: &EnvironmentRefusal) -> Option<Syscall> {
     match what {
-        EnvironmentRefusal::UnboundSyscall { number, gate, service, .. } => Some(Syscall {
-            number: *number,
-            gate: match gate {
-                SystemCallGate::Instruction => "instruction",
-                SystemCallGate::Wow64Transition => "wow64_transition",
-                _ => "unrecognised",
-            },
-            service: service.as_deref().map(GuestText::line),
-        }),
+        EnvironmentRefusal::UnboundSyscall { number, gate, service, information_class, .. } => {
+            Some(Syscall {
+                number: *number,
+                gate: match gate {
+                    SystemCallGate::Instruction => "instruction",
+                    SystemCallGate::Wow64Transition => "wow64_transition",
+                    _ => "unrecognised",
+                },
+                service: service.as_deref().map(GuestText::line),
+                class: *information_class,
+            })
+        }
         _ => None,
     }
 }
