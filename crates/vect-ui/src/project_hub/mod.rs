@@ -33,6 +33,8 @@ mod probe;
 mod registry;
 mod rows;
 mod split;
+#[cfg(test)]
+mod test_api;
 
 /// Сплиттер хаба для тестов: доля по умолчанию, ‰.
 #[cfg(test)]

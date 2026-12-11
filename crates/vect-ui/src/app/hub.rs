@@ -144,7 +144,7 @@ impl App {
     }
 
     /// Исполнить план; пустой — сразу открыть выбранное и закрыть хаб.
-    fn hub_start(&mut self, focus: Option<project_hub::Focus>) {
+    pub(super) fn hub_start(&mut self, focus: Option<project_hub::Focus>) {
         let all = self.view.project_paths();
         let current = project_hub::Open { active: self.view.active_project(), all: &all };
         if !self.project_modal.start(current, focus.clone()) {

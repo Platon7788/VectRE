@@ -799,6 +799,8 @@ mod mp_live_test;
 
 #[cfg(test)]
 mod mp2_live_test;
+#[cfg(test)]
+mod hub_cost_test;
 
 #[cfg(test)]
 mod frame_cost;
