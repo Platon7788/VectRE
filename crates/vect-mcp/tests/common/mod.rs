@@ -168,9 +168,16 @@ pub fn vectre(args: &[&str]) -> String {
 
 /// Успех, stdout и stderr подкоманды `vectre` — для отказов, чей текст
 /// сверяется с `is_error` инструмента.
+///
+/// Сервер в процессе теста PDB не скачивает (`set_symbol_download` зовёт только
+/// `main`), значит, и подкоманда — нет: иначе образ Windows с PDB с сервера
+/// символов дал бы CLI другие функции, чем серверу, — по состоянию сети.
 pub fn vectre_run(args: &[&str]) -> (bool, String, String) {
-    let out =
-        vect_perf::app_dir::test_command(vectre_bin()).args(args).output().expect("vectre runs");
+    let out = vect_perf::app_dir::test_command(vectre_bin())
+        .env(vect_db::SYMBOL_SERVER_ENV, "off")
+        .args(args)
+        .output()
+        .expect("vectre runs");
     (
         out.status.success(),
         String::from_utf8(out.stdout).expect("vectre prints UTF-8"),

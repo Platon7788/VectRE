@@ -175,13 +175,15 @@ impl MemoryHex {
     }
 }
 
-/// Цвет подсветки диапазона: код — акцент, API и доставка исключения —
-/// предупреждение, освобождённая память — опасность.
+/// Цвет подсветки диапазона: код — акцент, ответ API — предупреждение,
+/// доставка исключения — приглушённо, освобождённая память — опасность.
 fn tint(w: &WrittenRange) -> Color32 {
     let base = if w.freed {
         crate::theme::danger()
     } else if w.by == "api" {
         crate::theme::warn()
+    } else if w.by == "exception" {
+        crate::theme::muted()
     } else {
         crate::theme::accent()
     };

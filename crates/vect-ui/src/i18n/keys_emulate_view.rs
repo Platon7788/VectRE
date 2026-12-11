@@ -175,7 +175,8 @@ macro_rules! emulate_view_keys {
             EmuRegionScratch => ("страница метки", "marker page"),
             EmuRegionBuffer => ("буфер аргумента", "argument buffer"),
             EmuByGuest => ("код", "code"),
-            EmuByApi => ("API / доставка исключения", "API / exception delivery"),
+            EmuByApi => ("API", "API"),
+            EmuByException => ("доставка исключения", "exception delivery"),
             EmuFreed => ("освобождено", "freed"),
             EmuRewritten => ("перезаписано", "rewritten"),
             EmuHexCaption => (

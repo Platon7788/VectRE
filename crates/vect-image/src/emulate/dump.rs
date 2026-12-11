@@ -85,6 +85,7 @@ pub fn run_dump_with_limits(
         image: &pe,
         heaps,
         run_captured: !dump.stop_at_unmodelled,
+        vm_counters: image.vm_counters(),
         process_context: Some(ProcessContext {
             thread: teb.thread_id,
             teb: teb.address,
@@ -120,6 +121,14 @@ impl Image {
         let snapshot =
             loader.snapshot(loader.disk_images()).map_err(|_| Refusal::EnvironmentSetup)?;
         Ok(dump.process.get_or_init(|| snapshot).clone())
+    }
+
+    /// The process's memory counters the minidump's writer recorded
+    /// (`ProcessVmCountersStream`); `None` for a dump without them or a
+    /// dump folder.
+    fn vm_counters(&self) -> Option<rdex::facts::ProcessVmCounters> {
+        let Inner::Dump(dump) = &self.inner else { return None };
+        dump.loader()?.process_vm_counters()
     }
 
     /// The dump's heaps for runs whose caller gave none: walked once and

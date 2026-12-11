@@ -292,7 +292,11 @@ impl TableRowCtx<Cx<'_>> for Ix {
                         Ok(())
                     }
                     W_WHO => {
-                        let key = if w.by == "api" { Key::EmuByApi } else { Key::EmuByGuest };
+                        let key = match w.by {
+                            "api" => Key::EmuByApi,
+                            "exception" => Key::EmuByException,
+                            _ => Key::EmuByGuest,
+                        };
                         write!(out, "{}", loc.t(key))
                     }
                     W_TEXT => match &w.text {

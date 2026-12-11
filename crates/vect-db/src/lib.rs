@@ -278,7 +278,7 @@ pub use strings_query::{
 pub use tail_stops::{is_tail_stop, tail_stop_starts};
 /// Версия обнаружения для штампа индекса функций (F10).
 pub use vect_analysis::DISCOVERY_ANALYZER;
-pub use vect_symsrv::{set_symbol_download, symbol_download};
+pub use vect_symsrv::{SERVER_ENV as SYMBOL_SERVER_ENV, set_symbol_download, symbol_download};
 pub use vtable_rows::{VtableRow, VtableSlot, VtableSource, rdex_word, vtable_rows};
 // Прогресс discovery для UI-heartbeat (`vect-ui`): чтобы `vect-ui` не тянул
 // `vect-analysis` напрямую, реэкспортируем через тот же слой, что даёт

@@ -189,6 +189,7 @@ fn run_process(
         heaps: None,
         run_captured: false,
         process_context: None,
+        vm_counters: None,
     };
     run_in(place, request, operation, cancel)
 }
@@ -206,6 +207,11 @@ struct Place<'a> {
     run_captured: bool,
     /// The dump's thread the call runs on; `None` for a PE alone.
     process_context: Option<report::ProcessContext>,
+    /// The process's memory counters as the dump's writer read them
+    /// (`ProcessVmCountersStream`): a 32-bit process's
+    /// `NtQueryInformationProcess(ProcessVmCounters)` is answered from them;
+    /// without them it stops by name (information class 3).
+    vm_counters: Option<rdex::facts::ProcessVmCounters>,
 }
 
 fn run_in(
@@ -265,6 +271,9 @@ fn run_in(
     }
     if let Some(heaps) = place.heaps {
         options = options.with_dump_heaps(heaps);
+    }
+    if let Some(counters) = place.vm_counters {
+        options = options.with_process_vm_counters(counters);
     }
     let mut guest = EmulationEnvironment::new(place.process, image, &options)?;
     let observed = guest.call(&call, &options)?;

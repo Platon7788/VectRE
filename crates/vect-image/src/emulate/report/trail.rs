@@ -54,7 +54,8 @@ pub struct WrittenRange {
     pub buffer: Option<u16>,
     /// Первые [`MAX_WRITE_BYTES`] байт диапазона, как они легли в конце.
     pub bytes: Vec<u8>,
-    /// Кто писал последним: `guest` или `api`.
+    /// Кто писал последним: `guest`, `api` (ответ на вызов) или
+    /// `exception` (доставка исключения: запись, контекст, кадр диспетчера).
     pub by: &'static str,
     pub freed: bool,
     pub rewritten: bool,
@@ -130,6 +131,7 @@ fn author(a: &Author) -> &'static str {
     match a {
         Author::Guest => "guest",
         Author::Api => "api",
+        Author::Exception => "exception",
         _ => "unrecognised",
     }
 }
