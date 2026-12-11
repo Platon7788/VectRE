@@ -40,3 +40,17 @@ impl ProjectModalState {
         self.peeks_gen
     }
 }
+
+/// Пока план исполняется, ответы шагов не сбрасывают прочитанные списки
+/// проектов: их перечитывает один раз конец плана.
+#[test]
+fn a_running_plan_forgets_peeks_once_at_its_end() {
+    let mut hub = ProjectModalState::default();
+    hub.exec_for_test(Vec::new());
+    let before = hub.peeks_gen_for_test();
+    hub.forget_peeks();
+    hub.forget_peeks();
+    assert_eq!(hub.peeks_gen_for_test(), before, "no reread while the plan runs");
+    assert!(matches!(hub.exec_next(), Some(super::ExecNext::Done { .. })));
+    assert_eq!(hub.peeks_gen_for_test(), before + 1, "one reread at the end");
+}
