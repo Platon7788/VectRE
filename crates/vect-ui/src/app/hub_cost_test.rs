@@ -81,8 +81,7 @@ struct Cost {
 /// Кадры и насос, пока `done`; счётчики хаба — разницей.
 fn run(app: &mut App, ctx: &egui::Context, mut done: impl FnMut(&App) -> bool) -> Cost {
     let start = Instant::now();
-    let (r0, p0) =
-        (app.project_modal.rebuilds_for_test(), app.project_modal.peeks_gen_for_test());
+    let (r0, p0) = (app.project_modal.rebuilds_for_test(), app.project_modal.peeks_gen_for_test());
     let mut cost = Cost::default();
     while !done(app) {
         assert!(start.elapsed() < HANG, "the hub hangs");
@@ -138,4 +137,14 @@ fn hub_add_many_report() {
         println!("HUB-COST n={n} staged: {staged:?}");
         println!("HUB-COST n={n} accept: {accepted:?}");
     }
+}
+
+/// «Принять» на N файлов в один проект перечитывает списки проектов и
+/// пересобирает строки хаба один раз — в конце плана, а не после каждого
+/// файла (раньше на 120 файлов — 360 перечитываний и 357 пересборок).
+#[test]
+fn accepting_many_files_rereads_the_hub_once() {
+    let Some((_, accepted)) = add_many(12) else { return };
+    assert!(accepted.peeks <= 2, "peeks must not grow with the file count: {accepted:?}");
+    assert!(accepted.rebuilds <= 2, "rebuilds must not grow with the file count: {accepted:?}");
 }

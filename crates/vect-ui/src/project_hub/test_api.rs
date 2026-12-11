@@ -3,8 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-use super::model::{Op, Open, SampleMeta, Src, path_key};
 use super::ProjectModalState;
+use super::model::{Op, Open, SampleMeta, Src, path_key};
 use crate::i18n::Locale;
 
 impl ProjectModalState {
@@ -13,7 +13,11 @@ impl ProjectModalState {
         paths.iter().for_each(|p| self.choose(p));
         let ops = paths
             .into_iter()
-            .map(|p| Op::Attach { src: Src::File, meta: SampleMeta::of_path(p), to: to.to_path_buf() })
+            .map(|p| Op::Attach {
+                src: Src::File,
+                meta: SampleMeta::of_path(p),
+                to: to.to_path_buf(),
+            })
             .collect();
         self.stage(Open::default(), Locale::En, ops);
     }

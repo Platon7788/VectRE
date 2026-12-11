@@ -478,20 +478,6 @@ fn move_image(session: &mut Session, from: &Path, image_id: u64, to: &Path) -> R
     })
 }
 
-/// Добавить образ в проект: хеш — на этом (рабочем) потоке, без открытого
-/// проекта; в писателя уходит только короткая запись.
-///
-/// DUP-1: образец с тем же хешем уже записан в проекте — второй записи нет,
-/// ответ — прежняя (`true`): две записи одного образца дали бы две вкладки
-/// и два набора имён одного файла.
-pub(super) fn add_image_to_project(
-    io: &ProjectSink,
-    project_path: &Path,
-    image_path: &Path,
-) -> Result<(ImageTab, bool), OpenRefusal> {
-    add_image_by(io, project_path, image_path, &vect_project::same_image_path)
-}
-
 /// Записать в проект путь файла, который указал пользователь: хеш — без
 /// открытого проекта, как у добавления.
 pub(super) fn relocate_image(
@@ -504,86 +490,6 @@ pub(super) fn relocate_image(
     let path = prepared.path().to_path_buf();
     io.write(project, move |p| p.relocate_image(image_id, &prepared))?;
     Ok(path)
-}
-
-/// [`add_image_to_project`] со сравнением путей `same`: оно может ждать диск
-/// (отключённый сетевой диск — десятки секунд), поэтому идёт **без** открытого
-/// проекта, а запись проверяет, что список образов с тех пор не изменился.
-pub(super) fn add_image_by(
-    io: &ProjectSink,
-    project_path: &Path,
-    image_path: &Path,
-    same: &dyn Fn(&Path, &Path) -> bool,
-) -> Result<(ImageTab, bool), OpenRefusal> {
-    let prepared = vect_project::prepare_image(image_path, None)?;
-    let sha = prepared.sha256();
-    let mut seen = io.read(project_path, |p| p.images())?;
-    let (id, existed, records) = loop {
-        // DUP-1: образец уже записан — пути не важны.
-        if !seen.iter().any(|r| r.sha256 == sha) {
-            refuse_other_answer(&prepared, &seen, same)?;
-        }
-        let (image, checked) = (prepared.clone(), std::mem::take(&mut seen));
-        let written = io.write(project_path, move |project| {
-            let records = project.images()?;
-            if let Some(id) = records.iter().find(|r| r.sha256 == sha).map(|r| r.id) {
-                return Ok(Ok((id, true, records)));
-            }
-            if records != checked {
-                return Ok(Err(records));
-            }
-            let id = project.add_prepared(&image)?;
-            Ok(Ok((id, false, project.images()?)))
-        })?;
-        match written {
-            Ok(done) => break done,
-            // Список поправил другой процесс — сверить новый.
-            Err(changed) => seen = changed,
-        }
-    };
-    let rec = records
-        .iter()
-        .find(|r| r.id == id)
-        .ok_or_else(|| format!("image {id} missing after add"))?;
-    tracing::info!(
-        image_id = id,
-        existed,
-        path = %rec.path.display(),
-        kind = rec.kind.as_str(),
-        "sample added to project (metadata only; analysis locked)"
-    );
-    Ok((ImageTab::from_path_with_hash(id, &rec.path, rec.kind, rec.sha256), existed))
-}
-
-/// Запись проекта с тем же путём, но другим ответом, — отказ. Пути сверяются
-/// только у записей, чей ответ другой: у PE и минидампов он один.
-fn refuse_other_answer(
-    prepared: &vect_project::PreparedImage,
-    records: &[vect_project::ImageRecord],
-    same: &dyn Fn(&Path, &Path) -> bool,
-) -> Result<(), vect_project::Error> {
-    for r in records {
-        // NOMIGR-R2: та же папка дампа с другим ключом — не вторая запись.
-        if let Err(other_key) = prepared.check_same_folder_key(r)
-            && same(&r.path, prepared.path())
-        {
-            return Err(other_key);
-        }
-        // RGN-3: процесс держит один ответ на путь — тот же файл региона с
-        // другим ответом в одном проекте переоткрывался бы чужим ответом.
-        if let Some(region) = r.region
-            && prepared.region() != Some(region)
-            && same(&r.path, prepared.path())
-        {
-            return Err(vect_project::Error::NotAnImage(format!(
-                "{}: the project already holds this region file as {} (#{}); remove it first",
-                prepared.path().display(),
-                region.to_text(),
-                r.id
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Только magic (до 4 байт). Не `std::fs::read` всего файла.

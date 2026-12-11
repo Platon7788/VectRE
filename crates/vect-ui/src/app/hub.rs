@@ -1,6 +1,6 @@
 //! Хаб проектов: показ, шаги, ответы писателя, последствия для вкладок.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use egui::Ui;
 use egui_modal::{ButtonKind, Modal, ModalAction};
@@ -197,19 +197,30 @@ impl App {
                 }
                 Job::ProjectFile { op }
             }
-            project_hub::Action::Add { project, path } => {
+            project_hub::Action::Add { project, items } => {
                 // Откуда бы путь ни пришёл: выбран он или только записан, знает
                 // он сам, а не список, в котором лежит сейчас.
-                if let Err(refused) = self.check_path(&path, None) {
-                    let loc = self.locale();
-                    let err = loc
-                        .t(Key::FreeNotAdded)
-                        .replace("{why}", loc.t(super::recorded::refusal_key(refused.why)))
-                        .replace("{path}", &shown_path(&path));
-                    self.on_hub_reply(tag, Msg::OpenFailed { err });
+                let mut refused = Vec::new();
+                let mut paths = Vec::new();
+                for item in items {
+                    match self.check_path(&item.path, None) {
+                        Ok(()) => paths.push(item.path),
+                        Err(why) => {
+                            let loc = self.locale();
+                            let err = loc
+                                .t(Key::FreeNotAdded)
+                                .replace("{why}", loc.t(super::recorded::refusal_key(why.why)))
+                                .replace("{path}", &shown_path(&item.path));
+                            refused.push((item.path, err));
+                        }
+                    }
+                }
+                self.project_modal.exec_refuse_parts(refused);
+                if paths.is_empty() {
+                    self.on_hub_reply(tag, Msg::AddedImages { parts: Vec::new() });
                     return;
                 }
-                Job::AddImage { project, path }
+                Job::AddImages { project, paths }
             }
             project_hub::Action::Remove { project, image_id } => {
                 // SCR-2: образец уходит в свободные — знания проекта о нём в
@@ -239,11 +250,15 @@ impl App {
     /// Итог задания шага хаба — по метке, без догадок: успех / ошибка
     /// именно этого шага. Ошибка — в строку состояния хаба, не тостом.
     fn on_hub_reply(&mut self, tag: u64, msg: Msg) {
+        if let Msg::AddedImages { parts } = msg {
+            self.on_hub_added(tag, parts);
+            return;
+        }
         let outcome: Result<(), &str> = match &msg {
             Msg::ProjectFileDone { result, .. } => {
                 result.as_ref().map(|_| ()).map_err(String::as_str)
             }
-            Msg::AddedImage { .. } | Msg::RemovedImage { .. } | Msg::MovedImage { .. } => Ok(()),
+            Msg::RemovedImage { .. } | Msg::MovedImage { .. } => Ok(()),
             Msg::OpenFailed { err } => Err(err.as_str()),
             // Ход задания (Progress), тост паники — как у любого задания.
             _ => {
@@ -257,11 +272,6 @@ impl App {
                 if result.is_ok() {
                     self.on_project_file_done(op, result, released);
                 }
-            }
-            Msg::AddedImage { image, existed, project } => {
-                self.analysis.finish();
-                self.project_modal.forget_peeks();
-                self.on_added_image(project, &image, existed);
             }
             Msg::OpenFailed { .. } => {
                 self.analysis.finish();
@@ -291,6 +301,38 @@ impl App {
         match claim {
             Some(claim) => self.apply_hub_effects(claim.effects),
             None => tracing::debug!(tag, "stale hub step reply ignored"),
+        }
+    }
+
+    /// Ответ шага «добавить» по файлу: добавленные получают сохранённый
+    /// анализ образца (SCR-2), вопрос «база и разрядность» сырого региона
+    /// задаётся как обычно, а файл считается не добавленным. Списки
+    /// проектов перечитываются один раз — в конце плана.
+    fn on_hub_added(&mut self, tag: u64, parts: Vec<(PathBuf, Msg)>) {
+        self.analysis.finish();
+        let mut outcomes = Vec::with_capacity(parts.len());
+        for (path, msg) in parts {
+            let outcome = match msg {
+                Msg::AddedImage { image, existed, project } => {
+                    self.on_added_image(project, &image, existed);
+                    Ok(())
+                }
+                Msg::OpenFailed { err } => Err(err),
+                Msg::RegionAsk { path: file, project, file_sha256, why } => {
+                    let err = why.clone();
+                    self.handle_msg(Msg::RegionAsk { path: file, project, file_sha256, why });
+                    Err(err)
+                }
+                other => {
+                    self.handle_msg(other);
+                    Err("unexpected answer".into())
+                }
+            };
+            outcomes.push((path, outcome));
+        }
+        match self.project_modal.exec_reply_parts(tag, &outcomes) {
+            Some(claim) => self.apply_hub_effects(claim.effects),
+            None => tracing::debug!(tag, "stale hub add reply ignored"),
         }
     }
 

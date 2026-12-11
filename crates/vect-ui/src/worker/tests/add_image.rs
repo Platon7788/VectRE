@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 
-use super::super::project_jobs::add_image_by;
+use super::super::project_add::add_image_by;
 use super::*;
 use crate::project_writer::ProjectWriter;
 use vect_project::{ImageKind, PEER_WAIT, PreparedImage, open_patiently};

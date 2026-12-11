@@ -26,6 +26,9 @@ pub enum Job {
     Open { path: PathBuf },
     /// Persist a PE/minidump into an open `.vectre` and return its tab.
     AddImage { project: PathBuf, path: PathBuf },
+    /// Добавить файлы `paths` в `project` одним заданием (хаб): хеши —
+    /// параллельно, запись — одна на все. Ответ — [`Msg::AddedImages`].
+    AddImages { project: PathBuf, paths: Vec<PathBuf> },
     /// Файл образа `image_id` (номер записи) проекта `project` — `path`: его
     /// указал пользователь. Ответ — [`Msg::ImageRelocated`].
     RelocateImage { project: PathBuf, image_id: u64, path: PathBuf },
@@ -479,6 +482,11 @@ pub enum Msg {
         project: Option<std::path::PathBuf>,
         file_sha256: [u8; 32],
         why: String,
+    },
+    /// Ответ [`Job::AddImages`]: по ответу на файл, в порядке путей, —
+    /// [`Msg::AddedImage`] или отказ ([`Msg::OpenFailed`], [`Msg::RegionAsk`]).
+    AddedImages {
+        parts: Vec<(PathBuf, Msg)>,
     },
     AddedImage {
         image: ImageTab,

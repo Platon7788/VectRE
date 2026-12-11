@@ -89,11 +89,47 @@ fn attaching_a_free_sample_moves_it_out_of_the_free_list() {
     assert!(free_names(&view).is_empty());
     let steps = plan.compile(&fx.base());
     assert_eq!(steps.len(), 1);
-    assert_eq!(steps[0].action, Some(Action::Add { project: p("B"), path: f("x.exe") }));
-    assert_eq!(steps[0].on_ok, vec![Effect::FreeRemove(f("x.exe"))]);
+    let Some(Action::Add { project, items }) = &steps[0].action else { panic!("an add step") };
+    assert_eq!((project, items.len()), (&p("B"), 1));
+    assert_eq!(items[0].path, f("x.exe"));
+    assert_eq!(items[0].on_ok, vec![Effect::FreeRemove(f("x.exe"))]);
     // Undo returns it.
     assert_eq!(plan.undo(&fx.base(), seq), 1);
     assert_eq!(free_names(&plan.project(&fx.base())), ["x.exe"]);
+}
+
+/// Файлы, добавленные подряд в один проект, — один шаг (одно задание
+/// писателю); добавление в другой проект между ними начинает новый.
+#[test]
+fn consecutive_attaches_to_one_project_are_one_step() {
+    let fx = fixture();
+    let mut plan = Plan::default();
+    let attach = |name: &str, to: &str| Op::Attach { src: Src::File, meta: meta(name), to: p(to) };
+    let ops = vec![
+        attach("1.exe", "B"),
+        attach("2.exe", "B"),
+        attach("3.exe", "A"),
+        attach("4.exe", "B"),
+    ];
+    assert!(plan.push_many(&fx.base(), ops).iter().all(Result::is_ok));
+    let steps = plan.compile(&fx.base());
+    let shape: Vec<(PathBuf, Vec<PathBuf>)> = steps
+        .iter()
+        .map(|s| match &s.action {
+            Some(Action::Add { project, items }) => {
+                (project.clone(), items.iter().map(|i| i.path.clone()).collect())
+            }
+            other => panic!("an add step, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (p("B"), vec![f("1.exe"), f("2.exe")]),
+            (p("A"), vec![f("3.exe")]),
+            (p("B"), vec![f("4.exe")])
+        ]
+    );
 }
 
 #[test]
