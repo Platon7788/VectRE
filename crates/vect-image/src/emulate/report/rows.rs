@@ -230,11 +230,14 @@ fn verdict(r: &mut Rows, stop: &Stop) {
         }
         Stop::EnvironmentRefused { at: _, what, syscall } => {
             r.exact(S, "stop.detail", Value::Text((*what).to_owned()));
-            if let Some(Syscall { number, gate, service }) = syscall {
+            if let Some(Syscall { number, gate, service, class }) = syscall {
                 r.exact(S, "stop.number", Value::Hex(u64::from(*number)));
                 r.exact(S, "stop.gate", Value::Text((*gate).to_owned()));
                 if let Some(service) = service {
                     r.exact(S, "stop.service", Value::Text(service.display()));
+                }
+                if let Some(class) = class {
+                    r.exact(S, "stop.class", Value::Count(u64::from(*class)));
                 }
             }
         }

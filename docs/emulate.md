@@ -18,21 +18,33 @@ A finished run opens its own result window, apart from the form; several
 results can stay open side by side (the oldest of more than six closes).
 Its tabs:
 
-- **Summary**: the outcome in words and counts; for a return, the value as
-  hex, unsigned, signed, boolean and, when it points into the image, its
-  section and the string there; for a stop, the instruction it stopped at
-  with **Open in listing**, then **Why** (the diagnosis below, marked
-  *fact* or *inference*) and **What to do** with buttons. A button never
-  runs anything: it opens the form with the executed run's parameters and
-  one change (thiscall with a 4 KiB object, a 4 KiB buffer in argument N,
-  a ten times larger instruction or time limit). **Copy report** puts the
-  request and every row on the clipboard.
+- **Summary**: the outcome in words and counts (instructions, API calls,
+  bytes changed in how many ranges), what was run (entry with its
+  section or dump module, convention, arguments) and, in a dump, the
+  thread, its TEB and the heap count; for a return, the value as hex,
+  unsigned, signed, boolean and, when it points into the image or a dump
+  module, where and the string there, then each argument buffer in a hex
+  view; for a stop, where it stopped (`.text+0x30` or `Engine.dll+0x46f40`)
+  with **Open in listing** and the next instructions with their bytes,
+  the registers at the stop and what each holds, then **Why** (the
+  diagnosis below, marked *fact* or *inference*) and **What to do** with
+  buttons. A button never runs anything: it opens the form with the
+  executed run's parameters and one change (thiscall with a 4 KiB object,
+  a 4 KiB buffer in argument N, a ten times larger instruction or time
+  limit). **Copy report** puts the request and every row on the
+  clipboard.
 - **API calls**, **Memory**, **Exceptions**, **Registers**: tables with
-  filter, sort and copy. Picking a written range in **Memory** shows its
-  first 256 bytes in a hex view under the table. **Registers** names what
-  each value is: an unset marker, the stack pointer, an address in a
-  section, the flags set. A double click on an address in the image opens
-  it in the listing.
+  filter, sort and copy; addresses are written as in the listing. A call
+  that ran the dump's own code reads «dump's code» with its target.
+  **Memory** puts every written range in one hex view under the table,
+  16 bytes a row with real addresses and the gaps between ranges folded,
+  each range highlighted (code's writes, API answers and exception
+  delivery, freed memory in their own colours); bytes the report did not
+  keep are `??`. Picking a row brings the hex to its range, and a click in
+  the hex picks the row. **Registers** names what each value is: an unset
+  marker, the stack pointer, a place in a section or dump module, the
+  flags set. A double click on an address the image holds opens it in the
+  listing.
 - **All rows**: every report row as a tree by section, with labels in the
   interface language; the stable key is in the tooltip. **Hide zeros**
   drops zero counters from the tree, not from the report.
@@ -157,7 +169,9 @@ grouped by section:
   `guest_environment` with `stop.detail` `unbound_syscall`, the number
   (`stop.number`), the gate (`stop.gate`: `instruction` or
   `wow64_transition`) and the process's own name for it from its `ntdll`
-  stub (`stop.service`, absent for a hooked stub). An ending this build does not
+  stub (`stop.service`, absent for a hooked stub); a query or set service
+  (`NtQueryInformationProcess`, `NtQuerySystemInformation`, ...) also names
+  the information class it was asked (`stop.class`). An ending this build does not
   know is `unrecognised_ending`, never a guess.
 - **diagnosis**: what to change for the next run, when the stop allows a
   reading. `diagnosis.cause` is one of `unset_value`, `null_pointer`,

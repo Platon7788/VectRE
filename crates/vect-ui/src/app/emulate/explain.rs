@@ -2,6 +2,7 @@
 //! (`vect_image::emulate::report`), те же, что MCP и CLI видят строками
 //! `diagnosis.*`; здесь из них собираются фразы и кнопки.
 
+use vect_image::Image;
 use vect_image::emulate::report::{Cause, Hint, Slot, Stop, gpr_name};
 
 use crate::i18n::{Key, Locale};
@@ -34,6 +35,13 @@ pub(super) fn stop_label(loc: Locale, stop: &Stop) -> String {
             None => format!("{:#x}", call.number),
         };
         return format!("{}: {name}", loc.t(Key::EmulateService));
+    }
+    if let Stop::UnmodelledImport { name, libraries, .. } = stop {
+        let name = match libraries.first() {
+            Some(lib) => format!("{}!{}", lib.display(), name.display()),
+            None => name.display(),
+        };
+        return format!("{}: {name}", loc.t(Key::EmulateImport));
     }
     let key = match stop {
         Stop::InstructionLimit { .. } => Key::EmulateStepLimit,
@@ -194,6 +202,18 @@ pub(super) fn hint(loc: Locale, hint: Hint, bits: u32) -> (String, Option<(Strin
             Some((loc.t(Key::EmuRetry).to_owned(), Retry::Edit)),
         ),
     }
+}
+
+/// Где лежит адрес: секция PE (`.text+0x1a`) или модуль дампа
+/// (`Engine.dll+0x46f40`); `None` — вне секций и модулей.
+pub(super) fn place(image: &Image, va: u64) -> Option<String> {
+    if image.is_dump() {
+        let m = image.module_at(va)?;
+        let name = m.name.rsplit(['\\', '/']).next().unwrap_or(&m.name);
+        return Some(format!("{name}+{:#x}", va - m.base));
+    }
+    let s = image.sections().iter().find(|s| s.contains(va))?;
+    Some(format!("{}+{:#x}", s.name, va - s.start))
 }
 
 /// Число с пробелами по три разряда: `10 000 000`.

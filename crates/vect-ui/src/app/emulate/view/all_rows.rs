@@ -133,6 +133,7 @@ const LABELS: &[(&str, &str, &str)] = &[
     ("stop.number", "номер системного вызова", "system service number"),
     ("stop.gate", "вход в систему", "system call gate"),
     ("stop.service", "системный вызов", "system service"),
+    ("stop.class", "класс информации", "information class"),
     ("process.thread", "нить", "thread"),
     ("process.teb", "TEB", "TEB"),
     ("process.teb_proof", "как доказан TEB", "how the TEB is proven"),

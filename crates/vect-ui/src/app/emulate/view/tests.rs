@@ -79,26 +79,47 @@ fn every_page_draws_without_panicking() {
     let text = painted(&ctx, |ui| {
         let _ = v.memory(ui, Locale::En, true);
     });
-    assert!(text.iter().any(|t| t.contains("Pick a range")), "{text:?}");
+    assert!(
+        text.iter().any(|t| t.starts_with("Every written range is in the hex below")),
+        "{text:?}"
+    );
     let text = painted(&ctx, |ui| v.all_rows(ui, Locale::En));
     assert!(text.iter().any(|t| t == "Stop diagnosis"), "{text:?}");
 }
 
 #[test]
-fn picking_a_written_range_shows_its_bytes() {
+fn picking_a_written_range_brings_the_hex_to_it() {
     let mut v = view(Stop::Returned);
     let ctx = egui::Context::default();
-    // Курсор таблицы — первая строка: так её ставит клик.
     let _ = painted(&ctx, |ui| {
         let _ = v.memory(ui, Locale::En, true);
     });
-    v.hex.range = None;
+    assert_eq!(v.mem.synced, None, "nothing picked yet");
+    // Курсор таблицы — первая строка: так её ставит клик.
     v.tables[Table::Writes as usize].select(0);
     let text = painted(&ctx, |ui| {
         let _ = v.memory(ui, Locale::En, true);
     });
-    assert!(v.hex.source.is_some(), "no bytes for the picked range");
-    assert!(text.iter().any(|t| t.contains("0x7000 · 16 of 16 bytes shown")), "{text:?}");
+    assert_eq!(v.mem.synced, Some(0));
+    assert!(
+        text.iter().any(|t| t.starts_with("00007000 · ") && t.ends_with("16 bytes")),
+        "{text:?}"
+    );
+    let offset = v.mem.state.cursor_offset();
+    assert_eq!(offset % 16, 0x7000 % 16, "the cursor is on the range's first byte");
+}
+
+#[test]
+fn the_summary_names_the_run_and_the_registers_at_the_stop() {
+    let mut v = view(Stop::UnmappedAccess { at: 0x401030, address: 0x5EED_010C, kind: "read" });
+    let ctx = egui::Context::default();
+    let text = painted(&ctx, |ui| {
+        let _ = v.summary(ui, Locale::En, true);
+    });
+    let all = text.join("\n");
+    assert!(all.contains("Entry 10001000 (.text+0x0) · cdecl · arguments: 0x7"), "{all}");
+    assert!(all.contains("Registers at the stop"), "{all}");
+    assert!(all.contains("00401030"), "{all}");
 }
 
 #[test]
