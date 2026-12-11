@@ -128,7 +128,7 @@ pub(super) fn open_file(path: &Path) -> Result<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn ordinary_spelling(path: &Path) -> bool {
+pub(super) fn ordinary_spelling(path: &Path) -> bool {
     use std::path::{Component, Prefix};
     path.components().all(|component| match component {
         Component::Prefix(prefix) => match prefix.kind() {

@@ -176,16 +176,31 @@ fn a_handler_loop_outside_the_image_is_a_call_into_another_module() {
     // Engine.dll 0x20046f40 calls Core.dll 0x150fafcc; in a run of the PE
     // alone the fetch faults and the function's own SEH handler resumes
     // into it until rdex names the loop.
-    let stop = Stop::HandlerLoop { code: 0xC000_0005, fault: 0x150F_AFD0, handler: 0x20AA_5A05, repeats: 4 };
+    let stop = Stop::HandlerLoop {
+        code: 0xC000_0005,
+        fault: 0x150F_AFD0,
+        handler: 0x20AA_5A05,
+        repeats: 4,
+    };
     let d = plain(&stop, &x86_regs(), x86(Convention::Thiscall, 1)).expect("diagnosed");
     assert_eq!(d.cause, Cause::OutsideImage { address: 0x150F_AFD0, access: "fetch" });
     assert_eq!(d.hints, vec![Hint::ProcessContext]);
     // Inside the image, or in a dump's process, the loop itself is the cause.
-    let inside = Stop::HandlerLoop { code: 0xC000_0005, fault: 0x2000_1000, handler: 0x20AA_5A05, repeats: 4 };
+    let inside = Stop::HandlerLoop {
+        code: 0xC000_0005,
+        fault: 0x2000_1000,
+        handler: 0x20AA_5A05,
+        repeats: 4,
+    };
     let d = plain(&inside, &x86_regs(), x86(Convention::Thiscall, 1)).expect("diagnosed");
     assert_eq!(
         d.cause,
-        Cause::HandlerLoop { code: 0xC000_0005, fault: 0x2000_1000, handler: 0x20AA_5A05, repeats: 4 }
+        Cause::HandlerLoop {
+            code: 0xC000_0005,
+            fault: 0x2000_1000,
+            handler: 0x20AA_5A05,
+            repeats: 4
+        }
     );
     assert!(d.hints.is_empty());
     let process = CallShape { space: Space::Process, ..x86(Convention::Thiscall, 1) };

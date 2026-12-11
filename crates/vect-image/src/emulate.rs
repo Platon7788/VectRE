@@ -183,7 +183,8 @@ fn run_process(
     operation: ValidatedLimits,
     cancel: Option<CancelProbe>,
 ) -> Result<Outcome, Refusal> {
-    let place = Place { process: &process, image: process.image(), heaps: None, process_context: None };
+    let place =
+        Place { process: &process, image: process.image(), heaps: None, process_context: None };
     run_in(place, request, operation, cancel)
 }
 

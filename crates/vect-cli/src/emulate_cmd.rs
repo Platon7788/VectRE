@@ -35,6 +35,8 @@ pub(crate) fn run(options: Options) -> Result<Vec<u8>> {
 
 /// A dump folder, or a file that starts with the minidump signature `MDMP`.
 fn is_dump(path: &Path) -> Result<bool> {
+    #[cfg(windows)]
+    ensure!(request::ordinary_spelling(path), "the input must be an ordinary path, not a device");
     if path.is_dir() {
         return Ok(true);
     }

@@ -43,15 +43,16 @@ fn dump(threads: &[(u32, u64)]) -> Vec<u8> {
     let (headers, text) = mapped_module(FIELD);
     let mut teb = vec![0u8; 0x1000];
     teb[0x18..0x1C].copy_from_slice(&(TEB as u32).to_le_bytes());
+    teb[0x24..0x28].copy_from_slice(&THREAD.to_le_bytes());
     let mut object = vec![0u8; 0x1000];
     object[4..8].copy_from_slice(&42u32.to_le_bytes());
     let text_va = BASE + u64::from(pe_fixture::TEXT_RVA);
     let ranges: [(u64, &[u8]); 4] =
-        [(BASE, &headers), (text_va, &text), (OBJECT, &object), (TEB, &teb)];
+        [(OBJECT, &object), (BASE, &headers), (text_va, &text), (TEB, &teb)];
     let info = [
+        (OBJECT, 0x1000, PAGE_READWRITE),
         (BASE, 0x1000, PAGE_READONLY),
         (text_va, 0x1000, PAGE_EXECUTE_READ),
-        (OBJECT, 0x1000, PAGE_READWRITE),
         (TEB, 0x1000, PAGE_READWRITE),
     ];
     let modules = [(BASE, pe_fixture::SIZE_OF_IMAGE, r"X:\vect-fixture\game.dll")];
@@ -139,7 +140,10 @@ fn a_dump_without_a_proven_thread_and_an_unknown_thread_are_refused_by_name() {
     let file = DumpFile::write(&dump(&[]));
     let image = Image::open_path(&file.0).expect("open dump");
     let request = method(vec![Argument::Word(OBJECT)]);
-    assert_eq!(run(&image, DumpRun::default(), request.clone()).err(), Some(Refusal::NoProvenThread));
+    assert_eq!(
+        run(&image, DumpRun::default(), request.clone()).err(),
+        Some(Refusal::NoProvenThread)
+    );
 
     let file = DumpFile::write(&dump(&[(THREAD, TEB)]));
     let image = Image::open_path(&file.0).expect("open dump");

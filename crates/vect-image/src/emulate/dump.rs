@@ -44,10 +44,6 @@ pub fn run_dump_with_limits(
 ) -> Result<Outcome, Refusal> {
     admit(&request, limits, cancel.as_ref())?;
     let snapshot = image.process_snapshot()?;
-    let heaps = match dump.heaps {
-        Some(heaps) => Some(heaps),
-        None => image.run_heaps(cancel.as_ref())?,
-    };
     let world = if image.bits() == 64 { TebWidth::Bits64 } else { TebWidth::Bits32 };
     // A thread view proves the TEB; the call source binds the same thread's
     // TEB and memory, so they cannot be mismatched.
@@ -67,14 +63,18 @@ pub fn run_dump_with_limits(
             .find_map(|t| open(t.id).ok())
             .ok_or(Refusal::NoProvenThread)?,
     };
-    let module = image
-        .module_at(request.entry)
-        .ok_or(Refusal::EntryOutsideModules { va: request.entry })?;
+    let module =
+        image.module_at(request.entry).ok_or(Refusal::EntryOutsideModules { va: request.entry })?;
     let module_base = module.base;
     let memory = source.create_memory().map_err(|_| Refusal::EnvironmentSetup)?;
     let pe = PeImage::from_mapped_memory(&*memory, module_base)
         .map_err(|_| Refusal::ModuleHeaders { base: module_base })?;
     drop(memory);
+    // The walk costs seconds on a large dump: after the cheap refusals.
+    let heaps = match dump.heaps {
+        Some(heaps) => Some(heaps),
+        None => image.run_heaps(cancel.as_ref())?,
+    };
     let heap_count = heaps.as_ref().map_or(0, |h| h.heaps.len() as u64);
     let place = Place {
         process: &source,
@@ -132,4 +132,3 @@ impl Image {
         Ok(dump.run_heaps.get_or_init(|| heaps).clone())
     }
 }
-
