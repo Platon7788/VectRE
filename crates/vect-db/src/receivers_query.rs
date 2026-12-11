@@ -1,4 +1,6 @@
 //! Живые объекты дампа, на которых можно звать метод (rdex `receivers_of`):
+//! чья vftable держит виртуальный метод в слоте, или чью vftable тело
+//! метода пишет в объект в начале (конструктор, деструктор MSVC);
 //! ответ на вопрос «какой `this` дать», прежде чем выполнить метод в
 //! процессе дампа (`emulate` с `thread`). Один вид для MCP (`receivers`),
 //! CLI (`vectre receivers`) и GUI.
@@ -11,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use rdex::facts::{Census, ReceiversRefusal, SlotProof};
+use rdex::facts::{Census, ReceiverEvidence, ReceiversRefusal, SlotProof};
 use vect_image::GuestText;
 
 use crate::{Db, ImageInput, ObjectCensus};
@@ -39,21 +41,44 @@ pub struct Receiver {
     pub this: u64,
     /// Начало объекта.
     pub object: u64,
-    /// Смещение vptr, чья vftable держит метод (вторичная база — не ноль).
+    /// `this` минус начало объекта (вторичная база — не ноль).
     pub this_adjust: i64,
-    /// vftable, которая держит метод, и номер слота в ней.
+    /// vftable объекта, которую называет довод.
     pub vftable: u64,
-    pub slot: usize,
-    /// Откуда число слотов: `rtti` или `code_run` (слоты читались, пока
-    /// указывали в код), и сколько их.
-    pub slots_from: &'static str,
-    pub slots: usize,
+    /// Почему объект подходит методу.
+    pub evidence: Evidence,
     /// Класс по RTTI модуля vftable; `None` — типы модуля его не назвали.
     pub class: Option<GuestText>,
-    /// Состояние, ступень доказательства и время жизни объекта (слова rdex).
+    /// Состояние, место (`heap`, `stack`, `global`, `private`, …), ступень
+    /// доказательства и время жизни объекта (слова rdex).
     pub state: &'static str,
+    pub location: &'static str,
     pub tier: &'static str,
     pub lifecycle: &'static str,
+}
+
+/// Довод rdex, что метод зовут на этом объекте.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evidence {
+    /// Метод — в слоте `slot` vftable объекта. Число слотов — по RTTI
+    /// (`rtti`) или пока слоты указывали в код (`code_run`).
+    VtableSlot { slot: usize, slots_from: &'static str, slots: usize },
+    /// Тело метода в начале пишет vftable объекта в `[this+offset]`
+    /// инструкцией `at`: так делают конструктор и деструктор MSVC.
+    StoresVptr { at: u64, offset: i64 },
+    /// Довод, которого эта сборка VectRE не знает.
+    Unrecognised,
+}
+
+impl Evidence {
+    /// Слово довода: `vtable_slot`, `stores_vptr`, `unrecognised`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::VtableSlot { .. } => "vtable_slot",
+            Self::StoresVptr { .. } => "stores_vptr",
+            Self::Unrecognised => "unrecognised",
+        }
+    }
 }
 
 /// Объекты дампа `img`, на которых можно звать виртуальный метод `method`.
@@ -77,21 +102,15 @@ pub fn receivers(db: &dyn Db, img: ImageInput, method: u64) -> Receivers {
                 .iter()
                 .map(|r| {
                     let o = &census.objects[r.object];
-                    let (slots_from, slots) = match r.how {
-                        SlotProof::Rtti(n) => ("rtti", n),
-                        SlotProof::CodeRun(n) => ("code_run", n),
-                        _ => ("unrecognised", 0),
-                    };
                     Receiver {
                         this: r.this(&census),
                         object: o.start,
                         this_adjust: r.this_adjust,
                         vftable: r.vftable,
-                        slot: r.slot,
-                        slots_from,
-                        slots,
+                        evidence: evidence(&r.why),
                         class: class_of(db, img, o.class_vftable),
                         state: o.state.name(),
+                        location: o.location.name(),
                         tier: o.tier.name(),
                         lifecycle: o.lifecycle.as_ref().map_or("undecided", |l| l.state.name()),
                     }
@@ -119,6 +138,21 @@ fn class_of(db: &dyn Db, img: ImageInput, vftable: u64) -> Option<GuestText> {
     Some(GuestText::line(&types.class(id).name))
 }
 
+fn evidence(why: &ReceiverEvidence) -> Evidence {
+    match *why {
+        ReceiverEvidence::VtableSlot { slot, how, .. } => {
+            let (slots_from, slots) = match how {
+                SlotProof::Rtti(n) => ("rtti", n),
+                SlotProof::CodeRun(n) => ("code_run", n),
+                _ => ("unrecognised", 0),
+            };
+            Evidence::VtableSlot { slot, slots_from, slots }
+        }
+        ReceiverEvidence::StoresVptr { at, offset, .. } => Evidence::StoresVptr { at, offset },
+        _ => Evidence::Unrecognised,
+    }
+}
+
 fn code(refusal: &ReceiversRefusal) -> &'static str {
     match refusal {
         ReceiversRefusal::NoObjects => "no_objects",
@@ -136,11 +170,17 @@ pub fn receivers_text(method: u64, found: &[Receiver]) -> String {
         if r.this_adjust != 0 {
             let _ = write!(t, "{:+#x}", r.this_adjust);
         }
-        let _ = write!(
-            t,
-            " vftable={:#x}[{}] of {} ({}) {} {} {}",
-            r.vftable, r.slot, r.slots, r.slots_from, r.state, r.tier, r.lifecycle
-        );
+        let _ = write!(t, " vftable={:#x}", r.vftable);
+        match r.evidence {
+            Evidence::VtableSlot { slot, slots_from, slots } => {
+                let _ = write!(t, "[{slot}] of {slots} ({slots_from})");
+            }
+            Evidence::StoresVptr { at, offset } => {
+                let _ = write!(t, " stored at {at:#x} into [this{offset:+#x}]");
+            }
+            Evidence::Unrecognised => t.push_str(" (unrecognised evidence)"),
+        }
+        let _ = write!(t, " {} {} {} {}", r.state, r.location, r.tier, r.lifecycle);
         if let Some(class) = &r.class {
             let _ = write!(t, " {}", class.display());
         }

@@ -23,7 +23,7 @@ egui-native GUI. AI-интеграция — через встроенный **M
 > ([mcp.md](mcp.md)); окно — `egui-host` (winit + `egui-wgpu`, DX12 → WARP),
 > не `eframe`; файл-наблюдатель перечитывает overlay проекта сам
 > (`Ctrl+R` — принудительно); rdex читается только через фасад
-> `rdex::facts` (FACTS 56, `../remu64` `992b9846`); выполнение одной
+> `rdex::facts` (FACTS 57, `../remu64` `95fbb1b0`); выполнение одной
 > функции PE (EMU-2) — в CLI, GUI и MCP ([emulate.md](emulate.md)).
 > Очередь стадий и их состояние —
 > [plans/2026-09-27-sequence.md](superpowers/plans/2026-09-27-sequence.md).

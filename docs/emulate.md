@@ -129,11 +129,16 @@ other service stops the run by its own name (`guest_environment`,
 `stop.service`).
 
 Which `this` to pass to a method: `vectre receivers dump.dmp <method>` (MCP
-`receivers`) lists the objects of the dump's object census whose vftable
-holds the method, best first (live and complete objects, then by proof
-tier), each with `this`, the vftable and slot, where the slot count came
-from (`rtti` or `code_run`), its class and state. A method in no vftable of
-the census is refused as `not_virtual_in_census`.
+`receivers`) lists the objects of the dump's object census the method can
+be called on, best first (live and complete objects, then by proof tier),
+each with `this`, its class, state, location and the evidence: `vtable_slot`
+(the object's vftable holds the method; the slot, and whether the slot
+count came from `rtti` or `code_run`) or `stores_vptr` (the method's body
+stores the object's vftable into `[this+offset]` at its entry, as an MSVC
+constructor or destructor does; the storing instruction). Objects in a
+custom allocator's pools (Unreal's FMalloc, arenas) are `private` and held
+at `candidate`: the census cannot tell in-use from freed there. A method
+with no such evidence is refused as `not_virtual_in_census`.
 
 ## Run report
 
