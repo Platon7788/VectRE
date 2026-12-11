@@ -98,35 +98,88 @@ fn run(app: &mut App, ctx: &egui::Context, mut done: impl FnMut(&App) -> bool) -
     cost
 }
 
+/// Хаб открыт, проект раскрыт и его список прочитан.
+fn open_hub(app: &mut App, ctx: &egui::Context, project: &Path) {
+    app.project_open = true;
+    let _ = frame(app, ctx);
+    app.project_modal.expand_for_test(project);
+    let _ = run(app, ctx, |app| {
+        matches!(app.project_modal.peek(project), Some(crate::project_hub::SamplesPeek::Ready(_)))
+    });
+}
+
+/// Отложить `paths` в раскрытый проект (30 кадров) и «Принять».
+fn stage_and_accept(
+    app: &mut App,
+    ctx: &egui::Context,
+    project: &Path,
+    paths: &[PathBuf],
+) -> (Cost, Cost) {
+    app.project_modal.stage_attach_for_test(project, paths.to_vec());
+    let mut frames = 0;
+    let staged = run(app, ctx, |_| {
+        frames += 1;
+        frames > 30
+    });
+    assert_eq!(app.project_modal.pending(), paths.len(), "every file is staged");
+    app.hub_start(None);
+    let accepted = run(app, ctx, |app| !app.project_modal.is_busy());
+    assert!(!app.project_open, "the plan ran without errors");
+    (staged, accepted)
+}
+
+fn images_in(project: &Path) -> usize {
+    let p = vect_project::open_patiently(project, true, HANG).expect("read the project");
+    p.images().expect("images").len()
+}
+
 /// Отложить N файлов в раскрытый проект и «Принять».
 fn add_many(n: usize) -> Option<(Cost, Cost)> {
     let fx = fixture(&n.to_string(), n)?;
     let ctx = egui::Context::default();
     egui_icons::install(&ctx);
     let mut app = app(&fx.dir, &fx.project);
-    app.project_open = true;
-    // Хаб открыт, проект раскрыт и прочитан.
-    let _ = frame(&mut app, &ctx);
-    app.project_modal.expand_for_test(&fx.project);
-    let project = fx.project.clone();
-    let _ = run(&mut app, &ctx, |app| {
-        matches!(app.project_modal.peek(&project), Some(crate::project_hub::SamplesPeek::Ready(_)))
-    });
+    open_hub(&mut app, &ctx, &fx.project);
+    let costs = stage_and_accept(&mut app, &ctx, &fx.project, &fx.samples);
+    assert_eq!(images_in(&fx.project), n, "every file is in the project");
+    Some(costs)
+}
 
-    app.project_modal.stage_attach_for_test(&fx.project, fx.samples.clone());
+/// В проекте уже `held` образов; `rounds` раз подряд добавить по `each`
+/// файлов, каждый раз открывая хаб заново. Цена простого кадра и каждого
+/// «Принять» не должна расти ни с `held`, ни от раунда к раунду.
+fn add_in_rounds(held: usize, rounds: usize, each: usize) -> Option<(Cost, Vec<Cost>)> {
+    let fx = fixture(&format!("r{held}"), held + rounds * each)?;
+    let (old, new) = fx.samples.split_at(held);
+    let prepared: Vec<_> = old
+        .iter()
+        .enumerate()
+        .map(|(i, path)| {
+            let mut sha = [0xA5; 32];
+            sha[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            vect_project::PreparedImage::known(path, vect_project::ImageKind::Pe, sha)
+                .expect("a known image")
+        })
+        .collect();
+    let p = vect_project::open_patiently(&fx.project, false, HANG).expect("open the project");
+    p.add_prepared_many(&prepared).expect("preload");
+    drop(p);
+    let ctx = egui::Context::default();
+    egui_icons::install(&ctx);
+    let mut app = app(&fx.dir, &fx.project);
+    open_hub(&mut app, &ctx, &fx.project);
     let mut frames = 0;
-    let staged = run(&mut app, &ctx, |_| {
+    let idle = run(&mut app, &ctx, |_| {
         frames += 1;
         frames > 30
     });
-    assert_eq!(app.project_modal.pending(), n, "every file is staged");
-
-    app.hub_start(None);
-    let accepted = run(&mut app, &ctx, |app| !app.project_modal.is_busy());
-    assert!(!app.project_open, "the plan ran without errors");
-    let p = vect_project::open_patiently(&fx.project, true, HANG).expect("read the project");
-    assert_eq!(p.images().expect("images").len(), n, "every file is in the project");
-    Some((staged, accepted))
+    let mut accepts = Vec::new();
+    for chunk in new.chunks(each) {
+        open_hub(&mut app, &ctx, &fx.project);
+        accepts.push(stage_and_accept(&mut app, &ctx, &fx.project, chunk).1);
+    }
+    assert_eq!(images_in(&fx.project), held + new.len(), "every file is in the project");
+    Some((idle, accepts))
 }
 
 #[test]
@@ -136,6 +189,13 @@ fn hub_add_many_report() {
         let Some((staged, accepted)) = add_many(n) else { return };
         println!("HUB-COST n={n} staged: {staged:?}");
         println!("HUB-COST n={n} accept: {accepted:?}");
+    }
+    for held in [0, 200] {
+        let Some((idle, accepts)) = add_in_rounds(held, 5, 2) else { return };
+        println!("HUB-COST held={held} idle 30 frames: {idle:?}");
+        for (k, cost) in accepts.iter().enumerate() {
+            println!("HUB-COST held={held} accept #{k} (2 files): {cost:?}");
+        }
     }
 }
 

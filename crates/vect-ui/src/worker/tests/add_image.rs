@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 
-use super::super::project_add::add_image_by;
+use super::super::project_add::{add_image_by, add_images_by};
 use super::*;
 use crate::project_writer::ProjectWriter;
 use vect_project::{ImageKind, PEER_WAIT, PreparedImage, open_patiently};
@@ -81,6 +81,43 @@ fn a_record_added_meanwhile_is_compared_too() {
     drop(writer);
     let p = open_patiently(&project, true, PEER_WAIT).expect("open");
     assert_eq!(p.images().expect("images").len(), 5, "only the peer's record was added");
+    drop(p);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Пачка из разных случаев: новый образ, тот же образ под другим путём,
+/// образ, уже записанный в проект, и пропавший файл. Ответы — в порядке
+/// путей, пропавший отказан по имени, остальные записаны одной записью.
+#[test]
+fn a_mixed_batch_answers_each_path_in_order() {
+    let dir = vect_perf::app_dir::for_tests();
+    let project = dir.join("batch.vectre");
+    drop(Project::create(&project).expect("create"));
+    let old = dir.join("old.dmp");
+    std::fs::write(&old, b"MDMP\0\x01").expect("old");
+    let writer = ProjectWriter::spawn();
+    let never = |_: &Path, _: &Path| false;
+    let first = add_image_by(&sink(&writer), &project, &old, &never);
+    assert!(first.is_ok_and(|(_, existed)| !existed));
+
+    let new = dir.join("new.dmp");
+    std::fs::write(&new, b"MDMP\0\x02").expect("new");
+    let copy = dir.join("copy.dmp");
+    std::fs::write(&copy, b"MDMP\0\x02").expect("copy");
+    let old_again = dir.join("old-again.dmp");
+    std::fs::write(&old_again, b"MDMP\0\x01").expect("old again");
+    let missing = dir.join("missing.dmp");
+    let paths = [new, missing, copy, old_again];
+    let seen = RefCell::new(Vec::new());
+    let progress = |done: usize, total: usize| seen.borrow_mut().push((done, total));
+    let added = add_images_by(&sink(&writer), &project, &paths, &never, &progress);
+    let existed: Vec<Option<bool>> =
+        added.iter().map(|a| a.as_ref().ok().map(|(_, existed)| *existed)).collect();
+    assert_eq!(existed, [Some(false), None, Some(true), Some(true)]);
+    assert_eq!(seen.into_inner().last(), Some(&(4, 4)), "progress counts every file");
+    drop(writer);
+    let p = open_patiently(&project, true, PEER_WAIT).expect("open");
+    assert_eq!(p.images().expect("images").len(), 2, "one new record beside the old one");
     drop(p);
     let _ = std::fs::remove_dir_all(&dir);
 }
