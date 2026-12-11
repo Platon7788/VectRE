@@ -72,6 +72,14 @@ macro_rules! emulate_view_keys {
                 "{access} по {address} — вне образа: данные другого модуля или процесса, которых в этом прогоне нет.",
                 "{access} at {address} — outside the image: data of another module or of the process, which this run does not have.",
             ),
+            EmuCauseNotCaptured => (
+                "{access} по {address}: этой памяти дамп не сохранил.",
+                "{access} at {address}: the dump did not capture this memory.",
+            ),
+            EmuCauseHandlerLoop => (
+                "Исключение {code} на {address} {repeats} раз подряд уходило обработчику {handler}, и тот возвращал исполнение в ту же инструкцию.",
+                "Exception {code} at {address} went to the handler at {handler} {repeats} times in a row, and the handler resumed into the same instruction.",
+            ),
             EmuCauseSteps => (
                 "Кончился лимит инструкций ({limit}): функция зациклилась или работает дольше.",
                 "The instruction limit ({limit}) ran out: the function loops or needs longer.",

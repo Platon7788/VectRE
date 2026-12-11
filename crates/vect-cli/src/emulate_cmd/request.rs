@@ -18,7 +18,8 @@ const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Args)]
 pub(crate) struct Options {
-    /// Path to the PE file.
+    /// Path to the PE file, a minidump or a dump folder. A dump runs the
+    /// function in its process: its modules, memory, heaps and a thread's TEB.
     pub(super) path: PathBuf,
     /// Absolute function address (hexadecimal, not an RVA).
     #[arg(value_parser = crate::parse_addr)]
@@ -41,6 +42,10 @@ pub(crate) struct Options {
     /// Host backing bytes charged by the guest engine; default 512 MiB.
     #[arg(long)]
     host_payload_bytes: Option<u64>,
+    /// A dump only: the thread whose TEB the guest sees (`vectre threads`);
+    /// default: the first thread with a proven TEB.
+    #[arg(long)]
+    pub(super) thread: Option<u32>,
 }
 
 impl Options {

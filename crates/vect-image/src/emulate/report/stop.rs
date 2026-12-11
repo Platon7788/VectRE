@@ -51,6 +51,9 @@ pub enum Stop {
     UnsupportedInstruction { at: u64, mnemonic: GuestText, kind: &'static str },
     /// The engine stopped by itself.
     EngineStopped { at: u64, reason: &'static str },
+    /// One exception went to one guest handler again and again: the same
+    /// code, the same faulting instruction, and the handler resumed into it.
+    HandlerLoop { code: u32, fault: u64, handler: u64, repeats: u32 },
     /// An ending this build of VectRE does not know.
     Unrecognised,
 }
@@ -76,6 +79,7 @@ impl Stop {
             Self::ShimRefused { .. } => "shim_refused",
             Self::UnsupportedInstruction { .. } => "unsupported_instruction",
             Self::EngineStopped { .. } => "engine",
+            Self::HandlerLoop { .. } => "handler_loop",
             Self::Unrecognised => "unrecognised_ending",
         }
     }
@@ -96,7 +100,8 @@ impl Stop {
             | Self::EnvironmentRefused { at, .. }
             | Self::ShimRefused { at, .. }
             | Self::UnsupportedInstruction { at, .. }
-            | Self::EngineStopped { at, .. } => Some(*at),
+            | Self::EngineStopped { at, .. }
+            | Self::HandlerLoop { fault: at, .. } => Some(*at),
             Self::Returned
             | Self::Exited { .. }
             | Self::InstructionLimit { .. }
@@ -169,6 +174,12 @@ impl From<&ProbeEnding> for Stop {
             ProbeEnding::EngineStopped { at, reason, .. } => {
                 Self::EngineStopped { at: *at, reason: engine(reason) }
             }
+            ProbeEnding::HandlerLoop { code, fault, handler, repeats, .. } => Self::HandlerLoop {
+                code: *code,
+                fault: *fault,
+                handler: *handler,
+                repeats: *repeats,
+            },
             _ => Self::Unrecognised,
         }
     }

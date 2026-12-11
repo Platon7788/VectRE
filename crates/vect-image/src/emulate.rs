@@ -4,18 +4,21 @@
 
 mod args;
 pub mod budget;
+mod dump;
 mod refusal;
 pub mod report;
 
 pub use args::{Argument, format_argument, parse_argument};
+pub use dump::{DumpRun, run_dump_with_limits};
 pub use refusal::Refusal;
 pub use report::{Report, Stop};
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use rdex::facts::{
-    Arg, Budget, Call, CancelProbe, EmulateLimits, EmulateOptions, EmulationEnvironment, PeProcess,
-    ProbeAbi, ProbeEnding,
+    Arg, Budget, Call, CancelProbe, DumpHeaps, EmulateLimits, EmulateOptions, EmulationEnvironment,
+    PeImage, PeProcess, ProbeAbi, ProbeEnding, ProcessTrait,
 };
 
 use crate::Image;
@@ -180,7 +183,29 @@ fn run_process(
     operation: ValidatedLimits,
     cancel: Option<CancelProbe>,
 ) -> Result<Outcome, Refusal> {
-    let image = process.image();
+    let place = Place { process: &process, image: process.image(), heaps: None, process_context: None };
+    run_in(place, request, operation, cancel)
+}
+
+/// Where a call runs: the process rdex emulates, the image of the function's
+/// module in it, and, in a dump's process, its heaps and thread.
+struct Place<'a> {
+    process: &'a dyn ProcessTrait,
+    image: &'a PeImage,
+    /// The dump's heaps, so the heap API answers for the dump's own heap
+    /// handles; `None` for a PE alone.
+    heaps: Option<Arc<DumpHeaps>>,
+    /// The dump's thread the call runs on; `None` for a PE alone.
+    process_context: Option<report::ProcessContext>,
+}
+
+fn run_in(
+    place: Place<'_>,
+    request: Request,
+    operation: ValidatedLimits,
+    cancel: Option<CancelProbe>,
+) -> Result<Outcome, Refusal> {
+    let image = place.image;
     let x64 = image.is_64_bit();
     let request_abi =
         request.abi.unwrap_or(if x64 { Convention::Win64 } else { Convention::Cdecl });
@@ -226,7 +251,10 @@ fn run_process(
     if let Some(cancel) = cancel {
         options = options.with_cancel(cancel);
     }
-    let mut guest = EmulationEnvironment::new(&process, image, &options)?;
+    if let Some(heaps) = place.heaps {
+        options = options.with_dump_heaps(heaps);
+    }
+    let mut guest = EmulationEnvironment::new(place.process, image, &options)?;
     let observed = guest.call(&call, &options)?;
     let base = image.base();
     let is_code = |va: u64| {
@@ -246,8 +274,18 @@ fn run_process(
         abi: request_abi,
         args: arg_count,
         image: (base, image.size_of_image()),
+        space: if place.process_context.is_some() {
+            report::Space::Process
+        } else {
+            report::Space::Image
+        },
     };
-    let cx = report::Context { shape, is_code: &is_code, section: &section };
+    let cx = report::Context {
+        shape,
+        is_code: &is_code,
+        section: &section,
+        process: place.process_context,
+    };
     let report = Box::new(report::build(&observed, guest.last_measured(), &cx));
     if observed.ending != ProbeEnding::Returned {
         return Ok(Outcome { returned: None, report });

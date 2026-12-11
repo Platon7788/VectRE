@@ -257,6 +257,13 @@ pub(crate) struct DumpImage {
     /// приложением дампера этого модуля (`.idata2` за `SizeOfImage`,
     /// `snapshot/appendix.rs`); модуля нет — память образа.
     import_views: Vec<(u64, VmMemory)>,
+    /// Снимок процесса rdex для прогона функции в его контексте
+    /// (`emulate::dump`): у папки — снимок открытия, у минидампа — снимок
+    /// поиска модулей с диска или построенный по первому прогону.
+    pub(crate) process: std::sync::OnceLock<rdex::facts::ProcessSnapshot>,
+    /// Кучи для прогона в контексте дампа, если вызывающий не дал своих
+    /// (`emulate::DumpRun::heaps`): один обход на образ.
+    pub(crate) run_heaps: std::sync::OnceLock<Option<std::sync::Arc<rdex::facts::DumpHeaps>>>,
 }
 
 impl DumpImage {
@@ -284,6 +291,8 @@ impl DumpImage {
             no_disk_image: Vec::new(),
             pieced: Some(bytes_read),
             import_views: Vec::new(),
+            process: std::sync::OnceLock::new(),
+            run_heaps: std::sync::OnceLock::new(),
         }
     }
 
@@ -675,6 +684,8 @@ fn from_loader(
         no_disk_image: Vec::new(),
         pieced: None,
         import_views: Vec::new(),
+        process: std::sync::OnceLock::new(),
+        run_heaps: std::sync::OnceLock::new(),
     };
     dump.entry_point = modules.first().and_then(|m| dump.mapped_entry_point(m.base));
     Ok((dump, sections, modules, guessed))

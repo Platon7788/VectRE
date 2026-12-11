@@ -305,6 +305,12 @@ fn refusal_reason(refusal: &Refusal) -> &'static str {
         Refusal::MissingReturnRegister => "missing_return_register",
         Refusal::MissingReturnBuffer => "missing_return_buffer",
         Refusal::Emulator => "emulator",
+        Refusal::NotADump => "not_a_dump",
+        Refusal::NoProcess => "no_process",
+        Refusal::NoProvenThread => "no_proven_thread",
+        Refusal::ThreadRefused { .. } => "thread_refused",
+        Refusal::EntryOutsideModules { .. } => "entry_outside_modules",
+        Refusal::ModuleHeaders { .. } => "module_headers",
         Refusal::Budget { resource, .. } => Resource::from(*resource).reason(),
     }
 }

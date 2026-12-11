@@ -163,9 +163,13 @@ impl Report {
             exceptions,
             registers,
             diagnosis,
+            process,
         } = exact;
         let mut r = Rows(Vec::new());
         verdict(&mut r, stop);
+        if let Some(p) = process {
+            process_rows(&mut r, p);
+        }
         if let Some(d) = diagnosis {
             diagnosis_rows(&mut r, d, registers.bits());
         }
@@ -238,6 +242,11 @@ fn verdict(r: &mut Rows, stop: &Stop) {
         Stop::EngineStopped { at: _, reason } => {
             r.exact(S, "stop.detail", Value::Text((*reason).to_owned()));
         }
+        Stop::HandlerLoop { code, fault: _, handler, repeats } => {
+            r.exact(S, "stop.code", Value::Hex(u64::from(*code)));
+            r.exact(S, "stop.handler", Value::Va(*handler));
+            r.exact(S, "stop.repeats", Value::Count(u64::from(*repeats)));
+        }
     }
 }
 
@@ -260,7 +269,9 @@ fn diagnosis_rows(r: &mut Rows, d: &Diagnosis, bits: u32) {
             let how = if *certain { "register_holds_marker" } else { "inferred" };
             r.exact(S, "diagnosis.evidence", Value::Text(how.to_owned()));
         }
-        Cause::NullPointer { address, access } | Cause::OutsideImage { address, access } => {
+        Cause::NullPointer { address, access }
+        | Cause::OutsideImage { address, access }
+        | Cause::NotCaptured { address, access } => {
             r.exact(S, "diagnosis.address", Value::Va(*address));
             r.exact(S, "diagnosis.access", Value::Text((*access).to_owned()));
         }
@@ -271,6 +282,12 @@ fn diagnosis_rows(r: &mut Rows, d: &Diagnosis, bits: u32) {
             if let Some(name) = name {
                 r.exact(S, "diagnosis.exception", Value::Text((*name).to_owned()));
             }
+        }
+        Cause::HandlerLoop { code, fault, handler, repeats } => {
+            r.exact(S, "diagnosis.code", Value::Hex(u64::from(*code)));
+            r.exact(S, "diagnosis.address", Value::Va(*fault));
+            r.exact(S, "diagnosis.handler", Value::Va(*handler));
+            r.exact(S, "diagnosis.repeats", Value::Count(u64::from(*repeats)));
         }
         Cause::Stack { entry_sp, requested } => {
             r.exact(S, "diagnosis.entry_sp", Value::Va(*entry_sp));
@@ -462,14 +479,26 @@ fn exception_rows(r: &mut Rows, exceptions: &Exceptions) {
     r.exact(S, "exceptions.cut", Value::Count(*handlers_cut));
 }
 
+fn process_rows(r: &mut Rows, p: &super::ProcessContext) {
+    use Section::Verdict as S;
+    r.exact(S, "process.thread", Value::Count(u64::from(p.thread)));
+    r.exact(S, "process.teb", Value::Va(p.teb));
+    r.exact(S, "process.teb_proof", Value::Text(p.teb_proof.to_owned()));
+    r.exact(S, "process.module", Value::Va(p.module_base));
+    r.exact(S, "process.heaps", Value::Count(p.heaps));
+}
+
 fn register_rows(r: &mut Rows, registers: &Registers) {
     let bits = registers.bits();
-    let Registers { gpr, rip, rflags } = registers;
+    let Registers { gpr, rip, rflags, sentinel_base } = registers;
     for (n, value) in (0..=u8::MAX).zip(gpr) {
         r.exact(Section::Registers, gpr_name(bits, n), Value::Hex(*value));
     }
     r.exact(Section::Registers, "rip", Value::Va(*rip));
     r.exact(Section::Registers, "rflags", Value::Hex(*rflags));
+    if *sentinel_base != 0 {
+        r.exact(Section::Registers, "sentinel_base", Value::Hex(*sentinel_base));
+    }
 }
 
 fn stamp_rows(r: &mut Rows, stamp: Stamp) {

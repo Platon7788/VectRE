@@ -12,8 +12,9 @@
 //! вывод помечен как вероятный.
 //!
 //! Смещение метки (`sentinel_base`) rdex сдвигает, только если её диапазон
-//! занят отображённой памятью; сдвиг в `Emulated` не приходит, поэтому
-//! сдвинутые метки здесь не распознаются (диагноза нет, ложного — тоже).
+//! занят отображённой памятью (прогон в процессе дампа); сдвиг приходит в
+//! `RunStats::sentinel_base` ([`Registers::sentinel_base`]), и метка
+//! читается после его вычета.
 
 use rdex::facts::{ARG_SLOT_BASE, HOME_SLOT_BASE, STACK_SLOT_BASE, plain_sentinel};
 
@@ -92,6 +93,12 @@ pub enum Cause {
     /// Адрес вне образа и не метка: другой модуль или данные процесса,
     /// которых в этом прогоне нет.
     OutsideImage { address: u64, access: &'static str },
+    /// Прогон в процессе дампа: адрес не метка и не нулевой указатель, а
+    /// памяти по нему дамп не сохранил.
+    NotCaptured { address: u64, access: &'static str },
+    /// Одно исключение снова и снова уходило одному обработчику, и тот
+    /// возвращал исполнение в ту же инструкцию.
+    HandlerLoop { code: u32, fault: u64, handler: u64, repeats: u32 },
     /// Кончился лимит инструкций.
     Steps { limit: u64 },
     /// Кончилось время.
@@ -109,6 +116,8 @@ impl Cause {
             Self::Unset { .. } => "unset_value",
             Self::NullPointer { .. } => "null_pointer",
             Self::OutsideImage { .. } => "outside_image",
+            Self::NotCaptured { .. } => "not_captured",
+            Self::HandlerLoop { .. } => "handler_loop",
             Self::Steps { .. } => "step_limit",
             Self::Wall { .. } => "wall_limit",
             Self::Exception { .. } => "exception",
@@ -148,6 +157,12 @@ impl Cause {
             }
             Self::OutsideImage { address, access } => format!(
                 "{access} at {address:#x}: outside the image and not an unset marker; another module or process data, not present in this run"
+            ),
+            Self::NotCaptured { address, access } => format!(
+                "{access} at {address:#x}: memory the dump did not capture, and not an unset marker"
+            ),
+            Self::HandlerLoop { code, fault, handler, repeats } => format!(
+                "exception {code:#010x} at {fault:#x} went to the handler at {handler:#x} {repeats} times in a row, and the handler resumed into the same instruction"
             ),
             Self::Steps { limit } => format!("the instruction limit of {limit} ran out"),
             Self::Wall { limit_ms } => format!("the wall-time limit of {limit_ms} ms ran out"),
@@ -215,6 +230,18 @@ pub struct CallShape {
     pub args: usize,
     /// Образ: база и размер.
     pub image: (u64, u64),
+    /// Где шёл прогон: один PE или процесс дампа.
+    pub space: Space,
+}
+
+/// Адресное пространство прогона.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Space {
+    /// Один PE: другие модули и данные процесса в прогоне не отображены.
+    Image,
+    /// Процесс дампа: его модули, кучи и TEB нити; чего нет — того дамп
+    /// не сохранил.
+    Process,
 }
 
 impl CallShape {
@@ -251,20 +278,23 @@ impl CallShape {
     }
 }
 
-/// Слот метки `value` и сдвиг от неё; `None` — значение не метка.
-fn sentinel(value: u64, bits: u32) -> Option<(u8, u64)> {
+/// Слот метки `value` и сдвиг от неё; `None` — значение не метка. `base` —
+/// сдвиг меток прогона ([`Registers::sentinel_base`]).
+fn sentinel(value: u64, bits: u32, base: u64) -> Option<(u8, u64)> {
     let mask = if bits == 64 { u64::MAX } else { u64::from(u32::MAX) };
     if value & !mask != 0 {
         return None;
     }
+    let value = value.checked_sub(base)?;
     let n = u8::try_from((value & 0xFFFF) >> 8).ok()?;
     let mark = plain_sentinel(n) & mask;
     value.checked_sub(mark).filter(|d| *d < 0x100).map(|d| (n, d))
 }
 
 /// Чья метка лежит в `value` и насколько дальше неё; `None` — не метка.
-pub fn marker(value: u64, bits: u32) -> Option<(Slot, u64)> {
-    sentinel(value, bits).map(|(n, d)| (Slot::of(n), d))
+/// `base` — сдвиг меток прогона ([`Registers::sentinel_base`]).
+pub fn marker(value: u64, bits: u32, base: u64) -> Option<(Slot, u64)> {
+    sentinel(value, bits, base).map(|(n, d)| (Slot::of(n), d))
 }
 
 /// Диагноз остановки `stop` при регистрах `registers` в момент остановки.
@@ -305,18 +335,42 @@ pub fn diagnose(
             Cause::Stack { entry_sp: *entry_sp, requested: *requested },
             vec![Hint::CheckConvention],
         ),
-        _ => match first_fault {
-            Some((ACCESS_VIOLATION, address)) if !shape.in_image(address) => {
-                (Cause::OutsideImage { address, access: "fetch" }, vec![Hint::ProcessContext])
+        Stop::HandlerLoop { code, fault, handler, repeats } => {
+            match outside_fetch(shape, Some((*code, *fault))) {
+                Some(found) => found,
+                None => (
+                    Cause::HandlerLoop {
+                        code: *code,
+                        fault: *fault,
+                        handler: *handler,
+                        repeats: *repeats,
+                    },
+                    Vec::new(),
+                ),
             }
-            _ => return None,
-        },
+        }
+        _ => outside_fetch(shape, first_fault)?,
     };
     Some(Diagnosis { cause, hints })
 }
 
 /// `STATUS_ACCESS_VIOLATION`.
 const ACCESS_VIOLATION: u32 = 0xC000_0005;
+
+/// Прогон одного PE, где исключение `fault` (код, адрес инструкции) —
+/// нарушение доступа при выборке вне образа: функция ушла в другой модуль,
+/// и обработчики SEH это только скрыли. В процессе дампа соседние модули
+/// есть, и такого вывода нет.
+fn outside_fetch(shape: CallShape, fault: Option<(u32, u64)>) -> Option<(Cause, Vec<Hint>)> {
+    match fault {
+        Some((ACCESS_VIOLATION, address))
+            if shape.space == Space::Image && !shape.in_image(address) =>
+        {
+            Some((Cause::OutsideImage { address, access: "fetch" }, vec![Hint::ProcessContext]))
+        }
+        _ => None,
+    }
+}
 
 fn raise_steps(limit: u64) -> Option<Hint> {
     let ceiling = LimitResource::Instructions.ceiling();
@@ -337,6 +391,9 @@ fn access(
     if address < NULL_PAGE_END {
         return (Cause::NullPointer { address, access: kind }, Vec::new());
     }
+    if shape.space == Space::Process {
+        return (Cause::NotCaptured { address, access: kind }, Vec::new());
+    }
     if !shape.in_image(address) {
         return (Cause::OutsideImage { address, access: kind }, vec![Hint::ProcessContext]);
     }
@@ -353,6 +410,7 @@ fn unset(
     shape: CallShape,
 ) -> Option<Cause> {
     let bits = shape.bits;
+    let base = registers.sentinel_base;
     // (регистр, слот, сдвиг значения регистра от метки, цена)
     let mut best: Option<(u8, u8, u64, u64)> = None;
     for (i, &value) in registers.gpr.iter().enumerate() {
@@ -360,7 +418,7 @@ fn unset(
         if usize::from(i) == SP {
             continue;
         }
-        let Some((n, d)) = sentinel(value, bits) else { continue };
+        let Some((n, d)) = sentinel(value, bits, base) else { continue };
         let distance = signed(address.wrapping_sub(value), bits);
         if !(-NEGATIVE_REACH..VIA_REACH).contains(&distance) {
             continue;
@@ -378,9 +436,9 @@ fn unset(
     }
     let (n, via, certain) = match best {
         Some((i, n, d, _)) => (n, Some(i), i == n && d == 0),
-        None => (sentinel(address, bits)?.0, None, false),
+        None => (sentinel(address, bits, base)?.0, None, false),
     };
-    let offset = signed(address.wrapping_sub(plain_sentinel(n)), bits);
+    let offset = signed(address.wrapping_sub(plain_sentinel(n).wrapping_add(base)), bits);
     let slot = Slot::of(n);
     Some(Cause::Unset {
         address,

@@ -35,6 +35,26 @@ pub enum Refusal {
     MissingReturnRegister,
     MissingReturnBuffer,
     Emulator,
+    /// A run in a dump's process asked of a PE file.
+    NotADump,
+    /// The image has no process to run in: a raw region.
+    NoProcess,
+    /// No thread of the dump has a TEB rdex proves in the call's world.
+    NoProvenThread,
+    /// The asked thread's TEB is not proven in the call's world; `why` is
+    /// rdex's reason (no guest bytes, no host path).
+    ThreadRefused {
+        thread: u32,
+        why: String,
+    },
+    /// The function's address is in no module of the dump.
+    EntryOutsideModules {
+        va: u64,
+    },
+    /// The function's module has no readable PE headers in the dump.
+    ModuleHeaders {
+        base: u64,
+    },
 }
 
 impl From<ProbeRefusal> for Refusal {
@@ -101,6 +121,20 @@ impl fmt::Display for Refusal {
             Self::MissingReturnRegister => "refused reason=missing_return_register",
             Self::MissingReturnBuffer => "refused reason=missing_return_buffer",
             Self::Emulator => "refused reason=emulator",
+            Self::NotADump => "refused reason=not_a_dump: a run in a process needs a dump",
+            Self::NoProcess => "refused reason=no_process: a raw region has no process to run in",
+            Self::NoProvenThread => {
+                "refused reason=no_proven_thread: no thread of the dump has a proven TEB"
+            }
+            Self::ThreadRefused { thread, why } => {
+                return write!(out, "refused reason=thread_refused thread={thread}: {why}");
+            }
+            Self::EntryOutsideModules { va } => {
+                return write!(out, "refused reason=entry_outside_modules va={va:#x}");
+            }
+            Self::ModuleHeaders { base } => {
+                return write!(out, "refused reason=module_headers base={base:#x}");
+            }
         };
         out.write_str(text)
     }
